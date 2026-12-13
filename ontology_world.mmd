@@ -1,0 +1,405 @@
+graph TD
+  classDef organism fill:#e8f5e9,stroke:#2e7d32,stroke-width:1px;
+  classDef object fill:#e3f2fd,stroke:#1565c0,stroke-width:1px;
+  classDef place fill:#fff3e0,stroke:#ef6c00,stroke-width:1px;
+  classDef time fill:#f3e5f5,stroke:#6a1b9a,stroke-width:1px;
+  classDef abstract fill:#eceff1,stroke:#455a64,stroke-width:1px;
+  classDef thing fill:#f5f5f5,stroke:#212121,stroke-width:1px;
+  n_thing["thing"]
+  n_organism["organism"]
+  n_animal["animal"]
+  n_mammal["mammal"]
+  n_bird["bird"]
+  n_fish["fish"]
+  n_reptile["reptile"]
+  n_insect["insect"]
+  n_amphibian["amphibian"]
+  n_arachnid["arachnid"]
+  n_plant["plant"]
+  n_tree["tree"]
+  n_oak["oak"]
+  n_flower["flower"]
+  n_rose["rose"]
+  n_grass["grass"]
+  n_dog["dog"]
+  n_cat["cat"]
+  n_horse["horse"]
+  n_cow["cow"]
+  n_sheep["sheep"]
+  n_pig["pig"]
+  n_goat["goat"]
+  n_rabbit["rabbit"]
+  n_mouse["mouse"]
+  n_rat["rat"]
+  n_whale["whale"]
+  n_dolphin["dolphin"]
+  n_bat["bat"]
+  n_human["human"]
+  n_adult["adult"]
+  n_man["man"]
+  n_woman["woman"]
+  n_child["child"]
+  n_boy["boy"]
+  n_girl["girl"]
+  n_baby["baby"]
+  n_chicken["chicken"]
+  n_duck["duck"]
+  n_eagle["eagle"]
+  n_shark["shark"]
+  n_salmon["salmon"]
+  n_snake["snake"]
+  n_lizard["lizard"]
+  n_turtle["turtle"]
+  n_ant["ant"]
+  n_bee["bee"]
+  n_frog["frog"]
+  n_spider["spider"]
+  n_object["object"]
+  n_natural_object["natural object"]
+  n_rock["rock"]
+  n_star["star"]
+  n_cloud["cloud"]
+  n_body["body"]
+  n_water["water"]
+  n_air["air"]
+  n_fire["fire"]
+  n_moon["moon"]
+  n_earth["earth"]
+  n_sun["sun"]
+  n_rain["rain"]
+  n_snow["snow"]
+  n_ice["ice"]
+  n_wind["wind"]
+  n_made_object["made object"]
+  n_house["house"]
+  n_door["door"]
+  n_window["window"]
+  n_table["table"]
+  n_chair["chair"]
+  n_bed["bed"]
+  n_cup["cup"]
+  n_plate["plate"]
+  n_knife["knife"]
+  n_spoon["spoon"]
+  n_fork["fork"]
+  n_book["book"]
+  n_paper["paper"]
+  n_pen["pen"]
+  n_body_part["body part"]
+  n_head["head"]
+  n_hand["hand"]
+  n_foot["foot"]
+  n_eye["eye"]
+  n_ear["ear"]
+  n_nose["nose"]
+  n_mouth["mouth"]
+  n_tooth["tooth"]
+  n_heart["heart"]
+  n_skin["skin"]
+  n_hair["hair"]
+  n_blood["blood"]
+  n_food["food"]
+  n_fruit["fruit"]
+  n_apple["apple"]
+  n_bread["bread"]
+  n_milk["milk"]
+  n_meat["meat"]
+  n_place["place"]
+  n_landform["landform"]
+  n_mountain["mountain"]
+  n_hill["hill"]
+  n_valley["valley"]
+  n_water_body["water body"]
+  n_sea["sea"]
+  n_ocean["ocean"]
+  n_river["river"]
+  n_lake["lake"]
+  n_land_area["land area"]
+  n_forest["forest"]
+  n_field["field"]
+  n_time["time"]
+  n_day["day"]
+  n_night["night"]
+  n_morning["morning"]
+  n_evening["evening"]
+  n_year["year"]
+  n_month["month"]
+  n_week["week"]
+  n_hour["hour"]
+  n_minute["minute"]
+  n_second["second"]
+  n_abstract["abstract"]
+  n_word["word"]
+  n_name["name"]
+  n_sentence["sentence"]
+  n_definition["definition"]
+  n_question["question"]
+  n_reply["reply"]
+  n_number["number"]
+  n_fact["fact"]
+  n_idea["idea"]
+  n_thing --> n_organism
+  n_thing --> n_object
+  n_thing --> n_place
+  n_thing --> n_time
+  n_thing --> n_abstract
+  n_organism --> n_animal
+  n_organism --> n_plant
+  n_animal --> n_mammal
+  n_animal --> n_bird
+  n_animal --> n_fish
+  n_animal --> n_reptile
+  n_animal --> n_insect
+  n_animal --> n_amphibian
+  n_animal --> n_arachnid
+  n_mammal --> n_dog
+  n_mammal --> n_cat
+  n_mammal --> n_horse
+  n_mammal --> n_cow
+  n_mammal --> n_sheep
+  n_mammal --> n_pig
+  n_mammal --> n_goat
+  n_mammal --> n_rabbit
+  n_mammal --> n_mouse
+  n_mammal --> n_rat
+  n_mammal --> n_whale
+  n_mammal --> n_dolphin
+  n_mammal --> n_bat
+  n_mammal --> n_human
+  n_bird --> n_chicken
+  n_bird --> n_duck
+  n_bird --> n_eagle
+  n_fish --> n_shark
+  n_fish --> n_salmon
+  n_reptile --> n_snake
+  n_reptile --> n_lizard
+  n_reptile --> n_turtle
+  n_insect --> n_ant
+  n_insect --> n_bee
+  n_amphibian --> n_frog
+  n_arachnid --> n_spider
+  n_plant --> n_tree
+  n_plant --> n_flower
+  n_plant --> n_grass
+  n_tree --> n_oak
+  n_flower --> n_rose
+  n_human --> n_adult
+  n_human --> n_child
+  n_adult --> n_man
+  n_adult --> n_woman
+  n_child --> n_boy
+  n_child --> n_girl
+  n_child --> n_baby
+  n_object --> n_natural_object
+  n_object --> n_made_object
+  n_object --> n_body_part
+  n_object --> n_food
+  n_natural_object --> n_rock
+  n_natural_object --> n_star
+  n_natural_object --> n_cloud
+  n_natural_object --> n_body
+  n_natural_object --> n_water
+  n_natural_object --> n_air
+  n_natural_object --> n_fire
+  n_natural_object --> n_moon
+  n_natural_object --> n_earth
+  n_star --> n_sun
+  n_water --> n_rain
+  n_water --> n_snow
+  n_water --> n_ice
+  n_air --> n_wind
+  n_made_object --> n_house
+  n_made_object --> n_door
+  n_made_object --> n_window
+  n_made_object --> n_table
+  n_made_object --> n_chair
+  n_made_object --> n_bed
+  n_made_object --> n_cup
+  n_made_object --> n_plate
+  n_made_object --> n_knife
+  n_made_object --> n_spoon
+  n_made_object --> n_fork
+  n_made_object --> n_book
+  n_made_object --> n_paper
+  n_made_object --> n_pen
+  n_body_part --> n_head
+  n_body_part --> n_hand
+  n_body_part --> n_foot
+  n_body_part --> n_eye
+  n_body_part --> n_ear
+  n_body_part --> n_nose
+  n_body_part --> n_mouth
+  n_body_part --> n_tooth
+  n_body_part --> n_heart
+  n_body_part --> n_skin
+  n_body_part --> n_hair
+  n_body_part --> n_blood
+  n_food --> n_fruit
+  n_food --> n_bread
+  n_food --> n_milk
+  n_food --> n_meat
+  n_fruit --> n_apple
+  n_place --> n_landform
+  n_place --> n_water_body
+  n_place --> n_land_area
+  n_landform --> n_mountain
+  n_landform --> n_hill
+  n_landform --> n_valley
+  n_water_body --> n_sea
+  n_water_body --> n_ocean
+  n_water_body --> n_river
+  n_water_body --> n_lake
+  n_land_area --> n_forest
+  n_land_area --> n_field
+  n_time --> n_day
+  n_time --> n_night
+  n_time --> n_morning
+  n_time --> n_evening
+  n_time --> n_year
+  n_time --> n_month
+  n_time --> n_week
+  n_time --> n_hour
+  n_time --> n_minute
+  n_time --> n_second
+  n_abstract --> n_word
+  n_abstract --> n_sentence
+  n_abstract --> n_number
+  n_abstract --> n_fact
+  n_abstract --> n_idea
+  n_word --> n_name
+  n_sentence --> n_definition
+  n_sentence --> n_question
+  n_sentence --> n_reply
+  class n_thing thing;
+  class n_organism organism;
+  class n_animal organism;
+  class n_mammal organism;
+  class n_bird organism;
+  class n_fish organism;
+  class n_reptile organism;
+  class n_insect organism;
+  class n_amphibian organism;
+  class n_arachnid organism;
+  class n_plant organism;
+  class n_tree organism;
+  class n_oak organism;
+  class n_flower organism;
+  class n_rose organism;
+  class n_grass organism;
+  class n_dog organism;
+  class n_cat organism;
+  class n_horse organism;
+  class n_cow organism;
+  class n_sheep organism;
+  class n_pig organism;
+  class n_goat organism;
+  class n_rabbit organism;
+  class n_mouse organism;
+  class n_rat organism;
+  class n_whale organism;
+  class n_dolphin organism;
+  class n_bat organism;
+  class n_human organism;
+  class n_adult organism;
+  class n_man organism;
+  class n_woman organism;
+  class n_child organism;
+  class n_boy organism;
+  class n_girl organism;
+  class n_baby organism;
+  class n_chicken organism;
+  class n_duck organism;
+  class n_eagle organism;
+  class n_shark organism;
+  class n_salmon organism;
+  class n_snake organism;
+  class n_lizard organism;
+  class n_turtle organism;
+  class n_ant organism;
+  class n_bee organism;
+  class n_frog organism;
+  class n_spider organism;
+  class n_object object;
+  class n_natural_object object;
+  class n_rock object;
+  class n_star object;
+  class n_cloud object;
+  class n_body object;
+  class n_water object;
+  class n_air object;
+  class n_fire object;
+  class n_moon object;
+  class n_earth object;
+  class n_sun object;
+  class n_rain object;
+  class n_snow object;
+  class n_ice object;
+  class n_wind object;
+  class n_made_object object;
+  class n_house object;
+  class n_door object;
+  class n_window object;
+  class n_table object;
+  class n_chair object;
+  class n_bed object;
+  class n_cup object;
+  class n_plate object;
+  class n_knife object;
+  class n_spoon object;
+  class n_fork object;
+  class n_book object;
+  class n_paper object;
+  class n_pen object;
+  class n_body_part object;
+  class n_head object;
+  class n_hand object;
+  class n_foot object;
+  class n_eye object;
+  class n_ear object;
+  class n_nose object;
+  class n_mouth object;
+  class n_tooth object;
+  class n_heart object;
+  class n_skin object;
+  class n_hair object;
+  class n_blood object;
+  class n_food object;
+  class n_fruit object;
+  class n_apple object;
+  class n_bread object;
+  class n_milk object;
+  class n_meat object;
+  class n_place place;
+  class n_landform place;
+  class n_mountain place;
+  class n_hill place;
+  class n_valley place;
+  class n_water_body place;
+  class n_sea place;
+  class n_ocean place;
+  class n_river place;
+  class n_lake place;
+  class n_land_area place;
+  class n_forest place;
+  class n_field place;
+  class n_time time;
+  class n_day time;
+  class n_night time;
+  class n_morning time;
+  class n_evening time;
+  class n_year time;
+  class n_month time;
+  class n_week time;
+  class n_hour time;
+  class n_minute time;
+  class n_second time;
+  class n_abstract abstract;
+  class n_word abstract;
+  class n_name abstract;
+  class n_sentence abstract;
+  class n_definition abstract;
+  class n_question abstract;
+  class n_reply abstract;
+  class n_number abstract;
+  class n_fact abstract;
+  class n_idea abstract;

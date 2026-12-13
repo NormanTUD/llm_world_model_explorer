@@ -1,0 +1,263 @@
+# Latent Atlas — research + build plan
+
+Goal: make visible, inside the `worldllm` browser dashboard, how the generated
+ontology is represented inside the tiny transformer. The working hypothesis is a
+family of **linear homomorphisms** from the graph (the *situs* that generated the
+text) into the model's internal states. The result must be beautiful, legible,
+presentation-grade, publication-ready, and every number must be inspectable.
+
+## Research anchors (read before coding)
+
+- Park, Choe, Veitch — *The Linear Representation Hypothesis and the Geometry of
+  LLMs* (ICML 2024, arXiv 2311.03658): concepts as directions; causal inner
+  product; probes ↔ steering vectors.
+- Gurnee & Tegmark — *Language Models Represent Space and Time* (arXiv 2310.02207):
+  linear world-coordinate representations, individual "space/time neurons".
+- Marks & Tegmark — *The Geometry of Truth* (COLM 2024, arXiv 2310.06824):
+  difference-in-mean probes, linear truth directions, causal interventions.
+- Kornblith et al. — *Similarity of Neural Network Representations Revisited*
+  (ICML 2019, arXiv 1905.00414): CKA for layer-to-layer comparison.
+- Meng et al. — *Locating and Editing Factual Associations in GPT* (NeurIPS 2022,
+  arXiv 2202.05262): mid-layer FFN as a locus of factual recall; causal tracing.
+- Elhage et al. — *A Mathematical Framework for Transformer Circuits* and
+  *Toy Models of Superposition* (Transformer Circuits, 2021/2022): residual
+  stream as a shared linear channel, QK/OV circuits, superposition.
+- nostalgebraist — *logit lens* (2020): apply final norm + unembedding at every
+  layer to read the residual stream as a distribution over next tokens.
+- Ha & Schmidhuber — *World Models* (arXiv 1803.10122): compressed spatial and
+  temporal internal models, imagination rollouts.
+- Ding et al. — *Understanding World or Predicting Future? A Comprehensive
+  Survey of World Models* (arXiv 2411.14499): internal representation vs future
+  prediction as the two functions of a world model.
+- Hafner et al. — *DreamerV3* (arXiv 2301.04104): latent world model + imagined
+  trajectories.
+- Abnar & Zuidema — *Quantifying Attention Flow in Transformers* (arXiv
+  2005.00928): attention rollout / attention flow.
+- Belrose et al. — *Tuned Lens* (arXiv 2303.08112): layer-wise affine
+  translators for more reliable latent predictions than the logit lens.
+- Zhang & Nanda — *Activation Patching in Language Models* (arXiv 2309.16042):
+  causal localization metrics and corruption methods.
+- Wang et al. — *Interpretability in the Wild* (arXiv 2211.00593): path patching
+  and circuit discovery.
+- Bansal et al. — *Revisiting Model Stitching* (arXiv 2106.07682): alignment /
+  stitching as a representation comparison tool.
+- Facco et al. — *TwoNN intrinsic dimension* (Scientific Reports 2017): local
+  manifold dimension from two nearest neighbours.
+- Belrose et al. — *LEACE* (arXiv 2306.03819): perfect linear concept erasure,
+  the theoretical basis for concept-direction ablation.
+
+## Conceptual model shown in the UI
+
+Let `G = (V, E)` be the ontology tree (nodes = concepts, directed edges
+`child -> parent`), and let `H_l in R^C` be the residual stream at layer `l`.
+For each concept `v` build a concept vector
+
+    h_l(v) = mean_{templates t, occurrence of v in t} H_l(v, t)
+
+Then test for a linear graph homomorphism. Ideal case: there exists an affine
+map `T_l` (or a shared relation direction `d_l`) such that
+
+    h_l(parent) ≈ T_l h_l(child)        or      h_l(parent) ≈ h_l(child) + d_l
+
+We report honest, cross-validated versions:
+
+- relation-direction concentration (cosine resultant length of parent−child),
+- diagonal-affine map `h_parent ≈ a ⊙ h_child + b`, 5-fold CV R²,
+- parent prediction by leave-one-out nearest centroid (vs majority baseline),
+- structural alignment: Spearman correlation between concept-vector cosine
+  similarities and graph ancestor indicators,
+- per-layer linear probes for the `is-a` relation.
+
+## Visual programme (what the user must be able to *see*)
+
+1. **Situs graph** — the ontology itself, with nodes and is-a edges.
+2. **Concept geometry** — concept vectors in global PCA 2D/3D; graph edges drawn
+   between them; residual of the linear map shown as error vectors.
+3. **Token trajectories** — residual stream of chosen sentences through layers,
+   in the same PCA space; layer-by-layer motion, raw + 2D/3D.
+4. **Raw dimensions** — heatmaps of residual states (tokens × dimensions) and
+   real dimension slices (dim i vs dim j, 3D dim i/j/k), not only PCA.
+5. **Component atlas** — attention head heatmaps, attention entropy; FFN hidden
+   activation heatmaps and top units; how FFN separates/merges concepts.
+6. **Layer similarity** — CKA matrix: what each layer preserves or rewrites.
+7. **Logit lens** — what the residual stream "says" at every layer.
+8. **Where is `cat is a animal`?** — probes, relation directions, and causal
+   steering curves (add / ablate the is-a direction and watch `mammal`/`animal`
+   probability move).
+9. **Raw data access** — download the complete JSON used to draw every plot.
+
+## Mathematical presentation
+
+Every method card has a LaTeX formula rendered with KaTeX. Right-clicking a
+formula opens a custom menu that shows the exact raw LaTeX and a copy action.
+Fallback: if KaTeX is unavailable the raw formula is displayed in monospace.
+
+## Iteration log (critique → improvement)
+
+All 25 stages were executed. The short notes below record the critique that
+drove each change, not just the feature.
+
+- [x] 01 Foundation: `forward_capture` records residual streams, attention,
+  pre/post-GELU FFN, final norm and logits.
+- [x] 02 Naive PCA plot; critique: points without temporal order or identity.
+- [x] 03 Add token trajectories + stream colouring; critique: spaghetti → dim
+  unselected streams, ring the selected stream, label only there.
+- [x] 04 Add concept graph overlay; critique: too much at once → split panes.
+- [x] 05 Split into Geometry / Trajectories / Heads & FFN / Evidence / Raw /
+  Live trace.
+- [x] 06 Add raw residual heatmaps; critique: values unreadable → colourbar,
+  tooltip, row/column sampling.
+- [x] 07 Diverging colour scale for signed residual values; sequential scales
+  for attention, FFN and CKA.
+- [x] 08 Add 3D PCA; critique: a static 3D view is a lie → drag rotation,
+  depth sorting and perspective.
+- [x] 09 Real-dimension 2D/3D slice with independent x/y/z selectors.
+- [x] 10 Attention head heatmaps; critique: one head hides the circuit →
+  prompt/block/head selectors + last-query row for all heads.
+- [x] 11 FFN activation atlas; critique: dense wall of numbers → top units and
+  a token geometry in FFN space.
+- [x] 12 CKA layer matrix with interpretation and formula.
+- [x] 13 Logit lens table with per-cell probability shading.
+- [x] 14 Linearity metrics: relation concentration, 5-fold CV diagonal R²,
+  leave-one-out centroid probe, majority baseline, structural Spearman ρ.
+- [x] 15 Causal steering curves with a selected stream and all-stream
+  background curves.
+- [x] 16 Per-edge residual overlay: dashed segment from `h(child)+d` to
+  `h(parent)` makes the linear homomorphism error visible.
+- [x] 17 Explicit taxonomy chain: `cat → mammal → animal → thing` next-token
+  probabilities across every stream.
+- [x] 18 Live prediction trace: last-position residual stream per generated
+  token, logit lens, residual norms, final-token attention, top FFN units.
+- [x] 19 Raw data access: download JSON, copy JSON, preview, method citations.
+- [x] 20 KaTeX formulas plus right-click raw-LaTeX menu; offline fallback.
+- [x] 21 Static report embeds the final analysis snapshot and disables
+  server-only controls.
+- [x] 22 Clarity pass: empty states, caveat notes, baseline phrasing, legends.
+- [x] 23 Visual pass: dark publication palette, consistent cards, responsive
+  single-column fallback, no horizontal overflow at 720 px.
+- [x] 24 Honesty pass: tiny-model caveat, baseline comparison, global-direction
+  caveat, all metrics downloadable.
+- [x] 25 End-to-end validation with Playwright: geometry, 3D drag, dimension
+  slices, attention/FFN/CKA, evidence/chain, raw pane, math menu, live trace,
+  offline KaTeX fallback, mobile layout.
+
+## As-built summary
+
+- Backend in `worldllm.py`: `_forward_capture`, `_build_atlas`,
+  `_trace_prediction`, `LiveWebDashboard.atlas()`, `/atlas`, traced `/predict`.
+- Frontend in `worldllm.py`: `ATLAS_CSS`, `ATLAS_HTML`, `ATLAS_JS`, plus the
+  Playground residual-stream panel.
+- New tab: **Latent Atlas** (sidebar, group *Interpret*). The default sub-tab
+  is **Objects ↔ internals**, a 1:1 correspondence table (real object ↔ raw
+  fingerprint ↔ decoded word ↔ token-embedding cosine ↔ nearest other), with
+  self-decode / parent-decode / token-alignment / parent-probe curves across
+  streams. The Atlas now opens on the final stream and exposes the selected
+  stream in a badge in the toolbar, the concept card, and the objects pane; the
+  situs graph is explicitly labelled layer-free.
+- Live endpoint `/atlas` caches by training step; static reports embed the
+  final snapshot as `window.__ATLAS_DATA__`.
+- The residual monitor is part of every Playground prediction and has its own
+  Atlas sub-tab.
+- **Arrows: ontology → internals** sub-tab: five explicit arrow views —
+  bipartite ontology↔internal map (hover nearest-neighbour/preservation),
+  soft-flow ribbons to internal clusters (K selector), is-a operator quiver
+  (true / learned / residual + alignment summary), per-object layer fan
+  (child→parent arrows + parent-cosine curve), and radial token→concept
+  attribution arrows with top-contributor list. This is the most direct answer
+  to “show me the arrows from ontology states to internal states”.
+- **Behavior & surgery** sub-tab: behavioural world-model audit over every
+  ontology edge (predicted vs true edges, confusion matrix, model-belief
+  graph), concept-direction surgery per layer, internal single-linkage
+  dendrogram, and decodability-vs-causality scatter. These are deliberately
+  different from activation probing: they ask what the model *does*, not only
+  what its states contain.
+- **World-model lab** sub-tab: internal k-NN graph vs ontology, counterfactual
+  relation matrix, precision@k, graph-distance margins, causal zero-ablation of
+  layers and heads, effective rank + TwoNN intrinsic dimension, Procrustes
+  alignment to final stream and graph spectrum, representation-vs-graph-distance
+  scatter, residual write decomposition, and attention rollout. Plus direct
+  logit attribution in Evidence, tuned-lens vs logit-lens, and head-role
+  fingerprints in Heads & FFN. This directly tests the "world model" claim:
+  does the internal geometry preserve graph distances, and which components
+  causally carry a relation?
+- Validation: `python3 -m py_compile worldllm.py generate_ontology_50.py`;
+  Playwright/Chromium smoke test over all six Atlas sub-tabs, 3D drag,
+  dimension slices, attention/FFN/CKA, evidence/chain, raw pane, right-click
+  math menu, live trace, offline KaTeX fallback and a 720 px mobile viewport —
+  zero console/page errors, no horizontal overflow.
+- Warm start / resume (added after a second research pass):
+  `--resume` now auto-selects the latest run when `--run` is omitted;
+  `--init-run` and `--init-from` start a **new** run from an existing native
+  checkpoint, copy compatible transformer tensors, remap token embeddings by
+  token string, resize position embeddings, reset the optimizer, and record
+  `warm_start`, `init_from`, `init_step` and remap statistics in `config.json`.
+  Research anchors: PyTorch *Saving and Loading Models* (warm-starting with
+  `strict=False`, optimizer reset), Hugging Face *Fine-tuning* (`from_pretrained`
+  then continue training), and the same checkpoint contract used by the Atlas.
+
+## Remaining limitations / next ideas
+
+- Per-edge steering (one direction per relation) is not yet implemented; the
+  current steering uses the mean over all is-a edges.
+- KaTeX is CDN-loaded; offline mode falls back to readable raw LaTeX.
+- A truly trained checkpoint is needed for meaningful probe numbers; the
+  instrument is intentionally honest about random-model baselines.
+- Attention rollout / circuit patching would be a natural next layer.
+- External PyTorch/Hugging Face checkpoints are not directly loadable; the native
+  worldllm checkpoint format is required. An optional converter could be added.
+
+## Stage 2 — semantic corrections + network localization
+
+- **Semantic fix:** `not every X is Y` is true whenever Y is not an ancestor
+  of X (including disjoint and descendant cases); it is false only when Y is X
+  or an ancestor of X. This fixes the pathological example
+  `not every mammal is a nose`, which is logically true.
+- **Clickable situs:** every ontology node in the graph becomes a focus point.
+  Clicking it sets `focusNode`, highlights the node and its correspondences in
+  the bipartite map, concept PCA, layer fan and localization panel.
+- **Network localization:** for the focused concept, show per-layer
+  residual-neuron profiles (top dimensions), MLP-unit profiles (top hidden
+  units), the nearest internal concept per layer, and a layer × concept
+  co-activation heatmap. This answers “where is this concept, and which neurons
+  carry it?”.
+- **Visual language:** selected concept is ringed/pulsed in every view; top
+  neurons and units are shown as glowing cells; layer rows make it visible
+  whether a concept is concentrated in the second/fifth layer or distributed.
+- **Implemented:** `concept_mlp_vectors` in the atlas payload, clickable SVG
+  nodes in the situs and behavioural graphs, `Network localization` card in
+  Geometry, and automatic focus synchronization across Concept PCA, Objects,
+  World-model lab, Arrows and Behaviour views.
+- **Regression:** 800 sampled `not every` sentences and 2,000 random corpus
+  sentences all evaluate true after the semantic fix; `not every mammal is a
+  nose` now correctly evaluates true.
+- **Milestones / control:** automatic milestones for spacing, 8/15/22/27 of 30
+  correct sentences and validation-loss thresholds; stored atlas + parameter,
+  activation and TDA stats; A/B comparison; joint-PCA and raw-dimension
+  geometry with A→B arrows; English clickable narrative; milestone prompt
+  testing. Control tab pauses/resumes, caps CPU affinity, caps process memory,
+  saves milestones, and “Update now” writes `dashboard_state.json` plus a full
+  `latest_snapshot.json`.
+
+## Stage 3 — ontology regeneration and data-size control
+
+- `worldllm.py train --recreate_ontology_file 5mb` (also
+  `--recreate-ontology-file`) parses `500kb`, `5mb`, `1gb` or a raw byte count.
+- It regenerates the ontology file used by the run **before** tokenization and
+  training. If the file is already within ~5 % of the target and the
+  `.ontology.json` sidecar exists, regeneration is skipped.
+- The generator is auto-detected from the filename (`*50*` →
+  `generate_ontology_50.py`, `*small*` → `generate_ontology_small.py`,
+  otherwise `generate_ontology_world.py`); `--ontology-generator PATH`
+  overrides it.
+- `./start_test_run` forwards the flag unchanged, so
+  `./start_test_run --data ontology_world_50.txt --epochs=1000
+  --recreate_ontology_file=5mb` works as requested.
+
+## Open questions / risks
+
+- Tiny model may not encode much; be honest and show random-model baseline.
+- Word-char tokenizer means spaces are tokens; all positions must be labelled.
+- Global PCA can hide layer-specific geometry; offer per-layer toggle later.
+- KaTeX is CDN-loaded; need graceful fallback for offline use.
+- Full raw JSON can be large; keep prompts bounded (8 prompts, ≤ 32 tokens).
+- Static report must embed the last analysis snapshot, not re-fetch.

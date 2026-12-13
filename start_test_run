@@ -1,0 +1,99 @@
+#!/usr/bin/env bash
+# Start a worldllm training run on the new ontology world.
+#
+# Usage:
+#   ./start_test_run
+#   ./start_test_run --epochs 5
+#   ./start_test_run --steps 100
+#   ./start_test_run --layers=4 --heads=4 --dims=128
+#   ./start_test_run --data world.txt
+#   ./start_test_run --data ontology_world_50.txt --epochs=1000 --recreate_ontology_file=5mb
+#
+# --recreate_ontology_file=5mb regenerates the ontology data file to roughly
+# 5 MB before training (skipped when it is already about that size).
+#
+# Any parameter can be overridden. Both forms work:
+#   --layers 4
+#   --layers=4
+#
+# Set NO_CLEAR=1 to skip the initial clear (useful in scripts/logs).
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$SCRIPT_DIR"
+
+if [[ ! -f worldllm.py ]]; then
+    echo "worldllm.py not found in $SCRIPT_DIR" >&2
+    exit 1
+fi
+
+if [[ "${NO_CLEAR:-0}" != "1" ]]; then
+    clear 2>/dev/null || true
+fi
+
+# Defaults: the 8-layer / 16-head / 256-dim run on the new ontology.
+# --run auto always creates the next free run; pass --run <id> to override.
+defaults=(
+    --run auto
+    --data ontology_world.txt
+    --epochs 100
+    --layers 8
+    --heads 16
+    --dims 256
+    --mlp-mult 4
+    --block-size 64
+    --batch-size 32
+    --grad-accum 2
+    --lr 3e-3
+    --warmup 200
+    --lr-schedule plateau
+    --plateau-patience 3
+    --plateau-factor 0.5
+)
+
+user_args=("$@")
+
+# If the user chooses steps or train-forever, drop the default --epochs.
+has_steps=false
+has_forever=false
+for arg in "${user_args[@]}"; do
+    case "$arg" in
+        --steps|--steps=*|--train-forever) has_steps=true ;;
+    esac
+done
+for arg in "${user_args[@]}"; do
+    case "$arg" in
+        --train-forever) has_forever=true ;;
+    esac
+done
+
+# Drop a default whenever the user explicitly provides the same flag.
+# This also makes --flag=value and --flag value behave identically.
+filtered_defaults=()
+i=0
+while [[ $i -lt ${#defaults[@]} ]]; do
+    flag="${defaults[$i]}"
+    value="${defaults[$((i + 1))]}"
+    user_has_flag=false
+    for arg in "${user_args[@]}"; do
+        case "$arg" in
+            "$flag"|"$flag"=*) user_has_flag=true; break ;;
+        esac
+    done
+    if [[ "$flag" == "--epochs" ]] && [[ "$has_steps" == "true" || "$has_forever" == "true" ]]; then
+        user_has_flag=true
+    fi
+    if [[ "$user_has_flag" == "true" ]]; then
+        i=$((i + 2))
+        continue
+    fi
+    filtered_defaults+=("$flag" "$value")
+    i=$((i + 2))
+done
+
+printf 'Running: python3 worldllm.py train'
+printf ' %q' "${filtered_defaults[@]}" "${user_args[@]}"
+printf '\n\n'
+
+exec python3 worldllm.py train "${filtered_defaults[@]}" "${user_args[@]}"

@@ -1,0 +1,752 @@
+# worldllm
+
+A small, self-bootstrapping world-model trainer for `world.txt`.
+
+It uses a decoder-only transformer implemented with **autograd + NumPy** (CPU-only), so it runs on Alpine/musl and other systems without a glibc PyTorch build. On the first run it creates `.venv-worldllm` with **uv**, installs the dependencies, and transparently restarts itself.
+
+## Quick start
+
+```bash
+python3 worldllm.py --help
+```
+
+```bash
+python3 worldllm.py train --run smoke --steps 20 --batch 8 --block-size 32 --layers 1 --heads 2 --dims 32 --mlp-mult 2 --warmup 2 --eval-interval 10 --sample-interval 10 --save-interval 10 --log-interval 1
+```
+
+The terminal live view is intentionally compact: it shows **loss + step/epoch + progress**. Everything else is in the live browser dashboard, which is much richer and updates live without reload:
+
+- full `model.summary()` table and architecture tree,
+- structured per-layer table with heads, head dimension, QKV/projection shapes, MLP shapes and parameter counts,
+- complete model and training configuration,
+- loss and learning-rate plots,
+- all live inference examples with ontology checks and clause breakdowns,
+- the complete semantic correctness table,
+- training metrics with loss trend, best value, best step, LR, grad, tokens/s, tokens seen, elapsed and semantic accuracy.
+
+The model is random at first. The examples look like gibberish early on and improve as training continues. That is intentional: you can watch the world model form. Examples refresh every **50 steps** by default; lower `--sample-interval` for faster updates, and use a lower `--sample-temperature` (e.g. `0.3`) for more deterministic output.
+
+The initial model summary, training configuration and browser URL stay in the shell scrollback. Below that, a compact live panel updates in place with loss and step/epoch. The browser dashboard updates live in parallel. After training, the full details are in the static report and all important final metrics are printed once in the terminal.
+
+If you omit `--run`, the trainer automatically picks the next free run number: `001`, `002`, `003`, ...
+
+## One-command start script
+
+`./start_test_run` clears the terminal and starts the 8-layer / 16-head / 256-dim run on `ontology_world.txt` with plateau LR. It passes `--run auto` by default, so every invocation creates the next free run; pass `--run <id>` to choose a run explicitly, or `--resume` to continue one.
+
+```bash
+./start_test_run
+```
+
+Every parameter can be overridden, in both forms:
+
+```bash
+./start_test_run --epochs 5
+```
+
+```bash
+./start_test_run --steps 100
+```
+
+```bash
+./start_test_run --layers=4 --heads=4 --dims=128
+```
+
+```bash
+./start_test_run --data world.txt
+```
+
+```bash
+./start_test_run --lr-schedule cosine --no-plot
+```
+
+`--steps` and `--train-forever` automatically drop the default `--epochs 50` to avoid a conflict. Set `NO_CLEAR=1` to skip the initial screen clear:
+
+```bash
+NO_CLEAR=1 ./start_test_run --steps 20
+```
+
+## Live browser dashboard
+
+Training starts a local web dashboard and prints:
+
+```text
+Live browser report: http://127.0.0.1:8765/
+Static report: runs/run_001/report.html
+```
+
+Open the URL in your browser. The page updates live via `fetch` every second — **no reload needed**.
+
+The interface uses a persistent left sidebar with a mini loss plot and grouped navigation, plus a sticky top bar with the run status, live metric chips and an **Update now** button. The button regenerates examples and semantic checks immediately from the current model snapshot, without waiting for the next sample interval.
+
+- **Overview:** content-quality/health banner, semantic-accuracy ring, training trend, best value/step and all metric cards,
+- **Playground:** a two-column prompt/prediction layout. Type your own prompt or use a quick prompt, choose temperature and max words, see live predictions from the current model snapshot — auto-refreshed every 3 seconds — and **save named results**, which persist in `runs/run_XXX/saved_predictions.jsonl`,
+- **Model:** full `model.summary()` table, architecture tree and structured layer table,
+- **Plots:** large loss plot, learning-rate plot and **semantic-accuracy-over-time plot**,
+- **Config:** complete model and training configuration,
+- **Semantic:** complete per-test correctness table with the step of the last check,
+- **Examples:** 12 varied live inference examples with ontology checks, clause breakdowns and the step at which they were generated (refreshed every 50 steps by default, or immediately via **Update now**),
+- **Saved:** all named predictions you saved from the Playground (also included in the static report).
+
+Navigation is grouped as **Monitor** (Overview, Playground), **Model** (Model, Plots, Config) and **Data** (Semantic, Examples, Saved). On narrow screens the sidebar collapses above the content.
+
+During training, `runs/run_XXX/report.html` redirects to the live URL. At the end it becomes the complete static report.
+
+Disable the web server with:
+
+```bash
+python3 worldllm.py train --run 001 --no-web
+```
+
+Use a custom port, or `0` for an automatic free port:
+
+```bash
+python3 worldllm.py train --run 001 --web-port 9000
+```
+
+## Latent Atlas
+
+The dashboard has a **Latent Atlas** tab (sidebar group *Interpret*) that opens a
+scientific instrument for the internals of the current model snapshot:
+
+- **Objects ↔ internals** — a direct 1:1 correspondence table: each real
+  ontology object, its raw residual fingerprint, the word its internal concept
+  decodes to, its distance from the real object's token embedding, and its
+  nearest other internal object. Self-decode, parent-decode, token alignment and
+  parent-probe rates are plotted across streams, so you can see *where* the
+  object identity survives. The Atlas opens on the final stream by default and
+  shows the selected stream in a badge everywhere.
+- **World-model lab** — internal k-nearest-neighbour graph overlaid on the
+  ontology, a counterfactual relation matrix `p(target | “subject is a/an”)`,
+  precision@k of internal neighbours against graph distance, graph margins
+  (edge vs sibling vs unrelated), causal layer/head ablation for a target
+  prediction, effective rank and TwoNN intrinsic dimension per stream,
+  Procrustes alignment to the final stream and to the graph spectrum,
+  representation-vs-graph-distance scatter, and a residual write decomposition
+  (attention vs MLP norm per block).
+- **Behavior & surgery** — a behavioural world-model audit that prompts the
+  model for every ontology edge, compares predicted vs true edges, shows a
+  confusion matrix and a model-belief graph; concept-direction surgery
+  (projecting a concept out of the residual stream at every layer); a
+  single-linkage dendrogram of the internal concept hierarchy; and a
+  decodability-vs-causality scatter.
+- **Arrows: ontology → internals** — five explicit correspondence views:
+  a bipartite map with one arrow per real object into its internal state (hover
+  reveals nearest internal neighbour and preservation), soft-flow ribbons to
+  internal clusters with a cluster-count control, an is-a operator quiver
+  (true edge vs learned `h(child)+d` vs residual, with alignment summary), a
+  layer-by-layer fan for one selected object (including child→parent arrows and
+  a parent-cosine curve), and a radial token→concept attribution view with top
+  contributors from attention rollout.
+- **Geometry of meaning** — the ontology graph (explicitly layer-free), mean
+  concept vectors in global PCA 2D/3D, is-a edges, and dashed residuals of the
+  linear fit `h(parent) ≈ h(child) + d`. **The situs graph is clickable:** click
+  any concept to focus it across the Atlas and open the **Network Localization**
+  panel, which shows the residual-neuron profile, MLP-unit profile, nearest
+  internal concept per layer, and a layer × concept co-activation map.
+- **Residual trajectories** — one sentence through every stream, in PCA 2D/3D,
+  plus the raw residual matrix and real-dimension 2D/3D slices.
+- **Heads & FFN** — attention heatmaps for every head, last-query attention,
+  head-role fingerprints (previous-token, self, entropy, subject attention),
+  FFN activations, top units, token geometry in FFN space, a CKA layer matrix,
+  a logit-lens table and attention rollout.
+- **Where is “cat is an animal”?** — leave-one-out parent probes, 5-fold CV
+  linearity, structural alignment, causal steering curves, the explicit
+  `cat → mammal → animal → thing` chain probabilities, direct logit attribution
+  (embedding / attention / MLP writes), and a tuned-lens vs logit-lens
+  comparison.
+- **Raw data** — download or copy the complete JSON used to draw every plot.
+- **Live prediction trace** — type a prompt and watch the last-position residual
+  stream for every generated token: paths across layers, logit lens, residual
+  norms, final-token attention and top FFN units. The same monitor is attached
+  to every Playground prediction.
+- **Milestones** — automatic and manual snapshots with stored atlas, weight /
+  activation distributions, TwoNN / Vietoris-Rips Betti curves, a big-picture
+  timeline, A/B comparison, joint-PCA or raw-dimension milestone geometry with
+  A→B arrows, an English narrative whose words are clickable and open the
+  supporting tools, and a prompt playground that runs against a chosen milestone.
+- **Control** — pause/resume training, save a milestone immediately, cap CPU
+  affinity and process memory, and inspect current CPU/RSS/GPU availability.
+  “Update now” also writes `dashboard_state.json` and a full
+  `latest_snapshot.json` (atlas + parameter/activation/TDA stats) to the run.
+
+Every method card states its idea and shows a KaTeX-rendered formula.
+Right-click a formula to see and copy the exact raw LaTeX. If KaTeX cannot be
+loaded (offline), the raw formula is shown instead. Static reports embed the
+final analysis snapshot, so the Atlas remains explorable after training.
+
+The Atlas is computed on demand and cached per training step; the JSON endpoint
+is `/atlas`. It works for data files without an ontology sidecar too — the
+graph/probe panels show empty states, while trajectories, attention, FFN, CKA
+and logit lens remain available.
+
+## What the model summary shows
+
+Example of the information printed before training:
+
+```text
+architecture         decoder-only transformer
+backend              autograd + numpy (CPU)
+tokenizer            word-chars
+vocab_size           511
+block_size / context 16
+layers (blocks)      2
+heads                2
+dims (n_embd)        32
+head_dim             16
+mlp_mult             3
+mlp_hidden           96
+total_params         38,176
+embedding_params     16,864
+transformer_params   21,248
+final_norm_params    64
+lm_head_params       tied to token_embedding
+trainable_params     38,176
+```
+
+The `model.summary()` table is an indented architecture tree, for example:
+
+```text
+Model                 pre-norm, residual stream, causal self-attention
+├─ token_embedding
+├─ position_embedding
+├─ blocks.0           residual stream, heads=2, head_dim=16
+│  ├─ ln1
+│  ├─ attn            heads=2, head_dim=16, qkv=(32,96), proj=(32,32)
+│  ├─ ln2
+│  └─ mlp             w1=(32,96), w2=(96,32), gelu
+├─ blocks.1           ...
+├─ ln_f
+└─ lm_head
+```
+
+Each block is a pre-norm residual block:
+
+```text
+x = x + attn(ln1(x))
+x = x + mlp(ln2(x))
+```
+
+## Recommended first real run
+
+```bash
+python3 worldllm.py train --run 001 --data world.txt --tokenizer word-chars --epochs 3 --batch-size 16 --block-size 64 --layers 2 --heads 2 --dims 64 --mlp-mult 4 --lr 1e-4 --warmup 100 --eval-interval 100 --sample-interval 200 --save-interval 200 --log-interval 10
+```
+
+`--epochs 3` means roughly three passes over the data. The exact `steps_per_epoch` is computed from the tokenizer, batch size, block size and gradient accumulation, and is shown in the model summary and dashboard.
+
+For a faster run, lower `--dims`, `--layers` or `--epochs`. For a better model, raise them.
+
+## Using the ontology world file
+
+`generate_ontology_world.py` builds a separate, strict hierarchical ontology and writes `ontology_world.txt`. The world is derived from a graph closure: taxonomy, converse statements, sibling disjointness, parts, abilities and relations.
+
+```bash
+python3 generate_ontology_world.py
+```
+
+```bash
+python3 worldllm.py train --run 010 --data ontology_world.txt --tokenizer word-chars --epochs 3 --batch-size 16 --block-size 64 --layers 2 --heads 2 --dims 64 --mlp-mult 4 --lr 1e-4 --warmup 100
+```
+
+`worldllm.py` also accepts any other compatible text file through `--data PATH`. On `--resume`, the saved data path is reused automatically.
+
+The generator also writes:
+
+- `ontology_world.svg` — directly viewable graph
+- `ontology_world.dot` — Graphviz source
+- `ontology_world.mmd` — Mermaid diagram
+- `ontology_world.ontology.json` — machine-readable ontology used by the semantic checker
+
+### Small ontology
+
+For faster experiments there is a much smaller world with the same structure:
+
+```bash
+python3 generate_ontology_small.py
+```
+
+This writes:
+
+- `ontology_world_small.txt` — about 124 KB, 92 nodes, 4.5k sentences
+- `ontology_world_small.ontology.json` — matching graph for the semantic checker
+
+Use it directly:
+
+```bash
+python3 worldllm.py train --run small --data ontology_world_small.txt --epochs 3 --layers 2 --heads 2 --dims 64 --mlp-mult 4 --block-size 32 --batch-size 16
+```
+
+```bash
+./start_test_run --data ontology_world_small.txt --epochs 10
+```
+
+It contains the same hierarchy (organism, animal, mammal, bird, fish, reptile, plant, objects, places, time, abstract) with a curated subset of species, body parts, food, tools, abilities and relations.
+
+### 50-word ontology
+
+A full 3 MB world built from only **50 distinct words**:
+
+```bash
+python3 generate_ontology_50.py
+```
+
+This writes:
+
+- `ontology_world_50.txt` — about 3 MB, **50 unique words**, many more combined sentences
+- `ontology_world_50.ontology.json` — matching graph for the semantic checker
+
+The vocabulary is deliberately tiny: `dog`, `cat`, `horse`, `cow`, `human`, `man`, `woman`, `animal`, `mammal`, `bird`, `fish`, `plant`, `body`, parts, `rock`, `water`, `air`, `fire`, `sun`, `moon`, `star`, `earth`, `meat`, and the small logical/action words.
+
+```bash
+python3 worldllm.py train --run tiny --data ontology_world_50.txt --epochs 5 --layers 2 --heads 2 --dims 64 --mlp-mult 4 --block-size 64 --batch-size 16
+```
+
+```bash
+./start_test_run --data ontology_world_50.txt --epochs 10
+```
+
+Regenerate the ontology file to an approximate size directly before training:
+
+```bash
+./start_test_run --data ontology_world_50.txt --epochs 1000 --recreate_ontology_file=5mb
+```
+
+`--recreate_ontology_file` accepts `500kb`, `5mb`, `1gb` or a byte count.
+If the existing file is already within ~5 % of the requested size and its
+`.ontology.json` sidecar exists, the generator is skipped. Without `--data`
+the flag regenerates `ontology_world_50.txt`.
+
+You can also set the target size:
+
+```bash
+python3 generate_ontology_50.py --target-bytes 500000 --out ontology_world_50_half.txt
+```
+
+## Semantic correctness check
+
+The trainer checks generated content against the ontology that produced the data. For each test prompt it reports the prediction, the rule that decides correctness, and correct/wrong. The dashboard shows a summary and the first rows live; the full table is printed at the end. The live inference examples also carry a `check` column with `correct` or `wrong`.
+
+Longer predictions are split into clauses. Each clause is tagged `[true]` or `[false]`, and the whole sentence gets an overall `correct` or `wrong`. A sentence counts as correct only if **all clauses are true and it ends with a dot**. Pronouns such as `it` are resolved to the previous subject, so chains like `a whale is a mammal so it is an animal` can be checked clause by clause.
+
+**The model never sees the ontology graph.** It is trained only on the text file. The `.ontology.json` sidecar is used after generation, only by the checker, to judge whether a prediction is valid.
+
+Examples of the rule logic:
+
+- `a cat is a` -> `mammal` is correct (`ancestor of cat`)
+- `a cat is a` -> `bat` is wrong
+- `a cat is not a` -> `bat` is correct (`disjoint from cat`)
+- `a cat is not a` -> `mammal` is wrong
+- `not every mammal is a` -> `nose` is correct: the object is disjoint from
+  the subject, so “not every mammal is a nose” is true. `not every X is Y` is
+  false only when Y is X or an ancestor of X (e.g. `not every dog is an animal`).
+
+Run the check on a saved model at any time:
+
+```bash
+python3 worldllm.py check --run 001 --checkpoint best
+```
+
+```bash
+python3 worldllm.py check --run 001 --checkpoint last --data ontology_world.txt
+```
+
+The percentage is also shown live in the dashboard after each sample interval. For data files without a `.ontology.json` sidecar, the ontology-based tests are skipped; the `can` tests still use facts parsed from the text.
+
+## Hyperparameters
+
+### Model
+
+| Flag | Meaning | Default |
+|---|---|---|
+| `--layers` | transformer blocks | `2` |
+| `--heads` | attention heads | `2` |
+| `--dims`, `--embd` | model / embedding dimension | `64` |
+| `--mlp-mult` | MLP hidden width multiplier | `4` |
+| `--mlp-size` | explicit MLP hidden size (`0` = `4 * dims`) | `0` |
+| `--block-size` | context length | `32` |
+| `--dropout` | dropout rate | `0.0` |
+| `--no-bias` | disable linear/layernorm bias | off |
+| `--no-tie-weights` | untie input/output embeddings | off |
+
+`--dims` must be divisible by `--heads`. Example: `--dims 128 --heads 4`.
+
+The MLP hidden size defaults to **4 x dims** (`--mlp-mult 4`). Set it explicitly with `--mlp-size`, for example `--dims 128 --mlp-size 1024`.
+
+### Training
+
+| Flag | Meaning | Default |
+|---|---|---|
+| `--batch-size`, `--batch` | micro batch size | `16` |
+| `--grad-accum` | gradient accumulation steps | `1` |
+| `--epochs` | number of passes over the data | `0` |
+| `--steps` | exact optimizer steps | `0` |
+| `--lr` | peak learning rate | `1e-4` |
+| `--min-lr` | final cosine learning rate | `1e-5` |
+| `--warmup` | warmup steps | `50` |
+| `--lr-schedule` | `cosine`, `linear`, `constant`, `step`, `plateau` | `cosine` |
+| `--lr-step-size` | steps per decay for `step` (0 = one epoch) | `0` |
+| `--lr-gamma` | decay factor for `step` | `0.5` |
+| `--plateau-patience` | evals without improvement before lowering LR | `3` |
+| `--plateau-factor` | LR multiplier when plateau triggers | `0.5` |
+| `--weight-decay` | AdamW decoupled weight decay | `0.01` |
+| `--l1-lambda` | L1 / Lasso penalty on weight matrices | `0.0` |
+| `--l2-lambda` | L2 penalty on weight matrices | `0.0` |
+| `--beta1`, `--beta2` | AdamW betas | `0.9`, `0.95` |
+| `--grad-clip` | gradient norm clip | `1.0` |
+| `--seed` | random seed | `1337` |
+| `--dtype` | `float32` or `float64` | `float32` |
+| `--device` | `auto` or `cpu` (backend is CPU-only) | `cpu` |
+| `--train-forever` | keep training until early stopping | off |
+| `--early-stop-patience` | stop after N epochs without val improvement | `0` (off) |
+| `--no-continue-prompt` | don't ask to continue when a run finishes | off |
+
+Use either `--epochs` or `--steps`, not both. `--train-forever` is used without either one.
+
+- `--train-forever` keeps training until early stopping; if `--early-stop-patience` is not given it defaults to `50`.
+- `--epochs N` computes `steps = ceil(N * steps_per_epoch)`.
+- `--steps N` uses exactly `N` optimizer steps.
+- If neither is given, a new run uses `max(500, min(5000, steps_per_epoch // 2))` steps (roughly half an epoch on large corpora).
+
+### Regularization
+
+Three independent regularizers are available:
+
+- `--weight-decay 0.01` — AdamW decoupled weight decay (default)
+- `--l1-lambda 1e-5` — L1 / Lasso penalty added to the training loss
+- `--l2-lambda 1e-5` — classic L2 penalty added to the training loss
+
+```bash
+./start_test_run --l1-lambda 1e-5
+```
+
+```bash
+./start_test_run --l2-lambda 1e-4
+```
+
+```bash
+python3 worldllm.py train --run reg --epochs 5 --l1-lambda 1e-5 --l2-lambda 1e-5 --weight-decay 0.01
+```
+
+L1/L2 are applied only to weight matrices (not biases or LayerNorm scalars) and only during training. Validation loss remains pure cross-entropy.
+
+### Dynamic learning rate
+
+The default is warmup + cosine decay. You can choose a different schedule:
+
+```bash
+python3 worldllm.py train --run lrcos --epochs 5 --lr 3e-4 --min-lr 3e-5 --lr-schedule cosine
+```
+
+```bash
+python3 worldllm.py train --run lrlin --epochs 5 --lr 3e-4 --min-lr 3e-5 --lr-schedule linear
+```
+
+```bash
+python3 worldllm.py train --run lrconst --epochs 5 --lr 3e-4 --lr-schedule constant
+```
+
+```bash
+python3 worldllm.py train --run lrstep --epochs 10 --lr 3e-4 --min-lr 3e-5 --lr-schedule step --lr-step-size 200 --lr-gamma 0.5
+```
+
+```bash
+python3 worldllm.py train --run lrplateau --epochs 20 --lr 3e-4 --min-lr 3e-5 --lr-schedule plateau --plateau-patience 3 --plateau-factor 0.5
+```
+
+With `plateau`, the LR is multiplied by `--plateau-factor` after `--plateau-patience` validation checks without improvement, and never goes below `--min-lr`. The current LR is shown in the dashboard and in the loss-plot title.
+
+### Logging and live samples
+
+| Flag | Meaning | Default |
+|---|---|---|
+| `--eval-interval` | steps between validation | `50` |
+| `--eval-batches` | validation batches per eval | `10` |
+| `--sample-interval` | steps between live examples (`0` disables) | `50` |
+| `--sample-count` | number of live prompts | `12` |
+| `--sample-max-words` | max generated words before stopping | `30` |
+| `--sample-temperature` | sampling temperature | `0.5` |
+| `--sample-top-k` | top-k sampling (`0` disables) | `20` |
+| `--log-interval` | dashboard update interval | `5` |
+| `--save-interval` | checkpoint interval | `100` |
+| `--no-plot` | disable the CLI loss plot | off |
+
+## Tokenizers
+
+```bash
+--tokenizer word-chars
+```
+
+```bash
+--tokenizer word
+```
+
+```bash
+--tokenizer chars
+```
+
+- `word-chars` (default): whole words plus each space, comma and dot as separate tokens.
+- `word`: whole words plus comma/dot; spaces are implicit.
+- `chars`: every character separately.
+
+Example for `word-chars`: `a dog is a mammal.` becomes `a`, ` `, `dog`, ` `, `is`, ` `, `a`, ` `, `mammal`, `.`
+
+Changing the tokenizer requires a new run (it changes the vocabulary). Resume keeps the tokenizer stored in the checkpoint.
+
+## Inference and play
+
+```bash
+python3 worldllm.py list
+```
+
+```bash
+python3 worldllm.py summary --run smoke
+```
+
+```bash
+python3 worldllm.py sample --run smoke --checkpoint best --prompt "a whale is a mammal so it is an" --max-words 12 --temperature 0.7
+```
+
+```bash
+python3 worldllm.py sample --run smoke --checkpoint best --prompt "a spider is an animal so it is not an" --max-words 12 --temperature 0
+```
+
+```bash
+python3 worldllm.py sample --run smoke --prompt "a dog is a mammal so a dog is an" --prompt "a cow can eat grass and a horse can eat" --prompt "not every animal is a" --max-words 20
+```
+
+```bash
+python3 worldllm.py play --run smoke --checkpoint best
+```
+
+Inside `play`:
+
+```text
+:quit
+:temp 0.7
+:topk 20
+:max 20
+:help
+```
+
+## Evaluate and resume
+
+```bash
+python3 worldllm.py eval --run smoke --checkpoint best --batches 50
+```
+
+```bash
+python3 worldllm.py train --run smoke --resume --epochs 2
+```
+
+```bash
+python3 worldllm.py train --run smoke --resume --steps 100
+```
+
+When resuming, new `--epochs` or `--steps` values are applied after loading the checkpoint. Architecture hyperparameters are taken from the checkpoint. `--resume` without `--run` auto-selects the run with the most recently modified `model_last.pkl`.
+
+The original data path is reused automatically from `config.json` when you resume, so you usually do not need to pass `--data` again. Pass `--data PATH` only if you want to resume on a different file.
+
+You can keep increasing the run length with `--resume`, for example from 100 steps to 300:
+
+```bash
+python3 worldllm.py train --run smoke --resume --steps 300
+```
+
+or from 2 epochs to 10:
+
+```bash
+python3 worldllm.py train --run smoke --resume --epochs 10
+```
+
+The same run folder is reused and `model_last.pkl` / `model_best.pkl` are updated.
+
+After training finishes, the final live inference examples and the final loss plot are printed again outside the live dashboard, so they remain visible in your terminal.
+
+## Warm-start a new run from an existing model
+
+`--resume` continues the same run and restores its optimizer state. To start a
+**new** run from an existing checkpoint while keeping the learned weights, use
+`--init-run` (existing run id) or `--init-from` (checkpoint file or run
+directory):
+
+```bash
+python3 worldllm.py train --init-run 001 --run fine1 --data ontology_world_50.txt --epochs 3 --lr 5e-5
+```
+
+```bash
+python3 worldllm.py train --init-from runs/run_001/model_best.pkl --run fine1 --data ontology_world_50.txt --steps 500 --lr 5e-5
+```
+
+```bash
+python3 worldllm.py train --init-from runs/run_001 --run fine1 --init-checkpoint best --data ontology_world_50.txt
+```
+
+What is copied and what is reset:
+
+- the transformer weights and LayerNorm parameters are copied when their shapes match,
+- token embeddings are remapped by **token string**, so a new corpus can add or remove words,
+- position embeddings are copied up to the shorter context and new positions are initialized,
+- the new run gets fresh optimizer state and starts at step 0,
+- architecture (layers, heads, dimensions, MLP, bias/tie settings) comes from the checkpoint,
+- the context length is preserved by default; pass `--block-size` explicitly to enlarge or shrink it,
+- vocabulary size adapts to the new data; pass `--data PATH` to switch corpus,
+- when `--data` is omitted, `--init-run`/`--init-from <run-dir>` reuse the source run's data path.
+
+The new `config.json` records `warm_start`, `init_from`, `init_step` and the
+token/context remap statistics for reproducibility. Warm starts usually like a
+smaller learning rate (for example `--lr 3e-5` to `1e-4`).
+
+You cannot combine `--resume` with `--init-run`/`--init-from`: the former
+continues a run, the latter starts a new one.
+
+This implements the same idea as PyTorch warm-starting with
+`load_state_dict(..., strict=False)` and Hugging Face fine-tuning from
+`from_pretrained`: reuse compatible weights, reinitialize what changed, and
+start a fresh optimizer. Native worldllm checkpoints are supported. External
+PyTorch/Hugging Face checkpoints are **not** directly loadable because this
+backend is autograd + NumPy; convert a compatible parameter dictionary into the
+worldllm checkpoint shape first if you need that.
+
+## Continue training when the run finishes
+
+In an interactive terminal, the trainer asks after the final summary:
+
+```text
+Continue training? Enter extra epochs (e.g. 5), or press Enter to finish:
+```
+
+Enter a number to train that many more epochs immediately. Press Enter or type `q` to stop. Disable the question with:
+
+```bash
+python3 worldllm.py train --run smoke --no-continue-prompt
+```
+
+## Early stopping and train forever
+
+Stop when validation loss has not improved for N epochs:
+
+```bash
+python3 worldllm.py train --run early --epochs 100 --early-stop-patience 50
+```
+
+Train forever until early stopping triggers:
+
+```bash
+python3 worldllm.py train --run forever --train-forever --early-stop-patience 50
+```
+
+With `--train-forever`, the total step count is extended automatically. The LR stays constant after warmup, and training stops when the validation loss has not improved for the patience window. The stop message shows the step and epoch where it stopped and where the best validation loss was reached.
+
+## Run folders
+
+A run lives in `runs/run_<id>/`:
+
+```text
+runs/run_001/
+  config.json
+  tokenizer.json
+  model_last.pkl
+  model_best.pkl
+  metrics.jsonl
+  samples.txt
+```
+
+Automatic run numbers (default):
+
+```bash
+python3 worldllm.py train --epochs 1
+```
+
+This creates `runs/run_001`, then `runs/run_002`, and so on.
+
+Custom run numbers:
+
+```bash
+python3 worldllm.py train --run 042 --epochs 1
+```
+
+```bash
+python3 worldllm.py sample --run 042 --prompt "a dog is a"
+```
+
+An existing run folder is never overwritten. Use a new `--run` id or `--resume`.
+
+## More training examples
+
+Bigger model:
+
+```bash
+python3 worldllm.py train --run 002 --epochs 5 --layers 4 --heads 4 --dims 128 --mlp-mult 4 --block-size 64 --batch-size 16 --grad-accum 2 --lr 3e-4 --warmup 200
+```
+
+Fast small model:
+
+```bash
+python3 worldllm.py train --run 003 --epochs 1 --layers 1 --heads 2 --dims 32 --mlp-mult 2 --block-size 32 --batch-size 8
+```
+
+Character-level tokenizer:
+
+```bash
+python3 worldllm.py train --run 004 --tokenizer chars --epochs 2 --layers 1 --heads 2 --dims 32 --block-size 64 --batch-size 8
+```
+
+Wider MLP and more context:
+
+```bash
+python3 worldllm.py train --run 005 --epochs 2 --layers 2 --heads 4 --dims 128 --mlp-mult 6 --block-size 128 --batch-size 8 --grad-accum 2
+```
+
+## Clear errors
+
+The trainer validates arguments before doing expensive work. Typical fixes:
+
+| Error | Fix |
+|---|---|
+| `Run folder already exists` | choose another `--run` id or pass `--resume` |
+| `Warm-starting a new run` with incompatible layers/heads/dims | match the checkpoint architecture, or start a fresh run |
+| `Checkpoint not found` | pass a valid `model_last.pkl` / `model_best.pkl`, a run directory, or `--init-run <id>` |
+| `Use either --resume or --init-from/--init-run` | `--resume` continues a run; `--init-*` starts a new one |
+| `--warmup ... exceeds the total number of steps` | lower `--warmup`, or increase `--epochs` / `--steps` |
+| `n_embd (...) must be divisible by n_head (...)` | use e.g. `--dims 128 --heads 4` |
+| `CUDA was requested ...` | use `--device cpu` (this backend is CPU-only) |
+| `Training data not found` | create `world.txt` or pass `--data PATH` |
+| `Out of memory` | lower `--batch-size`, `--block-size`, `--dims` or `--layers`; use `--grad-accum` |
+| plot unavailable | use `--no-plot`, or reinstall with `plotext==5.3.2` (bootstrap does this) |
+
+## Bootstrap details
+
+The first invocation with the system Python does this automatically:
+
+```bash
+uv venv .venv-worldllm --python /usr/bin/python3 --clear
+```
+
+```bash
+uv pip install --python .venv-worldllm/bin/python autograd rich plotext==5.3.2 numpy
+```
+
+Then it re-executes itself with `.venv-worldllm/bin/python`. Later runs reuse the environment.
+
+Useful environment variables:
+
+```bash
+WORLDLLM_NO_BOOTSTRAP=1
+```
+
+```bash
+WORLDLLM_PYTHON=/usr/bin/python3
+```
+
+- `WORLDLLM_NO_BOOTSTRAP=1` disables auto-install.
+- `WORLDLLM_PYTHON` chooses the Python executable for the uv venv. Default: the Python that started the script.
+
+## Notes
+
+- Backend: **autograd + NumPy**, CPU-only. This is deliberate for this Alpine/musl environment, where PyTorch is not reliable.
+- Early live examples are expected to be random. Watch the loss and examples improve together.
+- `world.txt` is about 1 MB. The automatic default is roughly half an epoch; use `--epochs` for full passes or `--steps` for an exact budget.
+- `--sample-interval 0` disables live examples if they slow training too much.
+- `--no-plot` keeps the dashboard compact for narrow terminals.
+```

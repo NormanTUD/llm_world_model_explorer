@@ -1,0 +1,558 @@
+{
+  "root": "thing",
+  "nodes": {
+    "dog": {
+      "parent": "mammal",
+      "plural": null,
+      "mass": false,
+      "unique": false
+    },
+    "chicken": {
+      "parent": "bird",
+      "plural": null,
+      "mass": false,
+      "unique": false
+    },
+    "year": {
+      "parent": "time",
+      "plural": null,
+      "mass": false,
+      "unique": false
+    },
+    "grass": {
+      "parent": "plant",
+      "plural": null,
+      "mass": true,
+      "unique": false
+    },
+    "cup": {
+      "parent": "made_object",
+      "plural": null,
+      "mass": false,
+      "unique": false
+    },
+    "wind": {
+      "parent": "air",
+      "plural": null,
+      "mass": true,
+      "unique": false
+    },
+    "air": {
+      "parent": "natural_object",
+      "plural": null,
+      "mass": true,
+      "unique": false
+    },
+    "blood": {
+      "parent": "body_part",
+      "plural": null,
+      "mass": true,
+      "unique": false
+    },
+    "man": {
+      "parent": "adult",
+      "plural": null,
+      "mass": false,
+      "unique": false
+    },
+    "girl": {
+      "parent": "child",
+      "plural": null,
+      "mass": false,
+      "unique": false
+    },
+    "river": {
+      "parent": "water_body",
+      "plural": null,
+      "mass": false,
+      "unique": false
+    },
+    "night": {
+      "parent": "time",
+      "plural": null,
+      "mass": false,
+      "unique": false
+    },
+    "ear": {
+      "parent": "body_part",
+      "plural": null,
+      "mass": false,
+      "unique": false
+    },
+    "forest": {
+      "parent": "land_area",
+      "plural": null,
+      "mass": false,
+      "unique": false
+    },
+    "mouth": {
+      "parent": "body_part",
+      "plural": null,
+      "mass": false,
+      "unique": false
+    },
+    "hand": {
+      "parent": "body_part",
+      "plural": null,
+      "mass": false,
+      "unique": false
+    },
+    "body_part": {
+      "parent": "object",
+      "plural": null,
+      "mass": false,
+      "unique": false
+    },
+    "earth": {
+      "parent": "natural_object",
+      "plural": null,
+      "mass": false,
+      "unique": true
+    },
+    "sea": {
+      "parent": "water_body",
+      "plural": null,
+      "mass": false,
+      "unique": false
+    },
+    "word": {
+      "parent": "abstract",
+      "plural": null,
+      "mass": false,
+      "unique": false
+    },
+    "boy": {
+      "parent": "child",
+      "plural": null,
+      "mass": false,
+      "unique": false
+    },
+    "cloud": {
+      "parent": "natural_object",
+      "plural": null,
+      "mass": false,
+      "unique": false
+    },
+    "object": {
+      "parent": "thing",
+      "plural": null,
+      "mass": false,
+      "unique": false
+    },
+    "heart": {
+      "parent": "body_part",
+      "plural": null,
+      "mass": false,
+      "unique": false
+    },
+    "cow": {
+      "parent": "mammal",
+      "plural": null,
+      "mass": false,
+      "unique": false
+    },
+    "animal": {
+      "parent": "organism",
+      "plural": null,
+      "mass": false,
+      "unique": false
+    },
+    "landform": {
+      "parent": "place",
+      "plural": null,
+      "mass": false,
+      "unique": false
+    },
+    "organism": {
+      "parent": "thing",
+      "plural": null,
+      "mass": false,
+      "unique": false
+    },
+    "natural_object": {
+      "parent": "object",
+      "plural": null,
+      "mass": false,
+      "unique": false
+    },
+    "moon": {
+      "parent": "natural_object",
+      "plural": null,
+      "mass": false,
+      "unique": true
+    },
+    "salmon": {
+      "parent": "fish",
+      "plural": null,
+      "mass": false,
+      "unique": false
+    },
+    "adult": {
+      "parent": "human",
+      "plural": null,
+      "mass": false,
+      "unique": false
+    },
+    "window": {
+      "parent": "made_object",
+      "plural": null,
+      "mass": false,
+      "unique": false
+    },
+    "field": {
+      "parent": "land_area",
+      "plural": null,
+      "mass": false,
+      "unique": false
+    },
+    "mountain": {
+      "parent": "landform",
+      "plural": null,
+      "mass": false,
+      "unique": false
+    },
+    "ice": {
+      "parent": "water",
+      "plural": null,
+      "mass": true,
+      "unique": false
+    },
+    "rock": {
+      "parent": "natural_object",
+      "plural": null,
+      "mass": false,
+      "unique": false
+    },
+    "foot": {
+      "parent": "body_part",
+      "plural": null,
+      "mass": false,
+      "unique": false
+    },
+    "table": {
+      "parent": "made_object",
+      "plural": null,
+      "mass": false,
+      "unique": false
+    },
+    "flower": {
+      "parent": "plant",
+      "plural": null,
+      "mass": false,
+      "unique": false
+    },
+    "bread": {
+      "parent": "food",
+      "plural": null,
+      "mass": true,
+      "unique": false
+    },
+    "milk": {
+      "parent": "food",
+      "plural": null,
+      "mass": true,
+      "unique": false
+    },
+    "fish": {
+      "parent": "animal",
+      "plural": null,
+      "mass": false,
+      "unique": false
+    },
+    "pen": {
+      "parent": "made_object",
+      "plural": null,
+      "mass": false,
+      "unique": false
+    },
+    "house": {
+      "parent": "made_object",
+      "plural": null,
+      "mass": false,
+      "unique": false
+    },
+    "horse": {
+      "parent": "mammal",
+      "plural": null,
+      "mass": false,
+      "unique": false
+    },
+    "mammal": {
+      "parent": "animal",
+      "plural": null,
+      "mass": false,
+      "unique": false
+    },
+    "sentence": {
+      "parent": "abstract",
+      "plural": null,
+      "mass": false,
+      "unique": false
+    },
+    "fruit": {
+      "parent": "food",
+      "plural": null,
+      "mass": false,
+      "unique": false
+    },
+    "duck": {
+      "parent": "bird",
+      "plural": null,
+      "mass": false,
+      "unique": false
+    },
+    "human": {
+      "parent": "mammal",
+      "plural": null,
+      "mass": false,
+      "unique": false
+    },
+    "eagle": {
+      "parent": "bird",
+      "plural": null,
+      "mass": false,
+      "unique": false
+    },
+    "time": {
+      "parent": "thing",
+      "plural": null,
+      "mass": false,
+      "unique": false
+    },
+    "day": {
+      "parent": "time",
+      "plural": null,
+      "mass": false,
+      "unique": false
+    },
+    "hill": {
+      "parent": "landform",
+      "plural": null,
+      "mass": false,
+      "unique": false
+    },
+    "tooth": {
+      "parent": "body_part",
+      "plural": null,
+      "mass": false,
+      "unique": false
+    },
+    "tree": {
+      "parent": "plant",
+      "plural": null,
+      "mass": false,
+      "unique": false
+    },
+    "woman": {
+      "parent": "adult",
+      "plural": null,
+      "mass": false,
+      "unique": false
+    },
+    "sun": {
+      "parent": "star",
+      "plural": null,
+      "mass": false,
+      "unique": true
+    },
+    "month": {
+      "parent": "time",
+      "plural": null,
+      "mass": false,
+      "unique": false
+    },
+    "turtle": {
+      "parent": "reptile",
+      "plural": null,
+      "mass": false,
+      "unique": false
+    },
+    "snow": {
+      "parent": "water",
+      "plural": null,
+      "mass": true,
+      "unique": false
+    },
+    "made_object": {
+      "parent": "object",
+      "plural": null,
+      "mass": false,
+      "unique": false
+    },
+    "reptile": {
+      "parent": "animal",
+      "plural": null,
+      "mass": false,
+      "unique": false
+    },
+    "knife": {
+      "parent": "made_object",
+      "plural": null,
+      "mass": false,
+      "unique": false
+    },
+    "abstract": {
+      "parent": "thing",
+      "plural": null,
+      "mass": false,
+      "unique": false
+    },
+    "cat": {
+      "parent": "mammal",
+      "plural": null,
+      "mass": false,
+      "unique": false
+    },
+    "body": {
+      "parent": "natural_object",
+      "plural": null,
+      "mass": false,
+      "unique": false
+    },
+    "head": {
+      "parent": "body_part",
+      "plural": null,
+      "mass": false,
+      "unique": false
+    },
+    "land_area": {
+      "parent": "place",
+      "plural": null,
+      "mass": false,
+      "unique": false
+    },
+    "number": {
+      "parent": "abstract",
+      "plural": null,
+      "mass": false,
+      "unique": false
+    },
+    "thing": {
+      "parent": null,
+      "plural": null,
+      "mass": false,
+      "unique": false
+    },
+    "nose": {
+      "parent": "body_part",
+      "plural": null,
+      "mass": false,
+      "unique": false
+    },
+    "name": {
+      "parent": "word",
+      "plural": null,
+      "mass": false,
+      "unique": false
+    },
+    "star": {
+      "parent": "natural_object",
+      "plural": null,
+      "mass": false,
+      "unique": false
+    },
+    "child": {
+      "parent": "human",
+      "plural": null,
+      "mass": false,
+      "unique": false
+    },
+    "hair": {
+      "parent": "body_part",
+      "plural": null,
+      "mass": true,
+      "unique": false
+    },
+    "food": {
+      "parent": "object",
+      "plural": null,
+      "mass": true,
+      "unique": false
+    },
+    "water_body": {
+      "parent": "place",
+      "plural": null,
+      "mass": false,
+      "unique": false
+    },
+    "rain": {
+      "parent": "water",
+      "plural": null,
+      "mass": true,
+      "unique": false
+    },
+    "skin": {
+      "parent": "body_part",
+      "plural": null,
+      "mass": true,
+      "unique": false
+    },
+    "plant": {
+      "parent": "organism",
+      "plural": null,
+      "mass": false,
+      "unique": false
+    },
+    "book": {
+      "parent": "made_object",
+      "plural": null,
+      "mass": false,
+      "unique": false
+    },
+    "apple": {
+      "parent": "fruit",
+      "plural": null,
+      "mass": false,
+      "unique": false
+    },
+    "bird": {
+      "parent": "animal",
+      "plural": null,
+      "mass": false,
+      "unique": false
+    },
+    "eye": {
+      "parent": "body_part",
+      "plural": null,
+      "mass": false,
+      "unique": false
+    },
+    "water": {
+      "parent": "natural_object",
+      "plural": null,
+      "mass": true,
+      "unique": false
+    },
+    "place": {
+      "parent": "thing",
+      "plural": null,
+      "mass": false,
+      "unique": false
+    },
+    "snake": {
+      "parent": "reptile",
+      "plural": null,
+      "mass": false,
+      "unique": false
+    },
+    "fire": {
+      "parent": "natural_object",
+      "plural": null,
+      "mass": true,
+      "unique": false
+    },
+    "door": {
+      "parent": "made_object",
+      "plural": null,
+      "mass": false,
+      "unique": false
+    },
+    "shark": {
+      "parent": "fish",
+      "plural": null,
+      "mass": false,
+      "unique": false
+    }
+  },
+  "disjoint_skip": []
+}

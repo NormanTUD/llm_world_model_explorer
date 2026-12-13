@@ -1,0 +1,96 @@
+{
+  "root": "thing",
+  "nodes": {
+    "thing": {
+      "parent": null
+    },
+    "animal": {
+      "parent": "thing"
+    },
+    "mammal": {
+      "parent": "animal"
+    },
+    "bird": {
+      "parent": "animal"
+    },
+    "fish": {
+      "parent": "animal"
+    },
+    "plant": {
+      "parent": "thing"
+    },
+    "dog": {
+      "parent": "mammal"
+    },
+    "cat": {
+      "parent": "mammal"
+    },
+    "horse": {
+      "parent": "mammal"
+    },
+    "cow": {
+      "parent": "mammal"
+    },
+    "human": {
+      "parent": "mammal"
+    },
+    "man": {
+      "parent": "human"
+    },
+    "woman": {
+      "parent": "human"
+    },
+    "body": {
+      "parent": "thing"
+    },
+    "head": {
+      "parent": "thing"
+    },
+    "hand": {
+      "parent": "thing"
+    },
+    "foot": {
+      "parent": "thing"
+    },
+    "eye": {
+      "parent": "thing"
+    },
+    "ear": {
+      "parent": "thing"
+    },
+    "nose": {
+      "parent": "thing"
+    },
+    "mouth": {
+      "parent": "thing"
+    },
+    "rock": {
+      "parent": "thing"
+    },
+    "water": {
+      "parent": "thing"
+    },
+    "air": {
+      "parent": "thing"
+    },
+    "fire": {
+      "parent": "thing"
+    },
+    "sun": {
+      "parent": "star"
+    },
+    "moon": {
+      "parent": "thing"
+    },
+    "star": {
+      "parent": "thing"
+    },
+    "earth": {
+      "parent": "thing"
+    },
+    "meat": {
+      "parent": "thing"
+    }
+  },
+  "disjoint_skip": []
+}

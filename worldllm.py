@@ -1,0 +1,12133 @@
+#!/usr/bin/env python3
+"""
+worldllm.py - a self-bootstrapping world-model LLM trainer.
+
+This implementation uses autograd + NumPy, so it runs on Alpine/musl and
+other systems without a glibc PyTorch build.  On first use uv installs
+the dependencies and the script transparently restarts itself.
+
+Examples:
+    python3 worldllm.py train --run 001
+    python3 worldllm.py train --run 002 --layers 4 --heads 4 --embd 128 \
+        --block-size 64 --batch-size 16 --steps 2000
+    python3 worldllm.py sample --run 001 --prompt "a whale is a mammal so it is an"
+    python3 worldllm.py play --run 001
+    python3 worldllm.py list
+    python3 worldllm.py summary --run 001
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import json
+import math
+import os
+import pathlib
+import pickle
+import random
+import re
+import resource
+import shutil
+import subprocess
+import sys
+import time
+import traceback
+import threading
+from html import escape as html_escape
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
+from dataclasses import asdict, dataclass, fields
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+# ---------------------------------------------------------------------------
+# self bootstrap with uv
+# ---------------------------------------------------------------------------
+
+SCRIPT_PATH = pathlib.Path(__file__).resolve()
+PROJECT_ROOT = SCRIPT_PATH.parent
+DEFAULT_DATA = PROJECT_ROOT / "world.txt"
+DEFAULT_RUNS = PROJECT_ROOT / "runs"
+VENV_DIR = PROJECT_ROOT / ".venv-worldllm"
+BOOTSTRAP_ENV = "WORLDLLM_BOOTSTRAPPED"
+NO_BOOTSTRAP_ENV = "WORLDLLM_NO_BOOTSTRAP"
+PYTHON_VERSION_ENV = "WORLDLLM_PYTHON"
+
+DEPENDENCIES = ("autograd", "rich", "plotext", "numpy")
+
+
+def _venv_python() -> pathlib.Path:
+    if os.name == "nt":
+        return VENV_DIR / "Scripts" / "python.exe"
+    return VENV_DIR / "bin" / "python"
+
+
+def _deps_available() -> bool:
+    for name in DEPENDENCIES:
+        if importlib.util.find_spec(name) is None:
+            return False
+    try:
+        import autograd  # noqa: F401
+        import rich  # noqa: F401
+        import plotext  # noqa: F401
+        import numpy  # noqa: F401
+        return getattr(plotext, "__version__", "") == "5.3.2"
+    except Exception:
+        return False
+
+
+def _bootstrap() -> None:
+    if os.environ.get(BOOTSTRAP_ENV) == "1":
+        return
+    if _deps_available():
+        return
+    if os.environ.get(NO_BOOTSTRAP_ENV) == "1":
+        print(
+            "Missing Python packages and %s=1 is set.\n"
+            "Install manually with:\n"
+            "  uv venv .venv-worldllm --python 3.12\n"
+            "  uv pip install --python .venv-worldllm/bin/python autograd rich 'plotext==5.3.2' numpy"
+            % NO_BOOTSTRAP_ENV,
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
+
+    uv = shutil.which("uv")
+    if uv is None:
+        print(
+            "uv is not installed or not on PATH.\n"
+            "Install uv first: https://docs.astral.sh/uv/  (curl -LsSf https://astral.sh/uv/install.sh | sh)\n"
+            "Then run this script again.",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
+
+    vpy = _venv_python()
+    if not vpy.exists():
+        if VENV_DIR.exists():
+            print(f"[bootstrap] removing broken environment: {VENV_DIR.name}")
+            shutil.rmtree(VENV_DIR, ignore_errors=True)
+        pyver = os.environ.get(PYTHON_VERSION_ENV, sys.executable)
+        print(f"[bootstrap] creating {VENV_DIR.name} with Python {pyver} via uv ...")
+        created = False
+        for candidate in (pyver, sys.executable, "3.13", "3.12", "3.11", "3.10"):
+            try:
+                subprocess.run(
+                    [uv, "venv", str(VENV_DIR), "--python", candidate, "--clear"],
+                    check=True,
+                )
+                created = True
+                break
+            except subprocess.CalledProcessError:
+                continue
+        if not created:
+            print(
+                "Could not create a Python environment with uv.\n"
+                "Set %s to a Python executable that exists, for example /usr/bin/python3."
+                % PYTHON_VERSION_ENV,
+                file=sys.stderr,
+            )
+            raise SystemExit(1)
+
+    check = subprocess.run(
+        [str(vpy), "-c", "import autograd, rich, numpy, plotext; assert plotext.__version__ == '5.3.2'"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    if check.returncode != 0:
+        print("[bootstrap] installing autograd, rich, plotext and numpy with uv ...")
+        try:
+            subprocess.run(
+                [uv, "pip", "install", "--python", str(vpy), "autograd", "rich", "plotext==5.3.2", "numpy"],
+                check=True,
+            )
+        except subprocess.CalledProcessError:
+            print(
+                "\nDependency installation failed.\n"
+                "Hints:\n"
+                "  - Check your internet connection.\n"
+                "  - You can retry, or create .venv-worldllm manually with uv.",
+                file=sys.stderr,
+            )
+            raise SystemExit(1)
+
+    env = os.environ.copy()
+    env[BOOTSTRAP_ENV] = "1"
+    print("[bootstrap] restarting with the project environment ...")
+    os.execve(str(vpy), [str(vpy), str(SCRIPT_PATH), *sys.argv[1:]], env)
+
+
+if __name__ == "__main__":
+    _bootstrap()
+
+# ---------------------------------------------------------------------------
+# heavy imports (available after bootstrap)
+# ---------------------------------------------------------------------------
+
+import autograd.numpy as np  # noqa: E402
+from autograd import grad  # noqa: E402
+import numpy as _np  # noqa: E402  (plain numpy for analysis / linear algebra)
+import atlas_analysis  # noqa: E402
+from rich import box  # noqa: E402
+from rich.console import Console, Group  # noqa: E402
+from rich.live import Live  # noqa: E402
+from rich.panel import Panel  # noqa: E402
+from rich.progress_bar import ProgressBar  # noqa: E402
+from rich.table import Table  # noqa: E402
+from rich.text import Text  # noqa: E402
+import plotext as plt  # noqa: E402
+
+console = Console(highlight=False)
+
+# ---------------------------------------------------------------------------
+# constants and default inference examples
+# ---------------------------------------------------------------------------
+
+TOKEN_PATTERNS = {
+    "word": re.compile(r"[a-z]+|[.,]"),
+    "word-chars": re.compile(r"[a-z]+|[ ,.]"),
+    "chars": re.compile(r"[a-z ,.]"),
+}
+TOKEN_RE = TOKEN_PATTERNS["word"]
+VALID_RUN_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+TOKENIZER_MODES = tuple(TOKEN_PATTERNS.keys())
+
+DEFAULT_PROMPTS = [
+    "a cat is a",
+    "a dog is not a",
+    "not every animal is a",
+    "not every mammal is a",
+    "a whale is a mammal so it is an",
+    "a spider is an animal so it is not an",
+    "a cow can eat",
+    "a horse can",
+    "a human can see a",
+    "a fish can swim in",
+    "a bird can",
+    "a cat can drink",
+    "a horse is a",
+    "a cow is a",
+    "a human is a",
+    "a man is a",
+    "a woman is a",
+    "a bird is an",
+    "a fish is an",
+    "a plant is a",
+    "a mammal is an",
+    "an animal is a",
+    "a dog is not a cat and a dog is not a",
+    "a horse is not a",
+    "a cow is not a",
+    "not every bird is a",
+    "not every fish is an",
+    "a dog can see a",
+    "a horse can eat",
+    "a cow can eat a",
+]
+
+# (prompt, test type, subject)
+SEMANTIC_TESTS = [
+    ("a cat is a", "is_a", "cat"),
+    ("a dog is a", "is_a", "dog"),
+    ("a whale is a", "is_a", "whale"),
+    ("a fish is a", "is_a", "fish"),
+    ("a mammal is an", "is_a", "mammal"),
+    ("a bird is an", "is_a", "bird"),
+    ("not every animal is a", "not_every", "animal"),
+    ("not every mammal is a", "not_every", "mammal"),
+    ("a cat is not a", "not_a", "cat"),
+    ("a dog is not a", "not_a", "dog"),
+    ("a whale is not a", "not_a", "whale"),
+    ("a fish is not a", "not_a", "fish"),
+    ("a bat is not a", "not_a", "bat"),
+    ("a spider is not an", "not_a", "spider"),
+    ("a frog is not a", "not_a", "frog"),
+    ("a dog can", "can_verb", "dog"),
+    ("a cat can", "can_verb", "cat"),
+    ("a bird can", "can_verb", "bird"),
+    ("a fish can", "can_verb", "fish"),
+    ("a human can", "can_verb", "human"),
+    ("a dog can see a", "can_see", "dog"),
+    ("a cat can see a", "can_see", "cat"),
+    ("a human can see a", "can_see", "human"),
+]
+
+# ---------------------------------------------------------------------------
+# configuration
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class ModelConfig:
+    vocab_size: int
+    block_size: int = 32
+    n_layer: int = 2
+    n_head: int = 2
+    n_embd: int = 64
+    mlp_mult: int = 4
+    mlp_size: int = 0
+    dropout: float = 0.0
+    bias: bool = True
+    tie_weights: bool = True
+
+
+@dataclass
+class TrainConfig:
+    batch_size: int = 16
+    grad_accum: int = 1
+    steps: int = 500
+    epochs: int = 0
+    steps_per_epoch: int = 0
+    lr: float = 1e-4
+    min_lr: float = 1e-5
+    warmup: int = 50
+    lr_schedule: str = "cosine"
+    lr_step_size: int = 0
+    lr_gamma: float = 0.5
+    plateau_patience: int = 3
+    plateau_factor: float = 0.5
+    weight_decay: float = 0.01
+    l1_lambda: float = 0.0
+    l2_lambda: float = 0.0
+    beta1: float = 0.9
+    beta2: float = 0.95
+    grad_clip: float = 1.0
+    eval_interval: int = 50
+    eval_batches: int = 10
+    sample_interval: int = 50
+    sample_count: int = 30
+    sample_max_words: int = 30
+    sample_temperature: float = 0.5
+    sample_top_k: int = 20
+    log_interval: int = 5
+    save_interval: int = 100
+    seed: int = 1337
+    device: str = "cpu"
+    dtype: str = "float32"
+    no_plot: bool = False
+    train_forever: bool = False
+    early_stop_patience: int = 0
+    no_continue_prompt: bool = False
+
+
+def mlp_hidden_size(config: ModelConfig) -> int:
+    return config.mlp_size if config.mlp_size > 0 else config.mlp_mult * config.n_embd
+
+
+def _filter_dataclass(cls, data: Dict[str, Any]):
+    allowed = {f.name for f in fields(cls)}
+    return {k: v for k, v in data.items() if k in allowed}
+
+
+# ---------------------------------------------------------------------------
+# errors and small utilities
+# ---------------------------------------------------------------------------
+
+
+class UserError(Exception):
+    def __init__(self, message: str, hint: Optional[str] = None):
+        super().__init__(message)
+        self.message = message
+        self.hint = hint
+
+
+def die(message: str, hint: Optional[str] = None, title: str = "error") -> None:
+    body = Text()
+    body.append(message, style="bold red")
+    if hint:
+        body.append("\n\n")
+        body.append(hint, style="white")
+    console.print(Panel(body, title=f"[bold red]{title}[/]", border_style="red"))
+    raise SystemExit(1)
+
+
+def safe_json_load(path: pathlib.Path) -> Dict[str, Any]:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        raise UserError(f"File not found: {path}")
+    except json.JSONDecodeError as exc:
+        raise UserError(
+            f"Could not parse JSON file: {path}",
+            f"JSON error: {exc}. Delete or repair the file and try again.",
+        )
+
+
+def append_jsonl(path: pathlib.Path, record: Dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(record, ensure_ascii=True) + "\n")
+
+
+def human_int(value: int) -> str:
+    return f"{value:,}"
+
+
+def now() -> str:
+    return time.strftime("%Y-%m-%d %H:%M:%S")
+
+
+# ---------------------------------------------------------------------------
+# tokenizer and data
+# ---------------------------------------------------------------------------
+
+
+class WordTokenizer:
+    def __init__(self, vocab: Sequence[str], mode: str = "word-chars"):
+        if mode not in TOKEN_PATTERNS:
+            raise UserError(
+                f"Unknown tokenizer mode: {mode!r}",
+                "Choose one of: " + ", ".join(TOKENIZER_MODES),
+            )
+        self.mode = mode
+        self.vocab = list(vocab)
+        self.stoi = {token: i for i, token in enumerate(self.vocab)}
+        self.itos = {i: token for i, token in enumerate(self.vocab)}
+        self.pad_id = self.stoi["<pad>"]
+        self.unk_id = self.stoi["<unk>"]
+
+    def __len__(self) -> int:
+        return len(self.vocab)
+
+    @classmethod
+    def from_text(cls, text: str, mode: str = "word-chars") -> "WordTokenizer":
+        pattern = TOKEN_PATTERNS[mode]
+        tokens = sorted(set(pattern.findall(text.lower())))
+        return cls(["<pad>", "<unk>", *tokens], mode)
+
+    def encode(self, text: str) -> List[int]:
+        pattern = TOKEN_PATTERNS[self.mode]
+        tokens = pattern.findall(text.lower())
+        return [self.stoi.get(token, self.unk_id) for token in tokens]
+
+    def decode(self, ids: Sequence[int]) -> str:
+        if self.mode == "word":
+            parts: List[str] = []
+            for raw in ids:
+                token = self.itos.get(int(raw), "<unk>")
+                if token in ("<pad>", "<unk>"):
+                    continue
+                if token in ".,":
+                    if parts:
+                        parts[-1] += token
+                    else:
+                        parts.append(token)
+                else:
+                    parts.append(token)
+            return " ".join(parts)
+        # word-chars and chars both store spaces/punctuation explicitly.
+        return "".join(
+            self.itos.get(int(raw), "")
+            for raw in ids
+            if self.itos.get(int(raw), "") not in ("<pad>", "<unk>")
+        )
+
+    def is_word_token(self, token: str) -> bool:
+        return bool(re.fullmatch(r"[a-z]+", token))
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {"type": "word", "mode": self.mode, "vocab": self.vocab}
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "WordTokenizer":
+        return cls(data["vocab"], data.get("mode", "word"))
+
+
+def read_data_text(path: pathlib.Path) -> str:
+    if not path.exists():
+        raise UserError(
+            f"Training data not found: {path}",
+            "Create world.txt first with `python3 generate_world.py`, or pass --data PATH.",
+        )
+    if not path.is_file():
+        raise UserError(f"Training data path is not a file: {path}")
+    text = path.read_text(encoding="utf-8")
+    if not text.strip():
+        raise UserError(f"Training data is empty: {path}")
+    return text
+
+
+def encode_and_split(text: str, tokenizer: WordTokenizer, val_fraction: float = 0.1):
+    ids = tokenizer.encode(text)
+    if len(ids) < 16:
+        raise UserError(
+            f"Training data is too small ({len(ids)} tokens).",
+            "Add more text or lower --block-size.",
+        )
+    data = np.asarray(ids, dtype=np.int64)
+    split = max(1, int(len(data) * (1.0 - val_fraction)))
+    split = min(split, len(data) - 1)
+    return data[:split], data[split:]
+
+
+def get_batch(
+    data: np.ndarray,
+    block_size: int,
+    batch_size: int,
+    rng: np.random.Generator,
+) -> Tuple[np.ndarray, np.ndarray]:
+    if len(data) <= block_size + 1:
+        raise UserError(
+            f"Not enough tokens for block size {block_size}: {len(data)} tokens in split.",
+            "Lower --block-size or use a larger --data file.",
+        )
+    high = len(data) - block_size - 1
+    ix = rng.integers(0, high, size=batch_size)
+    x = np.stack([data[i : i + block_size] for i in ix])
+    y = np.stack([data[i + 1 : i + block_size + 1] for i in ix])
+    return x, y
+
+
+# ---------------------------------------------------------------------------
+# tiny transformer in autograd / numpy
+# ---------------------------------------------------------------------------
+
+PARAM_NAMES: List[str] = []
+
+
+def _normal(rng: np.random.Generator, shape, std=0.02, dtype=np.float32):
+    return (rng.standard_normal(shape) * std).astype(dtype)
+
+
+def init_params(config: ModelConfig, rng: np.random.Generator, dtype=np.float32) -> Dict[str, np.ndarray]:
+    global PARAM_NAMES
+    C = config.n_embd
+    V = config.vocab_size
+    params: Dict[str, np.ndarray] = {}
+    params["token_embedding"] = _normal(rng, (V, C), 0.02, dtype)
+    params["position_embedding"] = _normal(rng, (config.block_size, C), 0.02, dtype)
+    for i in range(config.n_layer):
+        prefix = f"blocks.{i}"
+        params[f"{prefix}.ln1.g"] = np.ones(C, dtype=dtype)
+        params[f"{prefix}.ln1.b"] = np.zeros(C, dtype=dtype)
+        params[f"{prefix}.attn.wqkv"] = _normal(rng, (C, 3 * C), 0.02, dtype)
+        params[f"{prefix}.attn.bqkv"] = np.zeros(3 * C, dtype=dtype) if config.bias else None
+        params[f"{prefix}.attn.wproj"] = _normal(rng, (C, C), 0.02 / math.sqrt(2 * config.n_layer), dtype)
+        params[f"{prefix}.attn.bproj"] = np.zeros(C, dtype=dtype) if config.bias else None
+        params[f"{prefix}.ln2.g"] = np.ones(C, dtype=dtype)
+        params[f"{prefix}.ln2.b"] = np.zeros(C, dtype=dtype)
+        hidden = mlp_hidden_size(config)
+        params[f"{prefix}.mlp.w1"] = _normal(rng, (C, hidden), 0.02, dtype)
+        params[f"{prefix}.mlp.b1"] = np.zeros(hidden, dtype=dtype) if config.bias else None
+        params[f"{prefix}.mlp.w2"] = _normal(rng, (hidden, C), 0.02 / math.sqrt(2 * config.n_layer), dtype)
+        params[f"{prefix}.mlp.b2"] = np.zeros(C, dtype=dtype) if config.bias else None
+    params["lnf.g"] = np.ones(C, dtype=dtype)
+    params["lnf.b"] = np.zeros(C, dtype=dtype)
+    if not config.tie_weights:
+        params["lm_head"] = _normal(rng, (C, V), 0.02, dtype)
+    params = {k: v for k, v in params.items() if v is not None}
+    PARAM_NAMES = list(params.keys())
+    return params
+
+
+def pack_params(params: Dict[str, np.ndarray]) -> List[np.ndarray]:
+    return [params[name] for name in PARAM_NAMES]
+
+
+def unpack_params(flat: Sequence[np.ndarray]) -> Dict[str, np.ndarray]:
+    return {name: value for name, value in zip(PARAM_NAMES, flat)}
+
+
+def param_count(params: Dict[str, np.ndarray]) -> int:
+    return int(sum(p.size for p in params.values()))
+
+
+def layer_norm(x, g, b, eps=1e-5):
+    mu = np.mean(x, axis=-1, keepdims=True)
+    centered = x - mu
+    var = np.mean(centered * centered, axis=-1, keepdims=True)
+    return centered / np.sqrt(var + eps) * g + b
+
+
+def gelu(x):
+    return 0.5 * x * (1.0 + np.tanh(0.7978845608 * (x + 0.044715 * x * x * x)))
+
+
+def apply_dropout(x, p: float, train: bool, rng: Optional[np.random.Generator]):
+    if not train or p <= 0 or rng is None:
+        return x
+    keep = (rng.random(x.shape) >= p).astype(x.dtype) / (1.0 - p)
+    return x * keep
+
+
+def attention(params, prefix, x, config: ModelConfig, train: bool, rng):
+    B, T, C = x.shape
+    H = config.n_head
+    D = C // H
+    qkv = x @ params[f"{prefix}.attn.wqkv"]
+    if config.bias:
+        qkv = qkv + params[f"{prefix}.attn.bqkv"]
+    q = qkv[..., :C]
+    k = qkv[..., C : 2 * C]
+    v = qkv[..., 2 * C :]
+    q = np.transpose(q.reshape(B, T, H, D), (0, 2, 1, 3))
+    k = np.transpose(k.reshape(B, T, H, D), (0, 2, 1, 3))
+    v = np.transpose(v.reshape(B, T, H, D), (0, 2, 1, 3))
+    scores = (q @ np.transpose(k, (0, 1, 3, 2))) * (1.0 / math.sqrt(D))
+    mask = np.tril(np.ones((T, T), dtype=bool))
+    scores = np.where(mask, scores, -1e9)
+    scores = scores - np.max(scores, axis=-1, keepdims=True)
+    exp_scores = np.exp(scores)
+    att = exp_scores / np.sum(exp_scores, axis=-1, keepdims=True)
+    att = apply_dropout(att, config.dropout, train, rng)
+    y = att @ v
+    y = np.transpose(y, (0, 2, 1, 3)).reshape(B, T, C)
+    y = y @ params[f"{prefix}.attn.wproj"]
+    if config.bias:
+        y = y + params[f"{prefix}.attn.bproj"]
+    return y
+
+
+def mlp(params, prefix, x, config: ModelConfig, train: bool, rng):
+    h = x @ params[f"{prefix}.mlp.w1"]
+    if config.bias:
+        h = h + params[f"{prefix}.mlp.b1"]
+    h = gelu(h)
+    h = h @ params[f"{prefix}.mlp.w2"]
+    if config.bias:
+        h = h + params[f"{prefix}.mlp.b2"]
+    return apply_dropout(h, config.dropout, train, rng)
+
+
+def forward_logits(params, config: ModelConfig, idx: np.ndarray, train: bool = False, rng=None):
+    B, T = idx.shape
+    x = params["token_embedding"][idx] + params["position_embedding"][:T]
+    x = apply_dropout(x, config.dropout, train, rng)
+    for i in range(config.n_layer):
+        prefix = f"blocks.{i}"
+        h = layer_norm(x, params[f"{prefix}.ln1.g"], params[f"{prefix}.ln1.b"])
+        h = attention(params, prefix, h, config, train, rng)
+        x = x + apply_dropout(h, config.dropout, train, rng)
+        h = layer_norm(x, params[f"{prefix}.ln2.g"], params[f"{prefix}.ln2.b"])
+        h = mlp(params, prefix, h, config, train, rng)
+        x = x + apply_dropout(h, config.dropout, train, rng)
+    x = layer_norm(x, params["lnf.g"], params["lnf.b"])
+    if config.tie_weights:
+        logits = x @ params["token_embedding"].T
+    else:
+        logits = x @ params["lm_head"]
+    return logits
+
+
+def cross_entropy(logits, targets: np.ndarray):
+    V = logits.shape[-1]
+    m = np.max(logits, axis=-1, keepdims=True)
+    shifted = logits - m
+    logsumexp = np.log(np.sum(np.exp(shifted), axis=-1, keepdims=True))
+    log_probs = shifted - logsumexp
+    onehot = np.eye(V, dtype=logits.dtype)[targets]
+    return -np.mean(np.sum(onehot * log_probs, axis=-1))
+
+
+def loss_fn_for_batch(
+    config: ModelConfig,
+    x,
+    y,
+    train: bool,
+    rng,
+    l1_lambda: float = 0.0,
+    l2_lambda: float = 0.0,
+):
+    def loss_fn(flat):
+        params = unpack_params(flat)
+        logits = forward_logits(params, config, x, train=train, rng=rng)
+        loss = cross_entropy(logits, y)
+        if l1_lambda:
+            for param in params.values():
+                if param.ndim >= 2:
+                    loss = loss + l1_lambda * np.sum(np.abs(param))
+        if l2_lambda:
+            for param in params.values():
+                if param.ndim >= 2:
+                    loss = loss + l2_lambda * np.sum(param * param)
+        return loss
+
+    return loss_fn
+
+
+# ---------------------------------------------------------------------------
+# optimizer
+# ---------------------------------------------------------------------------
+
+
+class AdamW:
+    def __init__(self, params: Dict[str, np.ndarray], beta1=0.9, beta2=0.95, eps=1e-8):
+        self.beta1 = beta1
+        self.beta2 = beta2
+        self.eps = eps
+        self.m = {name: np.zeros_like(p) for name, p in params.items()}
+        self.v = {name: np.zeros_like(p) for name, p in params.items()}
+        self.t = 0
+
+    def state_dict(self):
+        return {"m": self.m, "v": self.v, "t": self.t}
+
+    def load_state_dict(self, state):
+        self.m = {k: np.asarray(v) for k, v in state["m"].items()}
+        self.v = {k: np.asarray(v) for k, v in state["v"].items()}
+        self.t = int(state["t"])
+
+    def step(self, params: Dict[str, np.ndarray], grads: Dict[str, np.ndarray], lr: float, weight_decay: float):
+        self.t += 1
+        b1 = self.beta1
+        b2 = self.beta2
+        bias1 = 1.0 - b1 ** self.t
+        bias2 = 1.0 - b2 ** self.t
+        for name, param in params.items():
+            g = grads[name]
+            m = b1 * self.m[name] + (1.0 - b1) * g
+            v = b2 * self.v[name] + (1.0 - b2) * (g * g)
+            self.m[name] = m
+            self.v[name] = v
+            mhat = m / bias1
+            vhat = v / bias2
+            update = mhat / (np.sqrt(vhat) + self.eps)
+            if param.ndim >= 2 and weight_decay:
+                update = update + weight_decay * param
+            param -= lr * update
+
+
+def clip_grads(grads: Dict[str, np.ndarray], clip: float) -> float:
+    total = 0.0
+    for g in grads.values():
+        total += float(np.sum(g * g))
+    norm = math.sqrt(total)
+    if norm > clip and norm > 0:
+        scale = clip / (norm + 1e-12)
+        for key in grads:
+            grads[key] = grads[key] * scale
+    return norm
+
+
+def lr_scale(step: int, config: TrainConfig) -> float:
+    if config.warmup > 0 and step < config.warmup:
+        return float(step + 1) / float(config.warmup)
+    if config.steps <= config.warmup:
+        return 1.0
+    floor = config.min_lr / config.lr if config.lr > 0 else 0.0
+    schedule = config.lr_schedule
+    if schedule == "constant":
+        return 1.0
+    if schedule == "plateau":
+        return 1.0
+    if config.train_forever:
+        return 1.0
+    if schedule == "step":
+        step_size = config.lr_step_size or config.steps_per_epoch or 1
+        decays = max(0, step // max(1, step_size))
+        return max(floor, config.lr_gamma ** decays)
+    progress = (step - config.warmup) / float(config.steps - config.warmup)
+    progress = min(max(progress, 0.0), 1.0)
+    if schedule == "linear":
+        return max(floor, 1.0 - progress)
+    cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
+    return max(floor, cosine)
+
+
+# ---------------------------------------------------------------------------
+# model summary and dashboard
+# ---------------------------------------------------------------------------
+
+
+def print_model_summary(
+    params: Dict[str, np.ndarray],
+    model_config: ModelConfig,
+    train_config: TrainConfig,
+    tokenizer: WordTokenizer,
+) -> None:
+    console.print()
+    console.rule("[bold cyan]MODEL SUMMARY[/]")
+    dims = model_config.n_embd
+    heads = model_config.n_head
+    head_dim = dims // heads
+    hidden = mlp_hidden_size(model_config)
+    vocab = model_config.vocab_size
+    block = model_config.block_size
+    total = param_count(params)
+    token_params = int(params["token_embedding"].size)
+    pos_params = int(params["position_embedding"].size)
+    block_params = sum(int(p.size) for name, p in params.items() if name.startswith("blocks."))
+    lnf_params = sum(int(p.size) for name, p in params.items() if name.startswith("lnf."))
+    lm_head_params = 0 if model_config.tie_weights else int(params["lm_head"].size)
+    embedding_params = token_params + pos_params
+
+    summary = Table(title="Model summary", box=box.ROUNDED, show_header=False)
+    summary.add_column("Key", style="cyan", no_wrap=True)
+    summary.add_column("Value", style="white")
+    rows = [
+        ("architecture", "decoder-only transformer"),
+        ("backend", "autograd + numpy (CPU)"),
+        ("tokenizer", tokenizer.mode),
+        ("vocab_size", human_int(vocab)),
+        ("block_size / context", str(block)),
+        ("layers (blocks)", str(model_config.n_layer)),
+        ("heads", str(heads)),
+        ("dims (n_embd)", str(dims)),
+        ("head_dim", str(head_dim)),
+        ("mlp_mult", str(model_config.mlp_mult)),
+        ("mlp_size", "auto (mlp_mult x dims)" if model_config.mlp_size == 0 else str(model_config.mlp_size)),
+        ("mlp_hidden", str(hidden)),
+        ("dropout", str(model_config.dropout)),
+        ("bias", str(model_config.bias)),
+        ("tie_weights", str(model_config.tie_weights)),
+        ("dtype", train_config.dtype),
+        ("total_params", human_int(total)),
+        ("embedding_params", human_int(embedding_params)),
+        ("transformer_params", human_int(block_params)),
+        ("final_norm_params", human_int(lnf_params)),
+        ("lm_head_params", "tied to token_embedding" if model_config.tie_weights else human_int(lm_head_params)),
+        ("trainable_params", human_int(total)),
+    ]
+    for key, value in rows:
+        summary.add_row(key, str(value))
+    console.print(summary)
+
+    layer_table = Table(title="model.summary() - architecture tree", box=box.ROUNDED)
+    layer_table.add_column("Layer", style="cyan", no_wrap=True)
+    layer_table.add_column("Type", style="magenta", no_wrap=True, width=11)
+    layer_table.add_column("Settings", style="white", overflow="fold")
+    layer_table.add_column("Params", justify="right", style="green", no_wrap=True)
+    layer_table.add_row(
+        "Model", "Transformer",
+        "pre-norm, residual stream, causal self-attention", human_int(total),
+    )
+    layer_table.add_row(
+        "├─ token_embedding", "Embed",
+        f"({human_int(vocab)},{dims})", human_int(token_params),
+    )
+    layer_table.add_row(
+        "├─ position_embedding", "Embed",
+        f"({block},{dims})", human_int(pos_params),
+    )
+    for i in range(model_config.n_layer):
+        prefix = f"blocks.{i}"
+        attn = sum(int(p.size) for name, p in params.items() if name.startswith(f"{prefix}.attn."))
+        mlp = sum(int(p.size) for name, p in params.items() if name.startswith(f"{prefix}.mlp."))
+        ln1 = sum(int(p.size) for name, p in params.items() if name.startswith(f"{prefix}.ln1."))
+        ln2 = sum(int(p.size) for name, p in params.items() if name.startswith(f"{prefix}.ln2."))
+        is_last_block = i == model_config.n_layer - 1
+        top = "└─" if is_last_block else "├─"
+        child = "   " if is_last_block else "│  "
+        layer_table.add_row(
+            f"{top} {prefix}", "Block",
+            f"residual stream, heads={heads}, head_dim={head_dim}",
+            human_int(ln1 + attn + ln2 + mlp),
+        )
+        layer_table.add_row(
+            f"{child}├─ ln1", "LN", f"({dims},)", human_int(ln1),
+        )
+        layer_table.add_row(
+            f"{child}├─ attn", "Attn",
+            f"heads={heads}, head_dim={head_dim}, qkv=({dims},{3 * dims}), proj=({dims},{dims})",
+            human_int(attn),
+        )
+        layer_table.add_row(
+            f"{child}├─ ln2", "LN", f"({dims},)", human_int(ln2),
+        )
+        layer_table.add_row(
+            f"{child}└─ mlp", "MLP",
+            f"w1=({dims},{hidden}), w2=({hidden},{dims}), gelu",
+            human_int(mlp),
+        )
+    layer_table.add_row(
+        "├─ ln_f", "LN", f"({dims},)", human_int(lnf_params),
+    )
+    if model_config.tie_weights:
+        layer_table.add_row(
+            "└─ lm_head", "Linear",
+            f"({dims},{human_int(vocab)}), tied to token_embedding", "0 extra",
+        )
+    else:
+        layer_table.add_row(
+            "└─ lm_head", "Linear",
+            f"({dims},{human_int(vocab)})", human_int(lm_head_params),
+        )
+    layer_table.add_section()
+    layer_table.add_row("TOTAL", "", "", human_int(total))
+    console.print(layer_table)
+    console.print(
+        "[dim]Each Block uses pre-norm and a residual stream: "
+        "x = x + attn(ln1(x)); x = x + mlp(ln2(x)).[/]"
+    )
+
+    info = Table(title="Training configuration", box=box.SIMPLE, show_header=False)
+    info.add_column("Key", style="cyan")
+    info.add_column("Value", style="white")
+    rows = [
+        ("batch_size", train_config.batch_size),
+        ("grad_accum", train_config.grad_accum),
+        ("epochs", train_config.epochs),
+        ("steps_per_epoch", train_config.steps_per_epoch),
+        ("steps", train_config.steps),
+        ("lr", train_config.lr),
+        ("min_lr", train_config.min_lr),
+        ("warmup", train_config.warmup),
+        ("lr_schedule", train_config.lr_schedule),
+        ("lr_step_size", train_config.lr_step_size),
+        ("lr_gamma", train_config.lr_gamma),
+        ("plateau_patience", train_config.plateau_patience),
+        ("plateau_factor", train_config.plateau_factor),
+        ("weight_decay", train_config.weight_decay),
+        ("l1_lambda", train_config.l1_lambda),
+        ("l2_lambda", train_config.l2_lambda),
+        ("dtype", train_config.dtype),
+        ("train_forever", train_config.train_forever),
+        ("early_stop_patience", train_config.early_stop_patience),
+        ("continue_prompt", not train_config.no_continue_prompt),
+    ]
+    for key, value in rows:
+        info.add_row(key, str(value))
+    console.print(info)
+
+
+def make_loss_plot(
+    train_hist: List[Tuple[int, float]],
+    val_hist: List[Tuple[int, float]],
+    width: int = 100,
+    height: int = 14,
+    current_step: Optional[int] = None,
+    steps_per_epoch: int = 0,
+    current_lr: Optional[float] = None,
+) -> str:
+    if not train_hist and not val_hist:
+        return "waiting for the first loss values ..."
+    try:
+        def downsample(hist: List[Tuple[int, float]]) -> List[Tuple[int, float]]:
+            if len(hist) <= 300:
+                return hist
+            stride = len(hist) // 300 + 1
+            sampled = hist[::stride]
+            if sampled[-1] != hist[-1]:
+                sampled.append(hist[-1])
+            return sampled
+
+        plt.clf()
+        plt.plotsize(max(30, width), max(6, height))
+        tr = downsample(train_hist)
+        va = downsample(val_hist)
+        if tr:
+            plt.plot([x for x, _ in tr], [y for _, y in tr], label="train", marker="braille")
+        if va:
+            plt.plot([x for x, _ in va], [y for _, y in va], label="val", marker="braille")
+        title = "loss"
+        if current_step is not None and steps_per_epoch > 0:
+            epoch = current_step / steps_per_epoch
+            title = f"loss  step={current_step}  epoch={epoch:.2f}"
+            if current_lr is not None:
+                title += f"  lr={current_lr:.2e}"
+        plt.title(title)
+        plt.xlabel("step")
+        plt.ylabel("loss")
+        plt.theme("dark")
+        return plt.build()
+    except Exception as exc:
+        return f"plot unavailable: {exc}"
+
+
+def make_lr_plot(
+    lr_hist: List[Tuple[int, float]],
+    width: int = 50,
+    height: int = 14,
+    current_step: Optional[int] = None,
+    steps_per_epoch: int = 0,
+) -> str:
+    if not lr_hist:
+        return "waiting for the first learning-rate values ..."
+    try:
+        def downsample(hist: List[Tuple[int, float]]) -> List[Tuple[int, float]]:
+            if len(hist) <= 300:
+                return hist
+            stride = len(hist) // 300 + 1
+            sampled = hist[::stride]
+            if sampled[-1] != hist[-1]:
+                sampled.append(hist[-1])
+            return sampled
+
+        plt.clf()
+        plt.plotsize(max(30, width), max(6, height))
+        values = downsample(lr_hist)
+        plt.plot([x for x, _ in values], [y for _, y in values], label="lr", marker="braille")
+        title = "learning rate"
+        if current_step is not None and steps_per_epoch > 0:
+            epoch = current_step / steps_per_epoch
+            title = f"learning rate  step={current_step}  epoch={epoch:.2f}"
+        plt.title(title)
+        plt.xlabel("step")
+        plt.ylabel("lr")
+        plt.theme("dark")
+        return plt.build()
+    except Exception as exc:
+        return f"plot unavailable: {exc}"
+
+
+def plots_renderable(
+    train_hist: List[Tuple[int, float]],
+    val_hist: List[Tuple[int, float]],
+    lr_hist: List[Tuple[int, float]],
+    current_step: int,
+    steps_per_epoch: int,
+    current_lr: float,
+    no_plot: bool,
+    show_lr: bool,
+    width: int,
+    height: int = 14,
+    title_prefix: str = "",
+):
+    if no_plot:
+        return Text("plot disabled with --no-plot", style="dim")
+    loss_panel = Panel(
+        Text.from_ansi(
+            make_loss_plot(
+                train_hist,
+                val_hist,
+                width=width,
+                height=height,
+                current_step=current_step,
+                steps_per_epoch=steps_per_epoch,
+                current_lr=current_lr,
+            )
+        ),
+        title=f"{title_prefix}loss",
+        border_style="green",
+    )
+    if not show_lr:
+        return loss_panel
+    lr_panel = Panel(
+        Text.from_ansi(
+            make_lr_plot(
+                lr_hist,
+                width=width,
+                height=height,
+                current_step=current_step,
+                steps_per_epoch=steps_per_epoch,
+            )
+        ),
+        title=f"{title_prefix}learning rate",
+        border_style="yellow",
+    )
+    return Group(lr_panel, loss_panel)
+
+
+class Dashboard:
+    def __init__(
+        self,
+        run_label: str,
+        model_config: ModelConfig,
+        train_config: TrainConfig,
+        dtype_name: str,
+        total_params: int,
+        prompts: Sequence[str],
+        params: Dict[str, np.ndarray],
+        data_label: str = "",
+        tokenizer_mode: str = "",
+    ):
+        self.run_label = run_label
+        self.model_config = model_config
+        self.train_config = train_config
+        self.dtype_name = dtype_name
+        self.total_params = total_params
+        self.params = params
+        self.prompts = list(prompts)
+        self.data_label = data_label
+        self.tokenizer_mode = tokenizer_mode
+        self.web_url: Optional[str] = None
+        self.tokens_per_step = (
+            train_config.batch_size * model_config.block_size * train_config.grad_accum
+        )
+        self.tokens_seen = 0
+        self.train_delta: Optional[float] = None
+        self.best_step: Optional[int] = None
+        self.train_hist: List[Tuple[int, float]] = []
+        self.val_hist: List[Tuple[int, float]] = []
+        self.lr_hist: List[Tuple[int, float]] = []
+        self.step = 0
+        self.latest_train: Optional[float] = None
+        self.latest_val: Optional[float] = None
+        self.latest_lr: float = train_config.lr
+        self.latest_tok_s: float = 0.0
+        self.latest_grad: float = 0.0
+        self.best_val: Optional[float] = None
+        self.status = "starting"
+        self.examples: List[Tuple[str, str, int, bool, str]] = []
+        self.examples_step: Optional[int] = None
+        self.semantic_results: List[Tuple[str, str, str, bool]] = []
+        self.semantic_accuracy: Optional[float] = None
+        self.semantic_step: Optional[int] = None
+        self.semantic_hist: List[Tuple[int, float, int, int]] = []
+        self.started = time.time()
+
+    def add_train(self, step: int, loss: float, lr: float, tok_s: float, grad: float) -> None:
+        previous = self.latest_train
+        self.step = step
+        self.latest_train = loss
+        self.latest_lr = lr
+        self.latest_tok_s = tok_s
+        self.latest_grad = grad
+        self.train_delta = None if previous is None else loss - previous
+        self.tokens_seen = (step + 1) * self.tokens_per_step
+        self.train_hist.append((step, loss))
+        self.lr_hist.append((step, lr))
+
+    def add_val(self, step: int, loss: float) -> None:
+        self.latest_val = loss
+        self.val_hist.append((step, loss))
+        if self.best_val is None or loss < self.best_val:
+            self.best_val = loss
+            self.best_step = step
+
+    def set_examples(self, examples: List[Tuple[str, str, int, bool, str]]) -> None:
+        self.examples = examples
+        self.examples_step = self.step
+
+    def set_semantic(self, results: List[Tuple[str, str, str, bool]], accuracy: float) -> None:
+        self.semantic_results = results
+        self.semantic_accuracy = accuracy
+        self.semantic_step = self.step
+        correct = sum(1 for *_, ok in results if ok)
+        total = len(results)
+        entry = (self.step, accuracy, correct, total)
+        if self.semantic_hist and self.semantic_hist[-1][0] == self.step:
+            self.semantic_hist[-1] = entry
+        else:
+            self.semantic_hist.append(entry)
+
+    def _model_summary(self) -> Panel:
+        dims = self.model_config.n_embd
+        heads = self.model_config.n_head
+        head_dim = dims // heads
+        vocab = self.model_config.vocab_size
+        block = self.model_config.block_size
+        total = param_count(self.params)
+        table = Table(title="model.summary()", box=box.SIMPLE_HEAVY, expand=False)
+        table.add_column("Module", style="cyan", no_wrap=True)
+        table.add_column("Type", style="magenta", no_wrap=True)
+        table.add_column("Output shape", style="white", no_wrap=True)
+        table.add_column("Heads", style="white", no_wrap=True)
+        table.add_column("Params", justify="right", style="green", no_wrap=True)
+        out = f"(batch,seq,{dims})"
+        token_params = int(self.params["token_embedding"].size)
+        pos_params = int(self.params["position_embedding"].size)
+        table.add_row("token_embedding", "Embedding", out, "-", human_int(token_params))
+        table.add_row("position_embedding", "Embedding", out, "-", human_int(pos_params))
+        for i in range(self.model_config.n_layer):
+            prefix = f"blocks.{i}"
+            block_params = sum(
+                int(p.size) for name, p in self.params.items() if name.startswith(prefix + ".")
+            )
+            table.add_row(
+                prefix,
+                "Block",
+                out,
+                f"{heads} x {head_dim}",
+                human_int(block_params),
+            )
+        lnf_params = sum(
+            int(p.size) for name, p in self.params.items() if name.startswith("lnf.")
+        )
+        table.add_row("ln_f", "LayerNorm", out, "-", human_int(lnf_params))
+        if self.model_config.tie_weights:
+            table.add_row("lm_head", "Linear", f"(batch,seq,{human_int(vocab)})", "-", "0 extra")
+        else:
+            table.add_row(
+                "lm_head", "Linear", f"(batch,seq,{human_int(vocab)})", "-",
+                human_int(int(self.params["lm_head"].size)),
+            )
+        table.add_section()
+        table.add_row("TOTAL", "", "", "", human_int(total))
+        return Panel(table, border_style="cyan")
+
+    def _semantic_table(self, limit: int = 6) -> Panel:
+        if not self.semantic_results:
+            return Panel(
+                Text("waiting for the first semantic check ...", style="dim"),
+                title="semantic check",
+                border_style="magenta",
+            )
+        correct_count = sum(1 for *_, ok in self.semantic_results if ok)
+        total = len(self.semantic_results)
+        accuracy = self.semantic_accuracy or 0.0
+        table = Table(
+            title=f"semantic check (greedy) - {correct_count}/{total} correct ({accuracy * 100:.1f}%)",
+            box=box.SIMPLE_HEAVY,
+            expand=True,
+        )
+        table.add_column("#", justify="right", style="dim", width=3)
+        table.add_column("prompt", style="cyan", ratio=2)
+        table.add_column("prediction", style="green", ratio=1)
+        table.add_column("rule", style="white", ratio=2)
+        table.add_column("result", justify="center", width=9)
+        for i, (prompt, prediction, rule, ok) in enumerate(self.semantic_results[:limit], 1):
+            table.add_row(
+                str(i),
+                Text(prompt),
+                Text(prediction or "-"),
+                Text(rule),
+                Text("correct", style="green") if ok else Text("wrong", style="red"),
+            )
+        if total > limit:
+            table.add_row(
+                "",
+                Text(f"{total - limit} more tests in the final table", style="dim"),
+                "", "", "",
+            )
+        return Panel(table, border_style="magenta")
+
+    def _header(self) -> Panel:
+        grid = Table.grid(padding=(0, 2))
+        for _ in range(4):
+            grid.add_column(justify="left")
+        head_dim = self.model_config.n_embd // self.model_config.n_head
+        hidden = mlp_hidden_size(self.model_config)
+        if self.model_config.mlp_size > 0:
+            mlp_label = f"{hidden} explicit"
+        else:
+            mlp_label = f"{hidden} ({self.model_config.mlp_mult}x dims)"
+        if self.train_config.train_forever:
+            target_epochs = "forever"
+        elif self.train_config.epochs > 0:
+            target_epochs = str(self.train_config.epochs)
+        else:
+            target_epochs = "steps"
+        grid.add_row(
+            Text(f"run {self.run_label}", style="bold cyan"),
+            Text(f"data {self.data_label or '-'}", style="white"),
+            Text(f"tokenizer {self.tokenizer_mode or '-'}", style="white"),
+            Text(f"dtype {self.dtype_name}", style="white"),
+        )
+        grid.add_row(
+            Text(
+                f"model L{self.model_config.n_layer} H{self.model_config.n_head} "
+                f"E{self.model_config.n_embd} B{self.model_config.block_size}",
+                style="white",
+            ),
+            Text(f"head_dim {head_dim}", style="white"),
+            Text(f"mlp {mlp_label}", style="white"),
+            Text(f"params {human_int(self.total_params)}", style="green"),
+        )
+        grid.add_row(
+            Text(f"lr_schedule {self.train_config.lr_schedule}", style="white"),
+            Text(
+                f"batch {self.train_config.batch_size}x{self.train_config.grad_accum}",
+                style="white",
+            ),
+            Text(f"target epochs {target_epochs}", style="white"),
+            Text(f"status {self.status}", style="yellow"),
+        )
+        return Panel(
+            Group(
+                grid,
+                Text(f"web {self.web_url or 'off'}", style="cyan"),
+            ),
+            title="[bold]run overview[/]",
+            border_style="cyan",
+            box=box.ROUNDED,
+        )
+
+    def _stats(self) -> Panel:
+        table = Table.grid(padding=(0, 2))
+        for _ in range(4):
+            table.add_column(justify="left")
+        train = "-" if self.latest_train is None else f"{self.latest_train:.4f}"
+        if self.train_delta is None:
+            trend = Text("")
+        elif self.train_delta < 0:
+            trend = Text(f"  ▼ {abs(self.train_delta):.4f}", style="green")
+        elif self.train_delta > 0:
+            trend = Text(f"  ▲ {self.train_delta:.4f}", style="red")
+        else:
+            trend = Text("  =", style="dim")
+        train_cell = Text.assemble(Text(f"train {train}", style="green"), trend)
+        val = "-" if self.latest_val is None else f"{self.latest_val:.4f}"
+        best = "-" if self.best_val is None else f"{self.best_val:.4f}"
+        if self.best_step is not None and self.train_config.steps_per_epoch > 0:
+            best += f" @ {self.best_step} ({self.best_step / self.train_config.steps_per_epoch:.1f} ep)"
+        elapsed = time.time() - self.started
+        if self.step > 0:
+            eta = elapsed / max(1, self.step) * max(0, self.train_config.steps - self.step)
+        else:
+            eta = 0.0
+        current_epoch = (
+            self.step / self.train_config.steps_per_epoch
+            if self.train_config.steps_per_epoch > 0
+            else 0.0
+        )
+        if self.semantic_results:
+            correct = sum(1 for *_, ok in self.semantic_results if ok)
+            total_checks = len(self.semantic_results)
+            acc = self.semantic_accuracy or 0.0
+            semantic = f"{correct}/{total_checks} ({acc * 100:.1f}%)"
+        else:
+            semantic = "-"
+        early = (
+            f"patience {self.train_config.early_stop_patience} ep"
+            if self.train_config.early_stop_patience > 0
+            else "off"
+        )
+        if self.best_step is not None and self.train_config.steps_per_epoch > 0:
+            since_best = f"{(self.step - self.best_step) / self.train_config.steps_per_epoch:.2f} ep"
+        else:
+            since_best = "-"
+        ms_per_step = (
+            1000.0 * self.tokens_per_step / self.latest_tok_s
+            if self.latest_tok_s > 0
+            else 0.0
+        )
+        table.add_row(
+            Text(f"step {self.step}/{self.train_config.steps}", style="cyan"),
+            Text(f"epoch {current_epoch:.2f}", style="dim"),
+            train_cell,
+            Text(f"val {val}", style="magenta"),
+        )
+        table.add_row(
+            Text(f"best {best}", style="magenta"),
+            Text(f"lr {self.latest_lr:.2e}", style="yellow"),
+            Text(f"grad {self.latest_grad:.2f}", style="yellow"),
+            Text(f"tok/s {self.latest_tok_s:,.0f}", style="white"),
+        )
+        table.add_row(
+            Text(f"tokens {human_int(self.tokens_seen)}", style="white"),
+            Text(f"elapsed {elapsed:,.0f}s", style="white"),
+            Text(f"eta {eta:,.0f}s", style="white"),
+            Text(f"ms/step {ms_per_step:,.0f}", style="white"),
+        )
+        table.add_row(
+            Text(f"best step {self.best_step if self.best_step is not None else '-'}", style="dim"),
+            Text(f"since best {since_best}", style="dim"),
+            Text(f"early stop {early}", style="dim"),
+            Text(f"semantic {semantic}", style="magenta"),
+        )
+        return Panel(table, title="training metrics", border_style="blue", box=box.ROUNDED)
+
+    def _progress(self) -> Panel:
+        completed = min(self.step, self.train_config.steps)
+        total = max(1, self.train_config.steps)
+        pct = 100.0 * completed / total
+        bar = ProgressBar(total=total, completed=completed, width=48, complete_style="green")
+        return Panel(
+            Group(
+                Text(f"{pct:5.1f}%  {completed:,} / {total:,} steps", style="white"),
+                bar,
+            ),
+            title="progress",
+            border_style="cyan",
+            box=box.ROUNDED,
+        )
+
+    def _examples_table(self, limit: int = 4) -> Panel:
+        table = Table(
+            title=(
+                f"live inference examples (first {limit}, full table after training; "
+                f"max {self.train_config.sample_max_words} words, stop at dot, checked against ontology)"
+            ),
+            box=box.SIMPLE_HEAVY,
+            expand=True,
+        )
+        table.add_column("#", justify="right", style="dim", width=3)
+        table.add_column("prompt", style="cyan", ratio=2)
+        table.add_column("continuation", style="green", ratio=3)
+        table.add_column("words", justify="right", style="yellow", width=7)
+        table.add_column("check", justify="center", width=9)
+        table.add_column("rule", style="white", ratio=2)
+        if not self.examples:
+            table.add_row("", Text("waiting for the first sample ...", style="dim"), "", "", "", "")
+        else:
+            for i, (prompt, continuation, words, correct, rule) in enumerate(
+                self.examples[:limit], 1
+            ):
+                status = Text("correct", style="green") if correct else Text("wrong", style="red")
+                table.add_row(
+                    str(i),
+                    Text(prompt),
+                    Text(continuation),
+                    str(words),
+                    status,
+                    Text(rule or "-"),
+                )
+            if len(self.examples) > limit:
+                table.add_row(
+                    "",
+                    Text(f"{len(self.examples) - limit} more examples in the final table", style="dim"),
+                    "", "", "", "",
+                )
+        return Panel(table, border_style="green")
+
+    def render(self):
+        current_epoch = (
+            self.step / self.train_config.steps_per_epoch
+            if self.train_config.steps_per_epoch > 0
+            else 0.0
+        )
+        train = "-" if self.latest_train is None else f"{self.latest_train:.4f}"
+        val = "-" if self.latest_val is None else f"{self.latest_val:.4f}"
+        best = "-" if self.best_val is None else f"{self.best_val:.4f}"
+        line = Text.assemble(
+            Text(f"step {self.step}/{self.train_config.steps}", style="bold cyan"),
+            Text(f"  epoch {current_epoch:.2f}", style="white"),
+            Text(f"  train {train}", style="green"),
+            Text(f"  val {val}", style="magenta"),
+            Text(f"  best {best}", style="magenta"),
+        )
+        total = max(1, self.train_config.steps)
+        completed = min(self.step, total)
+        bar = ProgressBar(
+            total=total,
+            completed=completed,
+            width=max(20, console.width - 20),
+            complete_style="green",
+        )
+        web_panel = Panel(
+            Text(
+                f"Live browser: {self.web_url if self.web_url else 'off (--no-web)'}",
+                style="bold cyan",
+            ),
+            title="browser",
+            border_style="cyan",
+            box=box.ROUNDED,
+        )
+        progress_panel = Panel(
+            Group(line, bar),
+            title="progress",
+            border_style="cyan",
+            box=box.ROUNDED,
+        )
+        loss_panel = Panel(
+            Text.from_ansi(
+                make_loss_plot(
+                    self.train_hist,
+                    self.val_hist,
+                    width=max(40, console.width - 4),
+                    height=12,
+                    current_step=self.step,
+                    steps_per_epoch=self.train_config.steps_per_epoch,
+                    current_lr=None,
+                )
+            ),
+            title="loss",
+            border_style="green",
+            box=box.ROUNDED,
+        )
+        return Group(web_panel, progress_panel, loss_panel)
+
+
+# ---------------------------------------------------------------------------
+# checkpointing
+# ---------------------------------------------------------------------------
+
+
+def save_checkpoint(
+    path: pathlib.Path,
+    params: Dict[str, np.ndarray],
+    optimizer: AdamW,
+    step: int,
+    best_val: Optional[float],
+    history: Dict[str, List[Tuple[int, float]]],
+    model_config: ModelConfig,
+    train_config: TrainConfig,
+    tokenizer: WordTokenizer,
+    lr_multiplier: float = 1.0,
+) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "format": "worldllm-autograd-v1",
+        "step": step,
+        "best_val": best_val,
+        "history": history,
+        "model_config": asdict(model_config),
+        "train_config": asdict(train_config),
+        "tokenizer": tokenizer.to_dict(),
+        "params": params,
+        "optimizer": optimizer.state_dict(),
+        "lr_multiplier": lr_multiplier,
+        "saved_at": now(),
+    }
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    with tmp.open("wb") as handle:
+        pickle.dump(payload, handle, protocol=pickle.HIGHEST_PROTOCOL)
+    tmp.replace(path)
+
+
+def load_checkpoint(path: pathlib.Path) -> Dict[str, Any]:
+    if not path.exists():
+        raise UserError(
+            f"Checkpoint not found: {path}",
+            "Train first with `python3 worldllm.py train --run <id>`, or pass --run to an existing run.",
+        )
+    try:
+        with path.open("rb") as handle:
+            payload = pickle.load(handle)
+        global PARAM_NAMES
+        PARAM_NAMES = list(payload.get("params", {}).keys())
+        return payload
+    except Exception as exc:
+        raise UserError(
+            f"Could not load checkpoint: {path}",
+            f"{exc}\nThe checkpoint may be corrupted or from an incompatible version.",
+        )
+
+
+def load_run(
+    run_dir: pathlib.Path,
+    checkpoint_name: str = "last",
+):
+    if not run_dir.exists():
+        raise UserError(
+            f"Run folder not found: {run_dir}",
+            "Use `python3 worldllm.py list` to see available runs.",
+        )
+    ckpt_path = run_dir / f"model_{checkpoint_name}.pkl"
+    payload = load_checkpoint(ckpt_path)
+    model_config = ModelConfig(**_filter_dataclass(ModelConfig, payload["model_config"]))
+    train_config = TrainConfig(**_filter_dataclass(TrainConfig, payload["train_config"]))
+    tokenizer = WordTokenizer.from_dict(payload["tokenizer"])
+    params = payload["params"]
+    return params, tokenizer, model_config, train_config, payload, ckpt_path
+
+
+def latest_run_id(out_dir: pathlib.Path) -> Optional[str]:
+    """Return the run id with the most recently modified last checkpoint."""
+    candidates: List[Tuple[float, str]] = []
+    if out_dir.exists():
+        for child in out_dir.iterdir():
+            if not child.is_dir() or not child.name.startswith("run_"):
+                continue
+            checkpoint = child / "model_last.pkl"
+            if checkpoint.exists():
+                candidates.append((checkpoint.stat().st_mtime, child.name[4:]))
+    if not candidates:
+        return None
+    return max(candidates)[1]
+
+
+def resolve_init_checkpoint(
+    out_dir: pathlib.Path,
+    spec: str,
+    checkpoint_name: str = "last",
+) -> Tuple[pathlib.Path, Optional[pathlib.Path]]:
+    """Resolve a checkpoint file or a run directory to (checkpoint, config)."""
+    path = pathlib.Path(spec).expanduser()
+    if path.is_dir():
+        candidate = path / f"model_{checkpoint_name}.pkl"
+        if not candidate.exists():
+            candidate = path / "model_last.pkl"
+        if not candidate.exists():
+            raise UserError(
+                f"No checkpoint found in: {path}",
+                "Pass a run directory containing model_last.pkl, or a checkpoint file.",
+            )
+        config = path / "config.json"
+        return candidate, config if config.exists() else None
+    if not path.exists():
+        # convenience: treat a bare run id as a run inside --out
+        run_candidate = out_dir / f"run_{spec}"
+        if run_candidate.is_dir():
+            return resolve_init_checkpoint(out_dir, str(run_candidate), checkpoint_name)
+        raise UserError(
+            f"Checkpoint not found: {path}",
+            "Pass an existing model_last.pkl / model_best.pkl or a run directory.",
+        )
+    config = path.parent / "config.json"
+    return path, config if config.exists() else None
+
+
+def cli_flag_present(flag: str) -> bool:
+    return any(arg == flag or arg.startswith(flag + "=") for arg in sys.argv[1:])
+
+
+def apply_checkpoint_arch_to_args(
+    args: argparse.Namespace,
+    payload: Dict[str, Any],
+    allow_block_override: bool = False,
+) -> ModelConfig:
+    """Force architecture flags to the checkpoint's architecture.
+
+    A warm start can change the corpus, vocabulary and context length, but the
+    transformer shape must stay the same so every non-embedding tensor can be
+    copied. For --resume this is exactly the old behaviour; for --init-from it
+    prevents incompatible CLI defaults from silently creating a different model.
+    """
+    config = ModelConfig(**_filter_dataclass(ModelConfig, payload["model_config"]))
+    args.layers = config.n_layer
+    args.heads = config.n_head
+    args.embd = config.n_embd
+    args.mlp_mult = config.mlp_mult
+    args.mlp_size = config.mlp_size
+    args.no_bias = not config.bias
+    args.no_tie_weights = not config.tie_weights
+    if getattr(args, "resume", False) or not allow_block_override:
+        args.block_size = config.block_size
+    return config
+
+
+def warm_start_params(
+    payload: Dict[str, Any],
+    model_config: ModelConfig,
+    tokenizer: WordTokenizer,
+    rng: np.random.Generator,
+    dtype,
+) -> Tuple[Dict[str, np.ndarray], Dict[str, Any]]:
+    """Load weights from an older checkpoint into a (possibly) new vocabulary.
+
+    Non-embedding tensors are copied when their shapes match. Token and
+    position embeddings are remapped by token string and by position index, so
+    a new corpus with additional words or a longer context can warm-start from
+    an existing model instead of starting from random weights.
+    """
+    old_config = ModelConfig(**_filter_dataclass(ModelConfig, payload["model_config"]))
+    for field in ("n_layer", "n_head", "n_embd", "mlp_mult", "mlp_size", "bias", "tie_weights"):
+        if getattr(old_config, field) != getattr(model_config, field):
+            raise UserError(
+                f"Cannot warm-start: architecture field {field!r} differs "
+                f"({getattr(old_config, field)!r} -> {getattr(model_config, field)!r}).",
+                "Keep --layers/--heads/--embd/--mlp-* and --no-bias/--no-tie-weights "
+                "compatible with the checkpoint, or start a new random run.",
+            )
+    old_params = payload["params"]
+    for required in ("token_embedding", "position_embedding"):
+        if required not in old_params:
+            raise UserError(
+                f"Checkpoint is missing {required!r}.",
+                "Use a checkpoint produced by this worldllm version.",
+            )
+    old_tokenizer = WordTokenizer.from_dict(payload["tokenizer"])
+    new_params = init_params(model_config, rng, dtype)
+    copied = 0
+    skipped: List[str] = []
+    for name, old_value in old_params.items():
+        if name in ("token_embedding", "position_embedding", "lm_head"):
+            continue
+        new_value = new_params.get(name)
+        if new_value is not None and tuple(new_value.shape) == tuple(np.asarray(old_value).shape):
+            new_params[name] = np.asarray(old_value, dtype=new_value.dtype).copy()
+            copied += 1
+        else:
+            skipped.append(name)
+
+    old_embedding = np.asarray(old_params["token_embedding"])
+    new_embedding = np.asarray(new_params["token_embedding"]).copy()
+    mapped_tokens = 0
+    for token, old_id in old_tokenizer.stoi.items():
+        new_id = tokenizer.stoi.get(token)
+        if new_id is None or old_id >= old_embedding.shape[0] or new_id >= new_embedding.shape[0]:
+            continue
+        new_embedding[new_id] = old_embedding[old_id]
+        mapped_tokens += 1
+    new_params["token_embedding"] = new_embedding
+
+    if "lm_head" in old_params and "lm_head" in new_params:
+        old_head = np.asarray(old_params["lm_head"])
+        new_head = np.asarray(new_params["lm_head"]).copy()
+        for token, old_id in old_tokenizer.stoi.items():
+            new_id = tokenizer.stoi.get(token)
+            if new_id is None or old_id >= old_head.shape[0] or new_id >= new_head.shape[0]:
+                continue
+            new_head[new_id] = old_head[old_id]
+        new_params["lm_head"] = new_head
+
+    old_position = np.asarray(old_params["position_embedding"])
+    new_position = np.asarray(new_params["position_embedding"]).copy()
+    shared_positions = min(old_position.shape[0], new_position.shape[0])
+    new_position[:shared_positions] = old_position[:shared_positions]
+    new_params["position_embedding"] = new_position
+
+    new_tokens = sum(1 for token in tokenizer.stoi if token not in old_tokenizer.stoi)
+    stats = {
+        "copied_params": copied,
+        "skipped_params": skipped,
+        "mapped_tokens": mapped_tokens,
+        "new_tokens": new_tokens,
+        "old_step": int(payload.get("step", 0)),
+        "old_best_val": payload.get("best_val"),
+        "old_context": int(old_config.block_size),
+        "new_context": int(model_config.block_size),
+        "old_vocab": int(len(old_tokenizer)),
+        "new_vocab": int(len(tokenizer)),
+    }
+    return new_params, stats
+
+
+# ---------------------------------------------------------------------------
+# generation helpers
+# ---------------------------------------------------------------------------
+
+
+def prettify_continuation(continuation: str, mode: str = "word") -> str:
+    if not continuation:
+        return ""
+    if mode != "word":
+        return continuation
+    if continuation[0] in ".,":
+        return continuation
+    return " " + continuation
+
+
+def generate_for_prompt(
+    params: Dict[str, np.ndarray],
+    model_config: ModelConfig,
+    tokenizer: WordTokenizer,
+    prompt: str,
+    max_words: int,
+    temperature: float,
+    top_k: int,
+    rng: np.random.Generator,
+) -> Tuple[str, int]:
+    prompt_ids_text = prompt
+    if tokenizer.mode != "word" and prompt_ids_text and not prompt_ids_text.endswith(" "):
+        prompt_ids_text += " "
+    ids = tokenizer.encode(prompt_ids_text)
+    if not ids:
+        ids = [tokenizer.unk_id]
+    if len(ids) > model_config.block_size:
+        ids = ids[-model_config.block_size :]
+    idx = np.asarray([ids], dtype=np.int64)
+    stop_id = tokenizer.stoi.get(".", None)
+    generated: List[int] = []
+    words = 0
+    prev_letter = False
+    max_new_tokens = max_words * 16 + 16
+    for _ in range(max_new_tokens):
+        idx_cond = idx[:, -model_config.block_size :]
+        logits = forward_logits(params, model_config, idx_cond, train=False)
+        logits = np.asarray(logits[0, -1, :], dtype=np.float64)
+        if temperature <= 0:
+            next_id = int(np.argmax(logits))
+        else:
+            logits = logits / max(temperature, 1e-8)
+            if top_k > 0:
+                top = np.argpartition(logits, -min(top_k, len(logits)))[-min(top_k, len(logits)) :]
+                keep = np.full_like(logits, -np.inf)
+                keep[top] = logits[top]
+                logits = keep
+            logits = logits - np.max(logits)
+            probs = np.exp(logits)
+            probs = probs / np.sum(probs)
+            next_id = int(rng.choice(len(probs), p=probs))
+        idx = np.concatenate([idx, np.asarray([[next_id]], dtype=np.int64)], axis=1)
+        if next_id in (tokenizer.pad_id, tokenizer.unk_id):
+            continue
+        token = tokenizer.itos.get(next_id)
+        if token is None:
+            continue
+        generated.append(next_id)
+        if token == ".":
+            break
+        if tokenizer.mode == "chars":
+            is_letter = token.isalpha()
+            if is_letter and not prev_letter:
+                words += 1
+            prev_letter = is_letter
+        else:
+            if tokenizer.is_word_token(token):
+                words += 1
+        if words >= max_words:
+            break
+    return tokenizer.decode(generated), words
+
+
+def generate_examples(
+    params: Dict[str, np.ndarray],
+    model_config: ModelConfig,
+    tokenizer: WordTokenizer,
+    prompts: Sequence[str],
+    max_words: int,
+    temperature: float,
+    top_k: int,
+    seed: int,
+    context: Optional[SemanticContext] = None,
+) -> List[Tuple[str, str, int, bool, str]]:
+    results: List[Tuple[str, str, int, bool, str]] = []
+    for i, prompt in enumerate(prompts):
+        rng = np.random.default_rng(seed + i * 17)
+        continuation, words = generate_for_prompt(
+            params,
+            model_config,
+            tokenizer,
+            prompt,
+            max_words,
+            temperature,
+            top_k,
+            rng,
+        )
+        if context is not None:
+            correct, rule = evaluate_live_example(prompt, continuation, context)
+        else:
+            correct, rule = False, "no ontology context"
+        results.append((prompt, continuation, words, bool(correct), rule))
+    return results
+
+
+def print_sample_table(
+    examples: Sequence[Tuple[str, str, int, bool, str]],
+    title: str = "samples",
+) -> None:
+    table = Table(title=title, box=box.ROUNDED, expand=True)
+    table.add_column("#", justify="right", style="dim", width=3)
+    table.add_column("prompt", style="cyan", ratio=2)
+    table.add_column("continuation", style="green", ratio=3)
+    table.add_column("words", justify="right", style="yellow", width=7)
+    table.add_column("check", justify="center", width=9)
+    table.add_column("rule", style="white", ratio=2)
+    for i, (prompt, continuation, words, correct, rule) in enumerate(examples, 1):
+        status = Text("correct", style="green") if correct else Text("wrong", style="red")
+        table.add_row(
+            str(i),
+            Text(prompt),
+            Text(continuation),
+            str(words),
+            status,
+            Text(rule or "-"),
+        )
+    console.print(table)
+
+
+# ---------------------------------------------------------------------------
+# semantic checking against the ontology
+# ---------------------------------------------------------------------------
+
+
+DETERMINERS = {
+    "a", "an", "the", "some", "any", "this", "that", "these", "those", "another",
+}
+PREFIX_WORDS = DETERMINERS | {
+    "hot", "cold", "warm", "cool", "wet", "dry", "big", "small", "tall", "short",
+    "long", "fast", "slow", "old", "young", "new", "good", "bad", "true", "false",
+    "hard", "soft", "full", "empty", "alive", "dead", "loud", "quiet", "clean",
+    "dirty", "strong", "weak", "light", "dark", "male", "female", "high", "low",
+    "very", "much", "more", "less", "same", "different", "other", "many", "few",
+    "no", "all", "each", "both", "every",
+}
+
+
+def _clean_phrase(phrase: str) -> str:
+    phrase = re.sub(r"[^a-z ]+", " ", phrase.lower())
+    phrase = re.sub(r"\s+", " ", phrase).strip()
+    words = phrase.split()
+    while words and words[0] in DETERMINERS:
+        words.pop(0)
+    return " ".join(words)
+
+
+class SemanticOntology:
+    def __init__(self, nodes: Dict[str, Dict[str, Any]], disjoint_skip: Sequence[Sequence[str]]):
+        self.nodes = nodes
+        self.disjoint_skip = {frozenset(pair) for pair in disjoint_skip}
+
+    def __contains__(self, name: str) -> bool:
+        return name in self.nodes
+
+    def ancestors(self, name: str) -> List[str]:
+        out: List[str] = []
+        seen = set()
+        cur = self.nodes.get(name, {}).get("parent")
+        while cur is not None and cur not in seen:
+            out.append(cur)
+            seen.add(cur)
+            cur = self.nodes.get(cur, {}).get("parent")
+        return out
+
+    def is_ancestor(self, a: str, b: str) -> bool:
+        return a in self.ancestors(b)
+
+    def normalize(self, name: str) -> Optional[str]:
+        name = _clean_phrase(name)
+        if not name:
+            return None
+        if name in self.nodes:
+            return name
+        for other, info in self.nodes.items():
+            if info.get("plural") == name:
+                return other
+        for suffix, replacement in (("ies", "y"), ("es", ""), ("s", "")):
+            if name.endswith(suffix):
+                candidate = name[: -len(suffix)] + replacement
+                if candidate in self.nodes:
+                    return candidate
+        return None
+
+    def siblings(self, name: str) -> List[str]:
+        parent = self.nodes.get(name, {}).get("parent")
+        if parent is None:
+            return []
+        return [
+            other
+            for other, node in self.nodes.items()
+            if node.get("parent") == parent and other != name
+        ]
+
+    def descendants(self, name: str) -> List[str]:
+        out: List[str] = []
+
+        def walk(current: str) -> None:
+            for other, node in self.nodes.items():
+                if node.get("parent") == current:
+                    out.append(other)
+                    walk(other)
+
+        walk(name)
+        return out
+
+
+class SemanticContext:
+    def __init__(
+        self,
+        ontology: Optional[SemanticOntology],
+        can_verbs: Dict[str, set],
+        can_objects: Dict[Tuple[str, str], set],
+        cannot_verbs: Dict[str, set],
+        has_facts: set,
+        opposite_facts: set,
+        property_facts: set,
+    ):
+        self.ontology = ontology
+        self.can_verbs = can_verbs
+        self.can_objects = can_objects
+        self.cannot_verbs = cannot_verbs
+        self.has_facts = has_facts
+        self.opposite_facts = opposite_facts
+        self.property_facts = property_facts
+
+
+def load_semantic_ontology(data_path: pathlib.Path) -> Optional[SemanticOntology]:
+    sidecar = data_path.with_suffix(".ontology.json")
+    if sidecar.exists():
+        try:
+            payload = json.loads(sidecar.read_text(encoding="utf-8"))
+            return SemanticOntology(
+                payload.get("nodes", {}),
+                payload.get("disjoint_skip", []),
+            )
+        except Exception:
+            return None
+    if "ontology" not in data_path.stem.lower():
+        return None
+    try:
+        import generate_ontology_world as onto
+        nodes = {name: {"parent": node.parent} for name, node in onto.NODES.items()}
+        return SemanticOntology(nodes, [tuple(pair) for pair in onto.DISJOINT_SKIP])
+    except Exception:
+        return None
+
+
+def build_semantic_context(data_path: pathlib.Path) -> Optional[SemanticContext]:
+    try:
+        text = read_data_text(data_path)
+    except UserError:
+        return None
+    from collections import defaultdict
+
+    can_verbs: Dict[str, set] = defaultdict(set)
+    can_objects: Dict[Tuple[str, str], set] = defaultdict(set)
+    cannot_verbs: Dict[str, set] = defaultdict(set)
+    has_facts = set()
+    opposite_facts = set()
+    property_facts = set()
+    can_re = re.compile(r"^(?:a |an |the )?(.+?) can (not )?([a-z]+)(?: (.+?))?$")
+    has_re = re.compile(r"^(?:a |an |the )?(.+?) has (?:a |an |the )?(.+?)$")
+    opposite_re = re.compile(r"^(.+?) is the opposite of (.+)$")
+    property_re = re.compile(
+        r"^(?:a |an |the )?(.+?) (?:is|are) "
+        r"(hot|cold|warm|cool|wet|dry|big|small|tall|short|long|fast|slow|"
+        r"old|young|new|good|bad|true|false|hard|soft|full|empty|alive|dead|"
+        r"loud|quiet|clean|dirty|strong|weak|light|dark|high|low)$"
+    )
+    for raw in text.split(". "):
+        sentence = raw.strip()
+        if not sentence:
+            continue
+        if sentence.endswith("."):
+            sentence = sentence[:-1]
+        if sentence.startswith("if "):
+            continue
+        for part in re.split(r", and (?:also )?", sentence):
+            part = part.strip()
+            if not part:
+                continue
+            match = can_re.match(part)
+            if match:
+                subject = _clean_phrase(match.group(1))
+                negative = bool(match.group(2))
+                verb = match.group(3)
+                obj = match.group(4)
+                if negative:
+                    cannot_verbs[subject].add(verb)
+                    continue
+                can_verbs[subject].add(verb)
+                if obj:
+                    can_objects[(subject, verb)].add(_clean_phrase(obj))
+                continue
+            match = has_re.match(part)
+            if match:
+                has_facts.add((_clean_phrase(match.group(1)), _clean_phrase(match.group(2))))
+                continue
+            match = opposite_re.match(part)
+            if match:
+                a = _clean_phrase(match.group(1))
+                b = _clean_phrase(match.group(2))
+                opposite_facts.add((a, b))
+                opposite_facts.add((b, a))
+                continue
+            match = property_re.match(part)
+            if match:
+                property_facts.add((_clean_phrase(match.group(1)), match.group(2)))
+                continue
+    ontology = load_semantic_ontology(data_path)
+    return SemanticContext(
+        ontology,
+        can_verbs,
+        can_objects,
+        cannot_verbs,
+        has_facts,
+        opposite_facts,
+        property_facts,
+    )
+
+
+def first_word(text: str) -> str:
+    match = re.search(r"[a-z]+", text)
+    return match.group(0) if match else ""
+
+
+def first_content_word(text: str) -> str:
+    for word in re.findall(r"[a-z]+", text):
+        if word not in DETERMINERS:
+            return word
+    return ""
+
+
+def evaluate_semantic(
+    context: SemanticContext,
+    test_type: str,
+    subject: str,
+    prediction: str,
+) -> Tuple[bool, str]:
+    if not prediction:
+        return False, "no word predicted"
+    ontology = context.ontology
+    def examples(items: Sequence[str], limit: int = 4) -> str:
+        shown = list(dict.fromkeys(items))[:limit]
+        return ", ".join(shown)
+
+    if test_type == "is_a":
+        if ontology is None:
+            return False, "ontology unavailable"
+        ancestors = ontology.ancestors(subject)
+        valid = set(ancestors) | {subject}
+        rule = f"ancestor of {subject}"
+        if ancestors:
+            rule += f" (e.g. {examples(ancestors)})"
+        return prediction in valid, rule
+    if test_type == "not_a":
+        if ontology is None:
+            return False, "ontology unavailable"
+        siblings = sorted(ontology.siblings(subject))
+        rule = f"disjoint from {subject}"
+        if siblings:
+            rule += f" (e.g. {examples(siblings)})"
+        if prediction not in ontology.nodes:
+            return False, rule
+        if prediction == subject:
+            return False, rule
+        if ontology.is_ancestor(prediction, subject) or ontology.is_ancestor(subject, prediction):
+            return False, rule
+        if frozenset((subject, prediction)) in ontology.disjoint_skip:
+            return False, rule
+        return True, rule
+    if test_type == "not_every":
+        if ontology is None:
+            return False, "ontology unavailable"
+        descendants = ontology.descendants(subject)
+        rule = f"proper subtype of {subject}"
+        if descendants:
+            rule += f" (e.g. {examples(descendants)})"
+        if prediction not in ontology.nodes:
+            return False, rule
+        if prediction == subject:
+            return False, rule
+        return ontology.is_ancestor(subject, prediction), rule
+    if test_type == "can_verb":
+        valid = context.can_verbs.get(subject, set())
+        rule = f"verb for {subject}"
+        if valid:
+            rule += f" (e.g. {examples(sorted(valid))})"
+        return prediction in valid, rule
+    if test_type == "can_see":
+        valid = context.can_objects.get((subject, "see"), set())
+        rule = f"object {subject} can see"
+        if valid:
+            rule += f" (e.g. {examples(sorted(valid))})"
+        return prediction in valid, rule
+    return False, "no matching test"
+
+
+def predict_next_word(
+    params: Dict[str, np.ndarray],
+    model_config: ModelConfig,
+    tokenizer: WordTokenizer,
+    prompt: str,
+) -> str:
+    text = prompt
+    if tokenizer.mode != "word" and text and not text.endswith(" "):
+        text += " "
+    ids = tokenizer.encode(text)
+    if not ids:
+        ids = [tokenizer.unk_id]
+    ids = ids[-model_config.block_size :]
+    idx = np.asarray([ids], dtype=np.int64)
+    logits = forward_logits(params, model_config, idx, train=False)
+    logits = np.asarray(logits[0, -1, :], dtype=np.float64)
+    for token_id, token in tokenizer.itos.items():
+        if token in DETERMINERS or not re.fullmatch(r"[a-z]+", token):
+            logits[token_id] = -np.inf
+    best = int(np.argmax(logits))
+    if not np.isfinite(logits[best]):
+        return ""
+    return tokenizer.itos[best]
+
+
+CLAUSE_CONNECTOR_RE = re.compile(
+    r"\s*(?:,\s*(?:and|but|so|because)\s+|\s+(?:and|but|so|because)\s+)\s*"
+)
+
+
+def split_clauses(text: str) -> List[str]:
+    sentences = re.split(r"(?<=[.!?])\s+", text.lower())
+    clauses: List[str] = []
+    for sentence in sentences:
+        sentence = sentence.strip()
+        if not sentence:
+            continue
+        sentence = sentence.rstrip(".!?")
+        for part in CLAUSE_CONNECTOR_RE.split(sentence):
+            part = part.strip()
+            if part:
+                clauses.append(part)
+    return clauses
+
+
+def find_node_in_phrase(phrase: str, ontology: Optional[SemanticOntology]) -> Optional[str]:
+    if ontology is None:
+        return None
+    cleaned = _clean_phrase(phrase)
+    if not cleaned:
+        return None
+    cleaned = re.sub(r"^(?:kind of|type of) ", "", cleaned)
+    if cleaned in ontology.nodes:
+        return cleaned
+    underscored = cleaned.replace(" ", "_")
+    if underscored in ontology.nodes:
+        return underscored
+    words = cleaned.split()
+    if len(words) == 1:
+        return ontology.normalize(words[0])
+    if len(words) > 3:
+        return None
+    head = ontology.normalize(words[-1])
+    if head is None:
+        return None
+    for word in words[:-1]:
+        if word not in PREFIX_WORDS:
+            return None
+    return head
+
+
+def _is_water_body(node: Optional[str], ontology: Optional[SemanticOntology]) -> bool:
+    if node is None:
+        return False
+    if node == "water":
+        return True
+    if ontology is None:
+        return node in {"sea", "ocean", "river", "lake"}
+    return node == "water_body" or node in {"sea", "ocean", "river", "lake"} or ontology.is_ancestor("water_body", node)
+
+
+def evaluate_clause(
+    clause: str,
+    context: SemanticContext,
+    last_subject: Optional[str] = None,
+) -> Tuple[bool, str, Optional[str]]:
+    ontology = context.ontology
+    text = clause.strip().lower()
+    text = re.sub(r"^(if|then|so|because|and|but|also)\s+", "", text).strip()
+    if not text:
+        return None, "empty clause", None
+    if last_subject:
+        text = re.sub(r"^(it|they|he|she|this|that)\b", last_subject, text)
+
+    conditional = re.match(
+        r"^(?:a |an |the )?thing is (.+?) then it is (not )?(.+)$", text
+    )
+    if conditional:
+        subject = find_node_in_phrase(conditional.group(1), ontology)
+        negative = bool(conditional.group(2))
+        obj = find_node_in_phrase(conditional.group(3), ontology)
+        if ontology is None:
+            return False, "ontology unavailable", subject
+        if subject and obj:
+            if negative:
+                rule = f"if {subject} then not {obj}"
+                if subject == obj:
+                    return False, rule, subject
+                if ontology.is_ancestor(obj, subject) or ontology.is_ancestor(subject, obj):
+                    return False, rule, subject
+                if frozenset((subject, obj)) in ontology.disjoint_skip:
+                    return False, rule, subject
+                return True, rule, subject
+            rule = f"if {subject} then {obj}"
+            if obj == subject or ontology.is_ancestor(obj, subject):
+                return True, rule, subject
+            return False, rule, subject
+        return False, "no matching fact", subject
+
+    match = re.match(r"^(?:not every|not all)\s+(.+?)\s+(?:is|are)\s+(.+)$", text)
+    if match:
+        subject = find_node_in_phrase(match.group(1), ontology)
+        obj = find_node_in_phrase(match.group(2), ontology)
+        if ontology is None:
+            return False, "ontology unavailable", subject
+        if subject and obj:
+            rule = f"not every {subject} is {obj}"
+            if subject == obj:
+                return False, rule, subject
+            if ontology.is_ancestor(obj, subject):
+                return False, rule, subject
+            # Y is a descendant, disjoint, or otherwise not an ancestor of X:
+            # there exists an X that is not Y, so the statement is true.
+            return True, rule, subject
+        return False, "no matching fact", subject
+
+    match = re.match(r"^(.+?)\s+(?:is|are)\s+not\s+(.+)$", text)
+    if match:
+        subject = find_node_in_phrase(match.group(1), ontology)
+        obj = find_node_in_phrase(match.group(2), ontology)
+        if ontology is None:
+            return False, "ontology unavailable", subject
+        if subject and obj:
+            rule = f"{subject} is not {obj}"
+            if subject == obj:
+                return False, rule, subject
+            if ontology.is_ancestor(obj, subject) or ontology.is_ancestor(subject, obj):
+                return False, rule, subject
+            if frozenset((subject, obj)) in ontology.disjoint_skip:
+                return False, rule, subject
+            return True, rule, subject
+        return False, "no matching fact", subject
+
+    match = re.match(r"^(.+?)\s+(?:is|are)\s+the opposite of\s+(.+)$", text)
+    if match:
+        a = _clean_phrase(match.group(1))
+        b = _clean_phrase(match.group(2))
+        if (a, b) in context.opposite_facts or (b, a) in context.opposite_facts:
+            return True, f"{a} is the opposite of {b}", None
+        return False, "no matching fact", None
+
+    match = re.match(
+        r"^(.+?)\s+(cannot|can not|can)\s+([a-z]+)"
+        r"(?:\s+(?:(?:in|on|at|to|from|with|under|over)\s+)?(.+))?$",
+        text,
+    )
+    if match:
+        subject = find_node_in_phrase(match.group(1), ontology)
+        mode = match.group(2)
+        verb = match.group(3)
+        obj_phrase = match.group(4)
+        obj = find_node_in_phrase(obj_phrase, ontology) if obj_phrase else None
+        if subject is None:
+            return False, "no matching fact", None
+        subject_verbs = context.can_verbs.get(subject, set())
+        cannot = context.cannot_verbs.get(subject, set())
+        all_verbs = set().union(*context.can_verbs.values()) if context.can_verbs else set()
+        positive = verb in subject_verbs
+        negative = verb in cannot
+        if obj_phrase:
+            if verb == "swim" and _is_water_body(obj, ontology):
+                pass
+            elif verb == "fly" and obj in {"air", "sky"}:
+                pass
+            elif verb in {"walk", "run", "jump"} and obj in {
+                "ground", "earth", "field", "forest", "mountain", "hill", "valley",
+            }:
+                pass
+            else:
+                positive = positive and bool(obj) and obj in context.can_objects.get((subject, verb), set())
+        rule = f"{subject} {mode} {verb}" + (f" {obj}" if obj else "")
+        if mode == "can":
+            if positive:
+                return True, rule, subject
+            if subject in context.can_verbs or negative:
+                return False, rule, subject
+            return None, rule, subject
+        if positive:
+            return False, rule, subject
+        if negative:
+            return True, rule, subject
+        if subject in context.can_verbs and verb in all_verbs:
+            return True, rule, subject
+        return None, rule, subject
+
+    match = re.match(r"^(.+?)\s+(?:has|have)\s+(.+)$", text)
+    if match:
+        subject = find_node_in_phrase(match.group(1), ontology)
+        obj = find_node_in_phrase(match.group(2), ontology)
+        rule = f"{subject} has {obj}" if subject and obj else "has"
+        if subject and obj and (subject, obj) in context.has_facts:
+            return True, rule, subject
+        return None, rule, subject
+
+    match = re.match(r"^(.+?)\s+(?:is|are)\s+(.+)$", text)
+    if match:
+        subject = find_node_in_phrase(match.group(1), ontology)
+        obj_phrase = match.group(2)
+        obj = find_node_in_phrase(obj_phrase, ontology)
+        if subject is None:
+            return False, "no matching fact", None
+        if obj is not None and ontology is not None:
+            rule = f"{subject} is {obj}"
+            if obj == subject or ontology.is_ancestor(obj, subject):
+                return True, rule, subject
+            return False, rule, subject
+        cleaned = _clean_phrase(obj_phrase)
+        adj = cleaned.split()[-1] if cleaned else ""
+        if (subject, adj) in context.property_facts:
+            return True, f"{subject} is {adj}", subject
+        return False, "no matching fact", subject
+
+    return False, "no matching fact", None
+
+
+def evaluate_text(
+    prompt: str,
+    continuation: str,
+    context: SemanticContext,
+) -> Tuple[bool, str, List[Tuple[str, bool, str]]]:
+    full_text = (prompt + " " + continuation).strip()
+    ended_properly = bool(full_text.endswith("."))
+    clauses = split_clauses(full_text)
+    results: List[Tuple[str, bool, str]] = []
+    last_subject: Optional[str] = None
+    for clause in clauses:
+        status, rule, subject = evaluate_clause(clause, context, last_subject)
+        if subject:
+            last_subject = subject
+        results.append((clause, status, rule))
+    if not results:
+        return False, "no checkable clause", results
+    overall = ended_properly and all(status for _, status, _ in results)
+    true_count = sum(1 for _, status, _ in results if status is True)
+    false_count = sum(1 for _, status, _ in results if status is False)
+    shown = []
+    for clause, status, _ in results[:6]:
+        label = "true" if status is True else "false"
+        shown.append(f"[{label}] {clause}")
+    summary = " | ".join(shown)
+    if len(results) > 6:
+        summary += " | ..."
+    if not ended_properly:
+        summary += " || sentence does not end with a dot"
+    summary += f" || {true_count} true, {false_count} false"
+    return overall, summary, results
+
+
+def evaluate_live_example(
+    prompt: str,
+    continuation: str,
+    context: SemanticContext,
+) -> Tuple[bool, str]:
+    overall, summary, _ = evaluate_text(prompt, continuation, context)
+    return overall, summary
+
+
+def run_semantic_check(
+    params: Dict[str, np.ndarray],
+    model_config: ModelConfig,
+    tokenizer: WordTokenizer,
+    context: SemanticContext,
+    seed: int = 1337,
+) -> Tuple[List[Tuple[str, str, str, bool]], float]:
+    results: List[Tuple[str, str, str, bool]] = []
+    for i, (prompt, test_type, subject) in enumerate(SEMANTIC_TESTS):
+        if test_type in ("is_a", "not_a", "not_every") and context.ontology is None:
+            continue
+        if subject and context.ontology is not None and subject not in context.ontology.nodes:
+            continue
+        if tokenizer.mode == "chars":
+            rng = np.random.default_rng(seed + i * 13)
+            continuation, _ = generate_for_prompt(
+                params,
+                model_config,
+                tokenizer,
+                prompt,
+                1,
+                0.0,
+                0,
+                rng,
+            )
+            prediction = first_content_word(continuation)
+        else:
+            prediction = predict_next_word(params, model_config, tokenizer, prompt)
+        correct, rule = evaluate_semantic(context, test_type, subject, prediction)
+        results.append((prompt, prediction, rule, bool(correct)))
+    total = len(results)
+    correct_count = sum(1 for *_, ok in results if ok)
+    accuracy = correct_count / total if total else 0.0
+    return results, accuracy
+
+
+def print_semantic_table(
+    results: Sequence[Tuple[str, str, str, bool]],
+    accuracy: float,
+    title: str = "semantic check",
+) -> None:
+    if not results:
+        console.print(f"[yellow]{title}: no semantic tests available.[/]")
+        return
+    correct_count = sum(1 for *_, ok in results if ok)
+    table = Table(
+        title=f"{title} - {correct_count}/{len(results)} correct ({accuracy * 100:.1f}%)",
+        box=box.ROUNDED,
+        expand=True,
+    )
+    table.add_column("#", justify="right", style="dim", width=3)
+    table.add_column("prompt", style="cyan", ratio=2)
+    table.add_column("prediction", style="green", ratio=1)
+    table.add_column("rule", style="white", ratio=2)
+    table.add_column("result", justify="center", width=9)
+    for i, (prompt, prediction, rule, ok) in enumerate(results, 1):
+        table.add_row(
+            str(i),
+            Text(prompt),
+            Text(prediction or "-"),
+            Text(rule),
+            Text("correct", style="green") if ok else Text("wrong", style="red"),
+        )
+    console.print(table)
+
+
+# ---------------------------------------------------------------------------
+# training
+# ---------------------------------------------------------------------------
+
+
+def validate_train_args(args: argparse.Namespace) -> None:
+    if args.resume and (args.init_from or args.init_run):
+        raise UserError(
+            "Use either --resume or --init-from/--init-run, not both.",
+            "--resume continues the same run and optimizer state; --init-from/--init-run "
+            "starts a new run with fresh optimizer state.",
+        )
+    if args.init_from and args.init_run:
+        raise UserError(
+            "Use either --init-from or --init-run, not both.",
+            "Pass a checkpoint path with --init-from, or a run id with --init-run.",
+        )
+    if not VALID_RUN_RE.fullmatch(args.run):
+        raise UserError(
+            f"Invalid run id: {args.run!r}",
+            "Use only letters, digits, dot, dash and underscore. Example: --run 001",
+        )
+    if args.batch_size < 1:
+        raise UserError("--batch-size must be at least 1.")
+    if args.grad_accum < 1:
+        raise UserError("--grad-accum must be at least 1.")
+    if args.steps < 0:
+        raise UserError("--steps cannot be negative.")
+    if args.epochs < 0:
+        raise UserError("--epochs cannot be negative.")
+    if args.epochs > 0 and args.steps > 0:
+        raise UserError(
+            "Use either --epochs or --steps, not both.",
+            "Prefer --epochs for a fixed number of passes, or --steps for an exact optimizer-step count.",
+        )
+    if args.early_stop_patience < 0:
+        raise UserError("--early-stop-patience cannot be negative.")
+    if args.train_forever and (args.epochs > 0 or args.steps > 0):
+        raise UserError(
+            "Use --train-forever without --epochs or --steps.",
+            "Train-forever runs until early stopping triggers; set --early-stop-patience to control it.",
+        )
+    if args.tokenizer not in TOKENIZER_MODES:
+        raise UserError(
+            f"Unknown tokenizer mode: {args.tokenizer!r}",
+            "Choose one of: " + ", ".join(TOKENIZER_MODES),
+        )
+    if args.layers < 1:
+        raise UserError("--layers must be at least 1.")
+    if args.heads < 1:
+        raise UserError("--heads must be at least 1.")
+    if args.embd < 1:
+        raise UserError("--embd must be at least 1.")
+    if args.mlp_mult < 1:
+        raise UserError("--mlp-mult must be at least 1.")
+    if args.mlp_size < 0:
+        raise UserError("--mlp-size cannot be negative (0 = automatic 4 x dims).")
+    if args.embd % args.heads != 0:
+        raise UserError(
+            f"n_embd ({args.embd}) must be divisible by n_head ({args.heads}).",
+            "Try --heads 4 --embd 128, or --heads 8 --embd 256.",
+        )
+    if args.block_size < 2:
+        raise UserError("--block-size must be at least 2.")
+    if not (0.0 <= args.dropout < 1.0):
+        raise UserError("--dropout must be in [0, 1).")
+    if args.lr <= 0:
+        raise UserError("--lr must be greater than 0.")
+    if args.min_lr < 0:
+        raise UserError("--min-lr cannot be negative.")
+    if args.min_lr > args.lr:
+        raise UserError(
+            f"--min-lr ({args.min_lr}) cannot be greater than --lr ({args.lr}).",
+            "Lower --min-lr or raise --lr.",
+        )
+    if args.lr_schedule not in ("cosine", "linear", "constant", "step", "plateau"):
+        raise UserError(
+            f"Unknown --lr-schedule: {args.lr_schedule!r}",
+            "Choose cosine, linear, constant, step or plateau.",
+        )
+    if args.lr_step_size < 0:
+        raise UserError("--lr-step-size cannot be negative.")
+    if not (0.0 < args.lr_gamma < 1.0):
+        raise UserError("--lr-gamma must be in (0, 1).")
+    if args.plateau_patience < 0:
+        raise UserError("--plateau-patience cannot be negative.")
+    if not (0.0 < args.plateau_factor < 1.0):
+        raise UserError("--plateau-factor must be in (0, 1).")
+    if args.warmup < 0:
+        raise UserError("--warmup cannot be negative.")
+    if args.steps and args.warmup > args.steps:
+        raise UserError(
+            f"--warmup ({args.warmup}) cannot exceed --steps ({args.steps}).",
+            "Lower --warmup or increase --steps.",
+        )
+    if not (0.0 <= args.beta1 < 1.0) or not (0.0 <= args.beta2 < 1.0):
+        raise UserError("--beta1 and --beta2 must be in [0, 1).")
+    if args.grad_clip <= 0:
+        raise UserError("--grad-clip must be greater than 0.")
+    if args.l1_lambda < 0:
+        raise UserError("--l1-lambda cannot be negative.")
+    if args.l2_lambda < 0:
+        raise UserError("--l2-lambda cannot be negative.")
+    if args.eval_interval < 1:
+        raise UserError("--eval-interval must be at least 1.")
+    if args.eval_batches < 1:
+        raise UserError("--eval-batches must be at least 1.")
+    if args.sample_interval < 0:
+        raise UserError("--sample-interval cannot be negative (use 0 to disable).")
+    if args.sample_count < 1:
+        raise UserError("--sample-count must be at least 1.")
+    if args.sample_max_words < 1:
+        raise UserError("--sample-max-words must be at least 1.")
+    if args.sample_temperature < 0:
+        raise UserError("--sample-temperature cannot be negative.")
+    if args.sample_top_k < 0:
+        raise UserError("--sample-top-k cannot be negative (use 0 to disable).")
+    if args.log_interval < 1:
+        raise UserError("--log-interval must be at least 1.")
+    if args.save_interval < 1:
+        raise UserError("--save-interval must be at least 1.")
+    if not (0 <= args.web_port <= 65535):
+        raise UserError("--web-port must be between 0 and 65535.")
+    if args.device not in ("auto", "cpu"):
+        raise UserError(
+            f"Device {args.device!r} is not supported by the autograd backend.",
+            "This build runs on CPU. Use --device cpu or --device auto.",
+        )
+
+
+def next_run_id(out_dir: pathlib.Path) -> str:
+    highest = 0
+    if out_dir.exists():
+        for child in out_dir.iterdir():
+            if not child.is_dir() or not child.name.startswith("run_"):
+                continue
+            suffix = child.name[4:]
+            if suffix.isdigit():
+                highest = max(highest, int(suffix))
+    return f"{highest + 1:03d}"
+
+
+def ensure_run_artifacts(
+    run_dir: pathlib.Path,
+    run_id: str,
+    data_path: pathlib.Path,
+    model_config: ModelConfig,
+    train_config: TrainConfig,
+    tokenizer: WordTokenizer,
+    extra: Optional[Dict[str, Any]] = None,
+) -> None:
+    run_dir.mkdir(parents=True, exist_ok=True)
+    config_path = run_dir / "config.json"
+    if not config_path.exists():
+        payload = {
+            "run": run_id,
+            "data": str(data_path),
+            "backend": "autograd+numpy",
+            "model": asdict(model_config),
+            "train": asdict(train_config),
+            "tokenizer": tokenizer.to_dict(),
+            "created": now(),
+        }
+        if extra:
+            payload.update(extra)
+        config_path.write_text(
+            json.dumps(payload, indent=2),
+            encoding="utf-8",
+        )
+    tokenizer_path = run_dir / "tokenizer.json"
+    if not tokenizer_path.exists():
+        tokenizer_path.write_text(
+            json.dumps(tokenizer.to_dict(), indent=2),
+            encoding="utf-8",
+        )
+
+
+def _web_badge(ok: bool) -> str:
+    return '<span class="badge ok">correct</span>' if ok else '<span class="badge bad">wrong</span>'
+
+
+def _web_svg_chart(
+    series: Sequence[Tuple[str, str, Sequence[Tuple[int, float]]]],
+    title: str = "",
+    ylabel: str = "",
+    width: int = 900,
+    height: int = 300,
+    compact: bool = False,
+    y_min: Optional[float] = None,
+    y_max: Optional[float] = None,
+) -> str:
+    prepared = []
+    all_points = []
+    for name, color, points in series:
+        pts = list(points)
+        if len(pts) > 500:
+            stride = len(pts) // 500 + 1
+            pts = pts[::stride]
+            if pts and pts[-1] != list(points)[-1]:
+                pts.append(list(points)[-1])
+        prepared.append((name, color, pts))
+        all_points.extend(pts)
+    if not all_points:
+        return '<div class="muted">waiting for data ...</div>'
+    xs = [p[0] for p in all_points]
+    ys = [p[1] for p in all_points]
+    xmin, xmax = min(xs), max(xs)
+    ymin, ymax = min(ys), max(ys)
+    if xmax == xmin:
+        xmax = xmin + 1
+    if y_min is not None:
+        ymin = y_min
+    if y_max is not None:
+        ymax = y_max
+    if ymax == ymin:
+        ymin -= 1.0
+        ymax += 1.0
+    elif y_min is None or y_max is None:
+        pad = (ymax - ymin) * 0.06
+        if y_min is None:
+            ymin -= pad
+        if y_max is None:
+            ymax += pad
+    if compact and y_min is None and y_max is None and ymax > ymin:
+        # round the mini plot to readable axis values instead of 7.688 / 5.113
+        span = ymax - ymin
+        step = 10 ** math.floor(math.log10(span)) / 2
+        ymin = math.floor(ymin / step) * step
+        ymax = math.ceil(ymax / step) * step
+    if compact:
+        left, right, top, bottom = 42, 10, 26, 24
+    else:
+        left, right, top, bottom = 74, 22, 42, 48
+    plot_w = width - left - right
+    plot_h = height - top - bottom
+
+    def sx(x: float) -> float:
+        return left + (x - xmin) / (xmax - xmin) * plot_w
+
+    def sy(y: float) -> float:
+        return top + plot_h - (y - ymin) / (ymax - ymin) * plot_h
+
+    parts = [f'<svg viewBox="0 0 {width} {height}" class="chart" role="img">']
+    parts.append(f'<rect x="0" y="0" width="{width}" height="{height}" rx="14" fill="#0b1220"/>')
+    grid_n = 2 if compact else 6
+    for i in range(grid_n + 1):
+        y = top + plot_h * i / grid_n
+        val = ymax - (ymax - ymin) * i / grid_n
+        parts.append(
+            f'<line x1="{left}" y1="{y:.1f}" x2="{left + plot_w}" y2="{y:.1f}" '
+            'stroke="#1e293b" stroke-width="1"/>'
+        )
+        parts.append(
+            f'<text x="{left - 8}" y="{y + 4:.1f}" text-anchor="end" '
+            f'font-size="{10 if compact else 11}" fill="#94a3b8">{val:.4g}</text>'
+        )
+    parts.append(
+        f'<line x1="{left}" y1="{top}" x2="{left}" y2="{top + plot_h}" '
+        'stroke="#475569" stroke-width="1"/>'
+    )
+    parts.append(
+        f'<line x1="{left}" y1="{top + plot_h}" x2="{left + plot_w}" y2="{top + plot_h}" '
+        'stroke="#475569" stroke-width="1"/>'
+    )
+    x_n = 2 if compact else 6
+    for i in range(x_n + 1):
+        x = left + plot_w * i / x_n
+        val = xmin + (xmax - xmin) * i / x_n
+        parts.append(
+            f'<text x="{x:.1f}" y="{top + plot_h + (15 if compact else 20)}" '
+            f'text-anchor="middle" font-size="{10 if compact else 11}" fill="#94a3b8">'
+            f'{val:.0f}</text>'
+        )
+    for name, color, pts in prepared:
+        if not pts:
+            continue
+        coords = " ".join(f"{sx(x):.1f},{sy(y):.1f}" for x, y in pts)
+        parts.append(
+            f'<polyline fill="none" stroke="{color}" stroke-width="{2.0 if compact else 2.4}" '
+            f'stroke-linejoin="round" stroke-linecap="round" points="{coords}"/>'
+        )
+    lx = left
+    legend_y = 12 if compact else 22
+    for name, color, _ in prepared:
+        parts.append(
+            f'<line x1="{lx}" y1="{legend_y}" x2="{lx + 16}" y2="{legend_y}" '
+            f'stroke="{color}" stroke-width="3"/>'
+        )
+        parts.append(
+            f'<text x="{lx + 22}" y="{legend_y + 4}" font-size="{10 if compact else 12}" '
+            f'fill="#e2e8f0">{html_escape(name)}</text>'
+        )
+        lx += 92 if compact else 120
+    if not compact:
+        parts.append(
+            f'<text x="{left}" y="14" font-size="13" fill="#cbd5e1">{html_escape(title)}</text>'
+        )
+        parts.append(
+            f'<text x="16" y="{top + plot_h / 2}" font-size="11" fill="#94a3b8" '
+            f'transform="rotate(-90 16 {top + plot_h / 2})" text-anchor="middle">'
+            f'{html_escape(ylabel)}</text>'
+        )
+    parts.append("</svg>")
+    return "".join(parts)
+
+
+# ---------------------------------------------------------------------------
+# latent atlas: internals of the world model
+# ---------------------------------------------------------------------------
+
+_ATLAS_MASS = {"water", "air", "fire", "meat"}
+_ATLAS_UNIQUE = {"sun", "moon", "earth"}
+
+
+def _atlas_np_word(word: str) -> str:
+    if word in _ATLAS_MASS or word in _ATLAS_UNIQUE:
+        return word
+    return ("an " if word[:1] in "aeiou" else "a ") + word
+
+
+def _atlas_clean(value, digits: int = 4):
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(number):
+        return None
+    return round(number, digits)
+
+
+def _atlas_json(value, digits: int = 4):
+    if isinstance(value, (list, tuple)):
+        return [_atlas_json(item, digits) for item in value]
+    array = _np.asarray(value)
+    if array.ndim == 0:
+        return _atlas_clean(array.item(), digits)
+    return [_atlas_json(item, digits) for item in array]
+
+
+def _atlas_list(array, digits: int = 4):
+    return _atlas_json(array, digits)
+
+
+def _atlas_nested(array, digits: int = 4):
+    return _atlas_json(array, digits)
+
+
+def _atlas_layer_labels(config: ModelConfig) -> List[str]:
+    return ["embedding"] + [f"block {index + 1}" for index in range(config.n_layer)]
+
+
+def _softmax_rows(logits):
+    logits = _np.asarray(logits, dtype=_np.float64)
+    shifted = logits - _np.max(logits, axis=-1, keepdims=True)
+    exp = _np.exp(shifted)
+    return exp / _np.sum(exp, axis=-1, keepdims=True)
+
+
+def _unembed(params: Dict[str, np.ndarray], config: ModelConfig, hidden):
+    if config.tie_weights:
+        return hidden @ params["token_embedding"].T
+    return hidden @ params["lm_head"]
+
+
+def _forward_capture(
+    params: Dict[str, np.ndarray],
+    config: ModelConfig,
+    idx: np.ndarray,
+    intervention: Optional[Dict[str, Any]] = None,
+    ablate: Optional[Dict[str, Any]] = None,
+):
+    """Run one forward pass and return the residual stream + internals.
+
+    intervention = {"layer": int, "alpha": float, "direction": np.ndarray}
+    is applied to the last token position after the given layer boundary.
+    Layer 0 is the embedding stream; layer i+1 is the stream after block i.
+    """
+    B, T = idx.shape
+    x = _np.asarray(
+        params["token_embedding"][idx] + params["position_embedding"][:T],
+        dtype=_np.float64,
+    )
+
+    def intervene(stream, layer_index):
+        if intervention is None:
+            return stream
+        if int(intervention.get("layer", -1)) != layer_index:
+            return stream
+        direction = _np.asarray(intervention.get("direction", 0.0), dtype=_np.float64)
+        out = stream.copy()
+        if intervention.get("mode") == "project_out":
+            norm = float(_np.linalg.norm(direction))
+            if norm > 1e-12:
+                unit = direction / norm
+                projection = (out[:, -1, :] @ unit)[:, None] * unit
+                out[:, -1, :] = out[:, -1, :] - projection
+        else:
+            alpha = float(intervention.get("alpha", 0.0))
+            out[:, -1, :] = out[:, -1, :] + alpha * direction
+        return out
+
+    x = intervene(x, 0)
+    if ablate is not None and ablate.get("head") is None and int(ablate.get("layer", -1)) == 0:
+        x = x.copy()
+        x[:, -1, :] = 0.0
+    states = [x.copy()]
+    layers: List[Dict[str, Any]] = []
+    H = config.n_head
+    C = config.n_embd
+    D = C // H
+    for i in range(config.n_layer):
+        prefix = f"blocks.{i}"
+        ln1 = layer_norm(x, params[f"{prefix}.ln1.g"], params[f"{prefix}.ln1.b"])
+        qkv = ln1 @ params[f"{prefix}.attn.wqkv"]
+        if config.bias:
+            qkv = qkv + params[f"{prefix}.attn.bqkv"]
+        q = qkv[..., :C].reshape(B, T, H, D).transpose(0, 2, 1, 3)
+        k = qkv[..., C : 2 * C].reshape(B, T, H, D).transpose(0, 2, 1, 3)
+        v = qkv[..., 2 * C :].reshape(B, T, H, D).transpose(0, 2, 1, 3)
+        scores = (q @ k.transpose(0, 1, 3, 2)) * (1.0 / math.sqrt(D))
+        mask = _np.tril(_np.ones((T, T), dtype=bool))
+        scores = _np.where(mask, scores, -1e9)
+        scores = scores - _np.max(scores, axis=-1, keepdims=True)
+        exp_scores = _np.exp(scores)
+        att = exp_scores / _np.sum(exp_scores, axis=-1, keepdims=True)
+        y = att @ v
+        if (
+            ablate is not None
+            and ablate.get("head") is not None
+            and int(ablate.get("layer", -1)) == i
+        ):
+            y = y.copy()
+            y[:, int(ablate["head"]), -1, :] = 0.0
+        y = y.transpose(0, 2, 1, 3).reshape(B, T, C)
+        y = y @ params[f"{prefix}.attn.wproj"]
+        if config.bias:
+            y = y + params[f"{prefix}.attn.bproj"]
+        x = x + y
+        after_attention = x.copy()
+        ln2 = layer_norm(x, params[f"{prefix}.ln2.g"], params[f"{prefix}.ln2.b"])
+        pre = ln2 @ params[f"{prefix}.mlp.w1"]
+        if config.bias:
+            pre = pre + params[f"{prefix}.mlp.b1"]
+        act = gelu(pre)
+        mlp_out = act @ params[f"{prefix}.mlp.w2"]
+        if config.bias:
+            mlp_out = mlp_out + params[f"{prefix}.mlp.b2"]
+        x = x + mlp_out
+        if ablate is not None and ablate.get("head") is None and int(ablate.get("layer", -1)) == i + 1:
+            x = x.copy()
+            x[:, -1, :] = 0.0
+        x = intervene(x, i + 1)
+        states.append(x.copy())
+        layers.append(
+            {
+                "ln1": _np.asarray(ln1),
+                "attention": _np.asarray(att),
+                "attention_output": _np.asarray(y),
+                "after_attention": _np.asarray(after_attention),
+                "ln2": _np.asarray(ln2),
+                "mlp_pre": _np.asarray(pre),
+                "mlp_activation": _np.asarray(act),
+                "mlp_output": _np.asarray(mlp_out),
+            }
+        )
+    final_norm = _np.asarray(layer_norm(x, params["lnf.g"], params["lnf.b"]))
+    logits = _np.asarray(_unembed(params, config, final_norm))
+    return {
+        "states": states,
+        "layers": layers,
+        "final_norm": final_norm,
+        "logits": logits,
+    }
+
+
+def _pca_fit(matrix, k: int = 3):
+    data = _np.asarray(matrix, dtype=_np.float64)
+    if data.size == 0:
+        return data.reshape(0, 0), _np.zeros(0), _np.zeros(0)
+    if data.ndim == 1:
+        data = data[:, None]
+    mean = data.mean(axis=0)
+    centered = data - mean
+    try:
+        _, singular, vt = _np.linalg.svd(centered, full_matrices=False)
+    except _np.linalg.LinAlgError:
+        return _np.zeros((data.shape[0], 0)), _np.zeros(0), mean
+    keep = min(k, vt.shape[0])
+    coords = centered @ vt[:keep].T
+    variance = singular**2
+    total = variance.sum()
+    explained = variance[:keep] / total if total > 0 else _np.zeros(keep)
+    return coords, explained, mean
+
+
+def _parent_map(context: Optional[SemanticContext]) -> Dict[str, str]:
+    if context is None or context.ontology is None:
+        return {}
+    return {
+        name: info["parent"]
+        for name, info in context.ontology.nodes.items()
+        if info.get("parent")
+    }
+
+
+def _node_depth(name: str, parents: Dict[str, str]) -> int:
+    depth = 0
+    seen = set()
+    current = name
+    while current in parents and current not in seen:
+        seen.add(current)
+        current = parents[current]
+        depth += 1
+    return depth
+
+
+def _atlas_nodes(context: Optional[SemanticContext]):
+    parents = _parent_map(context)
+    if context is None or context.ontology is None or not context.ontology.nodes:
+        return [], parents
+    children = {}
+    for child, parent in parents.items():
+        children.setdefault(parent, []).append(child)
+    nodes = []
+    for name in context.ontology.nodes:
+        parent = parents.get(name)
+        depth = _node_depth(name, parents)
+        siblings = [other for other in children.get(parent, []) if other != name]
+        nodes.append(
+            {
+                "id": name,
+                "label": name,
+                "parent": parent,
+                "depth": depth,
+                "siblings": siblings[:8],
+            }
+        )
+    nodes.sort(key=lambda item: (item["depth"], item["label"]))
+    return nodes, parents
+
+
+def _encode_prompt(tokenizer: WordTokenizer, prompt: str) -> List[int]:
+    text = prompt
+    if tokenizer.mode != "word" and text and not text.endswith(" "):
+        text += " "
+    ids = tokenizer.encode(text)
+    return ids
+
+
+def _atlas_prompts(context: Optional[SemanticContext], tokenizer: WordTokenizer, config: ModelConfig):
+    candidates: List[str] = []
+    parents = _parent_map(context)
+    if parents:
+        edges = sorted(
+            parents.items(), key=lambda item: (_node_depth(item[0], parents), item[0])
+        )
+        wanted = {"cat", "dog", "horse", "cow", "human", "mammal", "bird", "fish", "animal"}
+        ordered = [edge for edge in edges if edge[0] in wanted] + [
+            edge for edge in edges if edge[0] not in wanted
+        ]
+        used = set()
+        for child, parent in ordered:
+            if len(candidates) >= 5:
+                break
+            if child in used:
+                continue
+            used.add(child)
+            candidates.append(f"{_atlas_np_word(child)} is {_atlas_np_word(parent)}")
+        # one negative example
+        for child, parent in ordered:
+            siblings = [s for s in parents if parents.get(s) == parent and s != child]
+            if siblings:
+                candidates.append(
+                    f"{_atlas_np_word(child)} is not {_atlas_np_word(siblings[0])}"
+                )
+                break
+        # one transitive chain
+        for child, parent in ordered:
+            grand = parents.get(parent)
+            if grand:
+                candidates.append(
+                    f"{_atlas_np_word(child)} is {_atlas_np_word(parent)} so it is "
+                    f"{_atlas_np_word(grand)}"
+                )
+                break
+    if not candidates:
+        candidates = [
+            "a cat is an animal",
+            "a dog is a mammal",
+            "a cat is not a dog",
+            "a mammal is an animal so it is a thing",
+            "a horse is big",
+        ]
+    prompts = []
+    seen = set()
+    for text in candidates:
+        if text in seen:
+            continue
+        seen.add(text)
+        ids = _encode_prompt(tokenizer, text)
+        if not ids or len(ids) > config.block_size:
+            continue
+        labels = [tokenizer.itos.get(int(token), "<unk>") for token in ids]
+        prompts.append(
+            {
+                "text": text,
+                "ids": [int(token) for token in ids],
+                "labels": labels,
+            }
+        )
+        if len(prompts) >= 7:
+            break
+    return prompts
+
+
+def _concept_matrices(
+    params: Dict[str, np.ndarray],
+    config: ModelConfig,
+    tokenizer: WordTokenizer,
+    nodes: List[Dict[str, Any]],
+):
+    layer_count = config.n_layer + 1
+    vectors = [[] for _ in range(layer_count)]
+    mlp_vectors = [[] for _ in range(config.n_layer)]
+    present = []
+    kept_nodes = []
+    for node in nodes:
+        name = node["id"]
+        node_word = _atlas_np_word(name)
+        templates = [
+            node_word,
+            f"{node_word} is",
+            f"{node_word} can",
+            f"every {name} is",
+        ]
+        per_layer = [[] for _ in range(layer_count)]
+        per_mlp = [[] for _ in range(config.n_layer)]
+        for text in templates:
+            ids = tokenizer.encode(text)
+            if not ids or len(ids) > config.block_size:
+                continue
+            labels = [tokenizer.itos.get(int(token), "<unk>") for token in ids]
+            positions = [index for index, label in enumerate(labels) if label == name]
+            if not positions:
+                continue
+            capture = _forward_capture(params, config, np.asarray([ids], dtype=np.int64))
+            position = positions[-1]
+            for layer_index, state in enumerate(capture["states"]):
+                per_layer[layer_index].append(state[0, position, :])
+            for block_index, layer in enumerate(capture["layers"]):
+                per_mlp[block_index].append(layer["mlp_activation"][0, position, :])
+        if not any(per_layer):
+            continue
+        kept_nodes.append(node)
+        for layer_index in range(layer_count):
+            if per_layer[layer_index]:
+                vectors[layer_index].append(_np.mean(per_layer[layer_index], axis=0))
+            else:
+                vectors[layer_index].append(_np.zeros(config.n_embd))
+        for block_index in range(config.n_layer):
+            if per_mlp[block_index]:
+                mlp_vectors[block_index].append(_np.mean(per_mlp[block_index], axis=0))
+            else:
+                mlp_vectors[block_index].append(_np.zeros(mlp_hidden_size(config)))
+    return kept_nodes, vectors, mlp_vectors
+
+
+def _cosine_matrix(matrix):
+    data = _np.asarray(matrix, dtype=_np.float64)
+    if data.size == 0:
+        return _np.zeros((0, 0))
+    norms = _np.linalg.norm(data, axis=1, keepdims=True)
+    norms[norms < 1e-12] = 1.0
+    unit = data / norms
+    return unit @ unit.T
+
+
+def _pearson(a, b):
+    a = _np.asarray(a, dtype=_np.float64).ravel()
+    b = _np.asarray(b, dtype=_np.float64).ravel()
+    if a.size < 2 or b.size < 2:
+        return 0.0
+    a = a - a.mean()
+    b = b - b.mean()
+    denom = _np.linalg.norm(a) * _np.linalg.norm(b)
+    if denom < 1e-12:
+        return 0.0
+    return float(a @ b / denom)
+
+
+def _rankdata(values):
+    values = _np.asarray(values, dtype=_np.float64)
+    order = _np.argsort(_np.argsort(values))
+    return order.astype(_np.float64)
+
+
+def _spearman(a, b):
+    return _pearson(_rankdata(a), _rankdata(b))
+
+
+def _ancestor_matrix(nodes: List[Dict[str, Any]], parents: Dict[str, str]):
+    ids = [node["id"] for node in nodes]
+    index = {name: i for i, name in enumerate(ids)}
+    matrix = _np.zeros((len(ids), len(ids)))
+    for i, name in enumerate(ids):
+        current = parents.get(name)
+        seen = set()
+        while current is not None and current not in seen:
+            if current in index:
+                matrix[i, index[current]] = 1.0
+            seen.add(current)
+            current = parents.get(current)
+    return matrix
+
+
+def _cv_diag_r2(x, y, folds: int = 5):
+    x = _np.asarray(x, dtype=_np.float64)
+    y = _np.asarray(y, dtype=_np.float64)
+    n = x.shape[0]
+    if n < folds * 2 or x.shape[0] != y.shape[0]:
+        return None
+    rng = _np.random.default_rng(7)
+    order = rng.permutation(n)
+    ss_res = 0.0
+    ss_tot = 0.0
+    mean_y = y.mean(axis=0)
+    for chunk in _np.array_split(order, folds):
+        mask = _np.ones(n, dtype=bool)
+        mask[chunk] = False
+        xtr, ytr = x[mask], y[mask]
+        xte, yte = x[chunk], y[chunk]
+        mx = xtr.mean(axis=0)
+        my = ytr.mean(axis=0)
+        var = ((xtr - mx) ** 2).sum(axis=0)
+        var[var < 1e-12] = 1.0
+        slope = ((xtr - mx) * (ytr - my)).sum(axis=0) / var
+        intercept = my - slope * mx
+        pred = xte * slope + intercept
+        ss_res += float(((yte - pred) ** 2).sum())
+        ss_tot += float(((yte - mean_y) ** 2).sum())
+    if ss_tot < 1e-12:
+        return None
+    return 1.0 - ss_res / ss_tot
+
+
+def _loo_centroid_accuracy(x, labels):
+    x = _np.asarray(x, dtype=_np.float64)
+    classes = sorted(set(labels))
+    if x.shape[0] < 3 or len(classes) < 2:
+        return None, None
+    correct = 0
+    for i in range(x.shape[0]):
+        centroids = {}
+        for klass in classes:
+            members = [j for j in range(x.shape[0]) if j != i and labels[j] == klass]
+            if members:
+                centroids[klass] = x[members].mean(axis=0)
+        if not centroids:
+            continue
+        distances = {
+            klass: float(_np.linalg.norm(x[i] - centroid))
+            for klass, centroid in centroids.items()
+        }
+        guess = min(distances, key=distances.get)
+        correct += int(guess == labels[i])
+    counts = {klass: labels.count(klass) for klass in classes}
+    baseline = max(counts.values()) / len(labels)
+    return correct / len(labels), baseline
+
+
+def _cka_matrix(representation_matrices):
+    matrices = [_np.asarray(matrix, dtype=_np.float64) for matrix in representation_matrices]
+    count = len(matrices)
+    out = _np.zeros((count, count))
+    centered = []
+    for matrix in matrices:
+        centered.append(matrix - matrix.mean(axis=0, keepdims=True))
+    for i in range(count):
+        for j in range(count):
+            x, y = centered[i], centered[j]
+            kx = x @ x.T
+            ky = y @ y.T
+            denom = math.sqrt(float((kx * kx).sum()) * float((ky * ky).sum()))
+            out[i, j] = float((kx * ky).sum()) / denom if denom > 1e-12 else 0.0
+    return out
+
+
+def _logit_lens(
+    params: Dict[str, np.ndarray],
+    config: ModelConfig,
+    tokenizer: WordTokenizer,
+    states,
+    top_k: int = 3,
+):
+    result = []
+    for layer_index, state in enumerate(states):
+        normed = layer_norm(state, params["lnf.g"], params["lnf.b"])
+        logits = _np.asarray(_unembed(params, config, normed))
+        probs = _softmax_rows(logits[0])
+        rows = []
+        for position in range(probs.shape[0]):
+            order = _np.argsort(probs[position])[::-1][:top_k]
+            rows.append(
+                [
+                    {
+                        "token": tokenizer.itos.get(int(index), "<unk>"),
+                        "p": _atlas_clean(probs[position, index], 4),
+                    }
+                    for index in order
+                ]
+            )
+        result.append(rows)
+    return result
+
+
+def _atlas_steering(
+    params: Dict[str, np.ndarray],
+    config: ModelConfig,
+    tokenizer: WordTokenizer,
+    nodes: List[Dict[str, Any]],
+    concept_vectors,
+    parents: Dict[str, str],
+):
+    if not nodes or not concept_vectors:
+        return None
+    ids = [node["id"] for node in nodes]
+    index = {name: i for i, name in enumerate(ids)}
+    edges = [(child, parent) for child, parent in parents.items() if child in index and parent in index]
+    if not edges:
+        return None
+    subject = "cat" if "cat" in index else edges[0][0]
+    target = parents.get(subject)
+    if not target:
+        return None
+    prompt = f"{_atlas_np_word(subject)} is a"
+    ids_prompt = _encode_prompt(tokenizer, prompt)
+    if not ids_prompt or len(ids_prompt) > config.block_size:
+        return None
+    target_id = tokenizer.stoi.get(target)
+    if target_id is None:
+        return None
+    alphas = [-2.0, -1.5, -1.0, -0.5, 0.0, 0.5, 1.0, 1.5, 2.0]
+    layer_count = config.n_layer + 1
+    curves = []
+    for layer_index in range(layer_count):
+        child_vectors = _np.asarray([concept_vectors[layer_index][index[c]] for c, _ in edges])
+        parent_vectors = _np.asarray([concept_vectors[layer_index][index[p]] for _, p in edges])
+        direction = (parent_vectors - child_vectors).mean(axis=0)
+        norm = _np.linalg.norm(direction)
+        if norm > 1e-12:
+            direction = direction / norm
+        else:
+            direction = _np.zeros(config.n_embd)
+        probs = []
+        for alpha in alphas:
+            capture = _forward_capture(
+                params,
+                config,
+                np.asarray([ids_prompt], dtype=np.int64),
+                intervention={"layer": layer_index, "alpha": alpha, "direction": direction},
+            )
+            final_probs = _softmax_rows(capture["logits"][0, -1])
+            probs.append(_atlas_clean(final_probs[target_id], 4))
+        curves.append(probs)
+    return {
+        "prompt": prompt,
+        "subject": subject,
+        "target": target,
+        "alphas": alphas,
+        "curves": curves,
+        "total_effect": _atlas_clean(
+            max(curves[-1]) - min(curves[-1]), 4
+        ) if curves else None,
+    }
+
+
+def _atlas_chain(
+    params: Dict[str, np.ndarray],
+    config: ModelConfig,
+    tokenizer: WordTokenizer,
+    parents: Dict[str, str],
+):
+    if not parents:
+        return []
+    subject = "cat" if "cat" in parents else next(iter(parents))
+    pairs = []
+    seen = set()
+    while subject in parents and subject not in seen and len(pairs) < 6:
+        seen.add(subject)
+        parent = parents[subject]
+        pairs.append((subject, parent))
+        subject = parent
+    chain = []
+    for child, parent in pairs:
+        article = "an" if parent[:1] in "aeiou" else "a"
+        prompt = f"{_atlas_np_word(child)} is {article}"
+        ids = _encode_prompt(tokenizer, prompt)
+        target_id = tokenizer.stoi.get(parent)
+        if not ids or target_id is None or len(ids) > config.block_size:
+            continue
+        capture = _forward_capture(params, config, np.asarray([ids], dtype=np.int64))
+        probs = []
+        for state in capture["states"]:
+            normed = layer_norm(state, params["lnf.g"], params["lnf.b"])
+            logits = _np.asarray(_unembed(params, config, normed))
+            row = _softmax_rows(logits[0, -1])
+            probs.append(_atlas_clean(row[target_id], 4))
+        chain.append(
+            {
+                "child": child,
+                "parent": parent,
+                "prompt": prompt,
+                "probs": probs,
+            }
+        )
+    return chain
+
+
+def _concept_decode(params: Dict[str, np.ndarray], config: ModelConfig, tokenizer: WordTokenizer, vector, top_k: int = 5):
+    normed = layer_norm(
+        _np.asarray(vector, dtype=_np.float64).reshape(1, 1, -1),
+        params["lnf.g"],
+        params["lnf.b"],
+    )
+    logits = _np.asarray(_unembed(params, config, normed))[0, 0]
+    probs = _softmax_rows(logits)
+    order = _np.argsort(probs)[::-1]
+    out = []
+    for index in order:
+        token = tokenizer.itos.get(int(index), "<unk>")
+        if not tokenizer.is_word_token(token):
+            continue
+        out.append({"token": token, "p": _atlas_clean(probs[index], 4)})
+        if len(out) >= top_k:
+            break
+    return out
+
+
+def _atlas_identity(
+    params: Dict[str, np.ndarray],
+    config: ModelConfig,
+    tokenizer: WordTokenizer,
+    nodes: List[Dict[str, Any]],
+    concept_vectors,
+    parents: Dict[str, str],
+):
+    if not nodes or not concept_vectors:
+        return None
+    ids = [node["id"] for node in nodes]
+    index = {name: i for i, name in enumerate(ids)}
+    layer_count = config.n_layer + 1
+    token_ids = {name: tokenizer.stoi.get(name) for name in ids}
+    decode = []
+    nearest = []
+    self_rate = []
+    parent_rate = []
+    alignment = []
+    min_pair = []
+    closest_pair = []
+    for layer_index in range(layer_count):
+        vectors = _np.asarray(concept_vectors[layer_index], dtype=_np.float64)
+        layer_decode = []
+        layer_nearest = []
+        self_hits = 0
+        parent_hits = 0
+        align_values = []
+        for i, name in enumerate(ids):
+            top = _concept_decode(params, config, tokenizer, vectors[i], 5)
+            layer_decode.append(top)
+            if top and top[0]["token"] == name:
+                self_hits += 1
+            if top and parents.get(name) and top[0]["token"] == parents[name]:
+                parent_hits += 1
+            token_id = token_ids.get(name)
+            if token_id is not None:
+                token_vector = _np.asarray(params["token_embedding"][token_id], dtype=_np.float64)
+                denom = _np.linalg.norm(vectors[i]) * _np.linalg.norm(token_vector)
+                align_values.append(float(vectors[i] @ token_vector / denom) if denom > 1e-12 else 0.0)
+            sims = []
+            for j, other in enumerate(ids):
+                if i == j:
+                    continue
+                denom = _np.linalg.norm(vectors[i]) * _np.linalg.norm(vectors[j])
+                cosine = float(vectors[i] @ vectors[j] / denom) if denom > 1e-12 else 0.0
+                sims.append((cosine, other))
+            if sims:
+                sims.sort(reverse=True)
+                layer_nearest.append({"id": sims[0][1], "cosine": _atlas_clean(sims[0][0], 4)})
+            else:
+                layer_nearest.append({"id": None, "cosine": None})
+        # closest distinct pair in this stream
+        best = (None, None, -2.0)
+        for i in range(len(ids)):
+            for j in range(i + 1, len(ids)):
+                denom = _np.linalg.norm(vectors[i]) * _np.linalg.norm(vectors[j])
+                cosine = float(vectors[i] @ vectors[j] / denom) if denom > 1e-12 else 0.0
+                if cosine > best[2]:
+                    best = (ids[i], ids[j], cosine)
+        decode.append(layer_decode)
+        nearest.append(layer_nearest)
+        self_rate.append(_atlas_clean(self_hits / max(1, len(ids)), 4))
+        parent_rate.append(_atlas_clean(parent_hits / max(1, len(ids)), 4))
+        alignment.append(_atlas_clean(float(_np.mean(align_values)) if align_values else 0.0, 4))
+        min_pair.append(_atlas_clean(best[2], 4))
+        closest_pair.append({"a": best[0], "b": best[1], "cosine": _atlas_clean(best[2], 4)})
+    return {
+        "decode": decode,
+        "nearest": nearest,
+        "self_rate": self_rate,
+        "parent_rate": parent_rate,
+        "token_alignment": alignment,
+        "min_pair_cosine": min_pair,
+        "closest_pair": closest_pair,
+    }
+
+
+def _graph_distance_matrix(nodes: List[Dict[str, Any]], parents: Dict[str, str]):
+    ids = [node["id"] for node in nodes]
+    index = {name: i for i, name in enumerate(ids)}
+    adjacency = {name: set() for name in ids}
+    for child, parent in parents.items():
+        if child in index and parent in index:
+            adjacency[child].add(parent)
+            adjacency[parent].add(child)
+    distances = _np.full((len(ids), len(ids)), -1, dtype=int)
+    for i, start in enumerate(ids):
+        queue = [start]
+        seen = {start: 0}
+        head = 0
+        while head < len(queue):
+            current = queue[head]
+            head += 1
+            for neighbor in adjacency[current]:
+                if neighbor not in seen:
+                    seen[neighbor] = seen[current] + 1
+                    queue.append(neighbor)
+        for name, depth in seen.items():
+            distances[i, index[name]] = depth
+    return distances
+
+
+def _effective_rank(matrix) -> float:
+    data = _np.asarray(matrix, dtype=_np.float64)
+    if data.size == 0:
+        return 0.0
+    data = data - data.mean(axis=0, keepdims=True)
+    try:
+        singular = _np.linalg.svd(data, compute_uv=False)
+    except _np.linalg.LinAlgError:
+        return 0.0
+    energy = singular**2
+    total = energy.sum()
+    if total <= 1e-12:
+        return 0.0
+    probs = energy / total
+    entropy = -_np.sum(probs * _np.log(probs + 1e-12))
+    return float(_np.exp(entropy))
+
+
+def _atlas_world_model(
+    nodes: List[Dict[str, Any]],
+    parents: Dict[str, str],
+    concept_vectors,
+):
+    if not nodes or not concept_vectors:
+        return None
+    ids = [node["id"] for node in nodes]
+    graph_distance = _graph_distance_matrix(nodes, parents)
+    layer_count = len(concept_vectors)
+    effective_rank = []
+    anisotropy = []
+    precision_related = []
+    precision_edge = []
+    margins = []
+    nn_edges = []
+    max_k = 8
+    for layer_index in range(layer_count):
+        vectors = _np.asarray(concept_vectors[layer_index], dtype=_np.float64)
+        norms = _np.linalg.norm(vectors, axis=1, keepdims=True)
+        norms[norms < 1e-12] = 1.0
+        unit = vectors / norms
+        cosine = unit @ unit.T
+        effective_rank.append(_atlas_clean(_effective_rank(vectors), 4))
+        offdiag = cosine[~_np.eye(len(ids), dtype=bool)]
+        anisotropy.append(_atlas_clean(float(offdiag.mean()) if offdiag.size else 0.0, 4))
+        rel_curve = []
+        edge_curve = []
+        layer_edges = []
+        for i in range(len(ids)):
+            order = _np.argsort(cosine[i])[::-1]
+            ranked = [int(j) for j in order if j != i]
+            for k in range(1, max_k + 1):
+                top = ranked[:k]
+                related = sum(1 for j in top if 1 <= graph_distance[i, j] <= 2)
+                exact = sum(1 for j in top if graph_distance[i, j] == 1)
+                rel_curve.append((k, related / max(1, k)))
+                edge_curve.append((k, exact / max(1, k)))
+            for j in ranked[:3]:
+                layer_edges.append(
+                    {
+                        "source": ids[i],
+                        "target": ids[j],
+                        "cosine": _atlas_clean(cosine[i, j], 4),
+                        "distance": int(graph_distance[i, j]),
+                    }
+                )
+        # average precision curves over nodes
+        rel_avg = []
+        edge_avg = []
+        for k in range(1, max_k + 1):
+            rel_avg.append(
+                _atlas_clean(
+                    _np.mean([value for kk, value in rel_curve if kk == k]), 4
+                )
+            )
+            edge_avg.append(
+                _atlas_clean(
+                    _np.mean([value for kk, value in edge_curve if kk == k]), 4
+                )
+            )
+        precision_related.append(rel_avg)
+        precision_edge.append(edge_avg)
+        bins = {1: [], 2: [], 3: []}
+        for i in range(len(ids)):
+            for j in range(i + 1, len(ids)):
+                distance = int(graph_distance[i, j])
+                if distance == 1:
+                    bins[1].append(float(cosine[i, j]))
+                elif distance == 2:
+                    bins[2].append(float(cosine[i, j]))
+                elif distance >= 3:
+                    bins[3].append(float(cosine[i, j]))
+        margins.append(
+            {
+                "edge": _atlas_clean(_np.mean(bins[1]) if bins[1] else None, 4),
+                "sibling": _atlas_clean(_np.mean(bins[2]) if bins[2] else None, 4),
+                "unrelated": _atlas_clean(_np.mean(bins[3]) if bins[3] else None, 4),
+            }
+        )
+        nn_edges.append(layer_edges)
+    return {
+        "graph_distance": graph_distance.tolist(),
+        "effective_rank": effective_rank,
+        "anisotropy": anisotropy,
+        "precision_related": precision_related,
+        "precision_edge": precision_edge,
+        "margins": margins,
+        "nn_edges": nn_edges,
+    }
+
+
+def _atlas_causal(
+    params: Dict[str, np.ndarray],
+    config: ModelConfig,
+    tokenizer: WordTokenizer,
+    parents: Dict[str, str],
+):
+    if not parents:
+        return None
+    subject = "cat" if "cat" in parents else next(iter(parents))
+    target = parents[subject]
+    article = "an" if target[:1] in "aeiou" else "a"
+    prompt = f"{_atlas_np_word(subject)} is {article}"
+    ids = _encode_prompt(tokenizer, prompt)
+    target_id = tokenizer.stoi.get(target)
+    if not ids or target_id is None or len(ids) > config.block_size:
+        return None
+    idx = np.asarray([ids], dtype=np.int64)
+    base = _forward_capture(params, config, idx)
+    base_probs = _softmax_rows(base["logits"][0, -1])
+    base_p = float(base_probs[target_id])
+    layer_effects = []
+    labels = _atlas_layer_labels(config)
+    for layer_index in range(config.n_layer + 1):
+        capture = _forward_capture(
+            params, config, idx, ablate={"layer": layer_index, "head": None}
+        )
+        probs = _softmax_rows(capture["logits"][0, -1])
+        probability = float(probs[target_id])
+        layer_effects.append(
+            {
+                "layer": labels[layer_index],
+                "p": _atlas_clean(probability, 4),
+                "delta": _atlas_clean(base_p - probability, 4),
+            }
+        )
+    head_effects = []
+    for block in range(config.n_layer):
+        row = []
+        for head in range(config.n_head):
+            capture = _forward_capture(
+                params, config, idx, ablate={"layer": block, "head": head}
+            )
+            probs = _softmax_rows(capture["logits"][0, -1])
+            probability = float(probs[target_id])
+            row.append(_atlas_clean(base_p - probability, 4))
+        head_effects.append(row)
+    return {
+        "prompt": prompt,
+        "subject": subject,
+        "target": target,
+        "p_base": _atlas_clean(base_p, 4),
+        "layers": labels,
+        "layer_effects": layer_effects,
+        "head_effects": head_effects,
+    }
+
+
+def _twonn_dimension(matrix) -> Optional[float]:
+    data = _np.asarray(matrix, dtype=_np.float64)
+    n = data.shape[0]
+    if n < 4:
+        return None
+    diff = data[:, None, :] - data[None, :, :]
+    distances = _np.sqrt((diff * diff).sum(axis=-1))
+    _np.fill_diagonal(distances, _np.inf)
+    distances.sort(axis=1)
+    r1 = distances[:, 0]
+    r2 = distances[:, 1]
+    mask = (r1 > 1e-12) & (r2 > 1e-12)
+    if mask.sum() < 3:
+        return None
+    mu = r2[mask] / r1[mask]
+    return _atlas_clean(float(mask.sum() / _np.sum(_np.log(mu))), 4)
+
+
+def _procrustes_similarity(x, y) -> float:
+    x = _np.asarray(x, dtype=_np.float64)
+    y = _np.asarray(y, dtype=_np.float64)
+    if x.size == 0 or y.size == 0 or x.shape[0] != y.shape[0]:
+        return 0.0
+    xc = x - x.mean(axis=0, keepdims=True)
+    yc = y - y.mean(axis=0, keepdims=True)
+    nx = float(_np.linalg.norm(xc))
+    ny = float(_np.linalg.norm(yc))
+    if nx < 1e-12 or ny < 1e-12:
+        return 0.0
+    try:
+        _, singular, _ = _np.linalg.svd(xc.T @ yc, full_matrices=False)
+    except _np.linalg.LinAlgError:
+        return 0.0
+    return _atlas_clean(float(singular.sum() / (nx * ny)), 4)
+
+
+def _graph_spectral_embedding(nodes: List[Dict[str, Any]], parents: Dict[str, str], k: int = 3):
+    ids = [node["id"] for node in nodes]
+    index = {name: i for i, name in enumerate(ids)}
+    n = len(ids)
+    adjacency = _np.zeros((n, n), dtype=_np.float64)
+    for child, parent in parents.items():
+        if child in index and parent in index:
+            i, j = index[child], index[parent]
+            adjacency[i, j] = 1.0
+            adjacency[j, i] = 1.0
+    degree = _np.diag(adjacency.sum(axis=1))
+    laplacian = degree - adjacency
+    try:
+        values, vectors = _np.linalg.eigh(laplacian)
+    except _np.linalg.LinAlgError:
+        return _np.zeros((n, 0))
+    order = _np.argsort(values)
+    vectors = vectors[:, order]
+    keep = max(1, min(k, n - 2))
+    embedding = vectors[:, 1 : 1 + keep]
+    return embedding
+
+
+def _atlas_deep(nodes: List[Dict[str, Any]], parents: Dict[str, str], concept_vectors):
+    if not nodes or not concept_vectors:
+        return None
+    final = _np.asarray(concept_vectors[-1], dtype=_np.float64)
+    graph_embedding = _graph_spectral_embedding(nodes, parents, k=3)
+    intrinsic = []
+    proc_final = []
+    proc_graph = []
+    for layer_vectors in concept_vectors:
+        vectors = _np.asarray(layer_vectors, dtype=_np.float64)
+        intrinsic.append(_twonn_dimension(vectors))
+        proc_final.append(_procrustes_similarity(vectors, final))
+        proc_graph.append(_procrustes_similarity(vectors, graph_embedding))
+    return {
+        "intrinsic_dimension": intrinsic,
+        "procrustes_to_final": proc_final,
+        "graph_procrustes": proc_graph,
+        "spectral_dim": int(graph_embedding.shape[1]) if graph_embedding.size else 0,
+    }
+
+
+def _atlas_relation_matrix(
+    params: Dict[str, np.ndarray],
+    config: ModelConfig,
+    tokenizer: WordTokenizer,
+    nodes: List[Dict[str, Any]],
+    parents: Dict[str, str],
+):
+    if not nodes or not parents:
+        return None
+    available = {node["id"] for node in nodes}
+    preferred = ["cat", "dog", "horse", "cow", "bird", "fish", "mammal", "animal", "human", "plant"]
+    subjects = [name for name in preferred if name in parents][:8]
+    for name in nodes:
+        if len(subjects) >= 8:
+            break
+        if name["id"] in parents and name["id"] not in subjects:
+            subjects.append(name["id"])
+    targets = []
+    for subject in subjects:
+        parent = parents[subject]
+        if parent not in targets:
+            targets.append(parent)
+    for extra in ("mammal", "animal", "thing", "bird", "fish", "plant"):
+        if len(targets) >= 8:
+            break
+        if extra in available and extra not in targets:
+            targets.append(extra)
+    targets = targets[:8]
+    target_ids = [tokenizer.stoi.get(target) for target in targets]
+    matrix = []
+    for subject in subjects:
+        article = "an" if subject[:1] in "aeiou" else "a"
+        prompts = [
+            f"{_atlas_np_word(subject)} is a",
+            f"{_atlas_np_word(subject)} is an",
+        ]
+        best = [0.0] * len(targets)
+        for prompt in prompts:
+            ids = _encode_prompt(tokenizer, prompt)
+            if not ids or len(ids) > config.block_size:
+                continue
+            capture = _forward_capture(params, config, np.asarray([ids], dtype=np.int64))
+            probs = _softmax_rows(capture["logits"][0, -1])
+            for index, target_id in enumerate(target_ids):
+                if target_id is not None:
+                    best[index] = max(best[index], float(probs[target_id]))
+        matrix.append([_atlas_clean(value, 4) for value in best])
+    return {
+        "subjects": subjects,
+        "targets": targets,
+        "probabilities": matrix,
+    }
+
+
+def _atlas_dla(
+    params: Dict[str, np.ndarray],
+    config: ModelConfig,
+    tokenizer: WordTokenizer,
+    nodes: List[Dict[str, Any]],
+    parents: Dict[str, str],
+):
+    if not nodes or not parents:
+        return None
+    ids = [node["id"] for node in nodes]
+    subject = "cat" if "cat" in parents else next(iter(parents))
+    target = parents[subject]
+    target_index = tokenizer.stoi.get(target)
+    if target_index is None:
+        return None
+    candidates = [name for name in ids if name != subject and name != target]
+    same_parent = [name for name in candidates if parents.get(name) == parents.get(target)]
+    competitor = same_parent[0] if same_parent else (candidates[0] if candidates else None)
+    if competitor is None:
+        return None
+    competitor_index = tokenizer.stoi.get(competitor)
+    if competitor_index is None:
+        return None
+    article = "an" if target[:1] in "aeiou" else "a"
+    prompt = f"{_atlas_np_word(subject)} is {article}"
+    prompt_ids = _encode_prompt(tokenizer, prompt)
+    if not prompt_ids or len(prompt_ids) > config.block_size:
+        return None
+    capture = _forward_capture(params, config, np.asarray([prompt_ids], dtype=np.int64))
+    unembedding = params["token_embedding"] if config.tie_weights else params["lm_head"]
+    direction = _np.asarray(unembedding[target_index] - unembedding[competitor_index], dtype=_np.float64)
+    norm = float(_np.linalg.norm(direction)) or 1.0
+    embedding_write = _np.asarray(capture["states"][0][0, -1], dtype=_np.float64)
+    components = []
+    for block, layer in enumerate(capture["layers"]):
+        attn = _np.asarray(layer["attention_output"][0, -1], dtype=_np.float64)
+        mlp = _np.asarray(layer["mlp_output"][0, -1], dtype=_np.float64)
+        components.append(
+            {
+                "layer": f"block {block + 1}",
+                "attention": _atlas_clean(float(attn @ direction / norm), 4),
+                "mlp": _atlas_clean(float(mlp @ direction / norm), 4),
+            }
+        )
+    logits = capture["logits"][0, -1]
+    return {
+        "prompt": prompt,
+        "subject": subject,
+        "target": target,
+        "competitor": competitor,
+        "embedding": _atlas_clean(float(embedding_write @ direction / norm), 4),
+        "components": components,
+        "total": _atlas_clean(
+            float(embedding_write @ direction / norm)
+            + sum(item["attention"] + item["mlp"] for item in components),
+            4,
+        ),
+        "actual_logit_difference": _atlas_clean(float(logits[target_index] - logits[competitor_index]), 4),
+    }
+
+
+def _atlas_tuned_lens(
+    params: Dict[str, np.ndarray],
+    config: ModelConfig,
+    tokenizer: WordTokenizer,
+    prompt_data: List[Dict[str, Any]],
+    parents: Dict[str, str],
+):
+    if not prompt_data or not parents:
+        return None
+    c = config.n_embd
+    layer_count = config.n_layer + 1
+    x_layers = []
+    for layer_index in range(layer_count):
+        rows = []
+        for prompt in prompt_data:
+            states = prompt.get("states") or []
+            if layer_index < len(states):
+                rows.append(_np.asarray(states[layer_index], dtype=_np.float64))
+        if not rows:
+            x_layers.append(_np.zeros((0, c)))
+        else:
+            x_layers.append(_np.vstack(rows))
+    final_states = _np.vstack([
+        _np.asarray(prompt["states"][-1], dtype=_np.float64)
+        for prompt in prompt_data
+    ])
+    if final_states.shape[0] < 4:
+        return None
+    translators = []
+    agreement = []
+    for layer_index in range(layer_count):
+        x = x_layers[layer_index]
+        if x.shape[0] != final_states.shape[0] or x.size == 0:
+            translators.append(None)
+            agreement.append(None)
+            continue
+        xa = _np.hstack([x, _np.ones((x.shape[0], 1))])
+        reg = 1e-2
+        gram = xa.T @ xa + reg * _np.eye(xa.shape[1])
+        try:
+            weights = _np.linalg.solve(gram, xa.T @ final_states)
+        except _np.linalg.LinAlgError:
+            translators.append(None)
+            agreement.append(None)
+            continue
+        translators.append(weights)
+        tuned = xa @ weights
+        tuned_norm = layer_norm(tuned, params["lnf.g"], params["lnf.b"])
+        final_norm = layer_norm(final_states, params["lnf.g"], params["lnf.b"])
+        tuned_logits = _np.asarray(_unembed(params, config, tuned_norm))
+        final_logits = _np.asarray(_unembed(params, config, final_norm))
+        tuned_top = _np.argmax(tuned_logits, axis=1)
+        final_top = _np.argmax(final_logits, axis=1)
+        agreement.append(_atlas_clean(float((tuned_top == final_top).mean()), 4))
+    chain = []
+    subject = "cat" if "cat" in parents else next(iter(parents))
+    pairs = []
+    seen = set()
+    while subject in parents and subject not in seen and len(pairs) < 6:
+        seen.add(subject)
+        parent = parents[subject]
+        pairs.append((subject, parent))
+        subject = parent
+    for child, parent in pairs:
+        article = "an" if parent[:1] in "aeiou" else "a"
+        prompt = f"{_atlas_np_word(child)} is {article}"
+        ids = _encode_prompt(tokenizer, prompt)
+        target_id = tokenizer.stoi.get(parent)
+        if not ids or target_id is None or len(ids) > config.block_size:
+            continue
+        capture = _forward_capture(params, config, np.asarray([ids], dtype=np.int64))
+        logit_probs = []
+        tuned_probs = []
+        for layer_index, state in enumerate(capture["states"]):
+            state = _np.asarray(state[0, -1], dtype=_np.float64)
+            normed = layer_norm(state.reshape(1, -1), params["lnf.g"], params["lnf.b"])
+            logits = _np.asarray(_unembed(params, config, normed))
+            probs = _softmax_rows(logits[0])
+            logit_probs.append(_atlas_clean(float(probs[target_id]), 4))
+            weights = translators[layer_index]
+            if weights is not None:
+                xa = _np.concatenate([state, [1.0]]).reshape(1, -1)
+                tuned_state = xa @ weights
+                tuned_normed = layer_norm(tuned_state, params["lnf.g"], params["lnf.b"])
+                tuned_logits = _np.asarray(_unembed(params, config, tuned_normed))
+                tuned_probs.append(_atlas_clean(float(_softmax_rows(tuned_logits[0])[target_id]), 4))
+            else:
+                tuned_probs.append(None)
+        chain.append(
+            {
+                "child": child,
+                "parent": parent,
+                "prompt": prompt,
+                "logit": logit_probs,
+                "tuned": tuned_probs,
+            }
+        )
+    return {
+        "agreement": agreement,
+        "chain": chain,
+    }
+
+
+def _is_ancestor_name(a: str, b: str, parents: Dict[str, str]) -> bool:
+    current = parents.get(b)
+    seen = set()
+    while current is not None and current not in seen:
+        if current == a:
+            return True
+        seen.add(current)
+        current = parents.get(current)
+    return False
+
+
+def _atlas_behavior(
+    params: Dict[str, np.ndarray],
+    config: ModelConfig,
+    tokenizer: WordTokenizer,
+    nodes: List[Dict[str, Any]],
+    parents: Dict[str, str],
+):
+    if not nodes or not parents:
+        return None
+    available = {node["id"] for node in nodes}
+    allowed_ids = [
+        (tokenizer.stoi.get(name), name)
+        for name in available
+        if tokenizer.stoi.get(name) is not None
+    ]
+    if len(allowed_ids) < 2:
+        return None
+    edges = []
+    for child, parent in sorted(parents.items()):
+        if child not in available:
+            continue
+        article = "an" if parent[:1] in "aeiou" else "a"
+        prompt = f"{_atlas_np_word(child)} is {article}"
+        ids = _encode_prompt(tokenizer, prompt)
+        if not ids or len(ids) > config.block_size:
+            continue
+        capture = _forward_capture(params, config, np.asarray([ids], dtype=np.int64))
+        probs = _softmax_rows(capture["logits"][0, -1])
+        best_id, predicted = max(allowed_ids, key=lambda item: float(probs[item[0]]))
+        probability = float(probs[best_id])
+        correct = predicted == parent
+        semantic = correct or _is_ancestor_name(predicted, child, parents)
+        edges.append(
+            {
+                "child": child,
+                "true_parent": parent,
+                "predicted": predicted,
+                "probability": _atlas_clean(probability, 4),
+                "correct": bool(correct),
+                "ancestor": bool(semantic),
+            }
+        )
+    if not edges:
+        return None
+    labels = sorted({edge["true_parent"] for edge in edges} | {edge["predicted"] for edge in edges})
+    index = {label: i for i, label in enumerate(labels)}
+    confusion = [[0 for _ in labels] for _ in labels]
+    for edge in edges:
+        confusion[index[edge["true_parent"]]][index[edge["predicted"]]] += 1
+    accuracy = sum(1 for edge in edges if edge["correct"]) / len(edges)
+    semantic_accuracy = sum(1 for edge in edges if edge["ancestor"]) / len(edges)
+    return {
+        "edges": edges,
+        "accuracy": _atlas_clean(accuracy, 4),
+        "semantic_accuracy": _atlas_clean(semantic_accuracy, 4),
+        "confusion": confusion,
+        "labels": labels,
+        "graph_edges": [
+            {"source": edge["child"], "target": edge["predicted"], "correct": edge["correct"]}
+            for edge in edges
+        ],
+    }
+
+
+def _atlas_surgery(
+    params: Dict[str, np.ndarray],
+    config: ModelConfig,
+    tokenizer: WordTokenizer,
+    nodes: List[Dict[str, Any]],
+    parents: Dict[str, str],
+    concept_vectors,
+):
+    if not nodes or not parents or not concept_vectors:
+        return None
+    index = {node["id"]: i for i, node in enumerate(nodes)}
+    preferred = ["cat", "mammal", "animal", "thing", "dog", "bird", "fish", "plant", "horse", "cow"]
+    concepts = [name for name in preferred if name in index][:10]
+    if len(concepts) < 2:
+        return None
+    subject = "cat" if "cat" in parents else next(iter(parents))
+    target = parents[subject]
+    target_id = tokenizer.stoi.get(target)
+    if target_id is None:
+        return None
+    article = "an" if target[:1] in "aeiou" else "a"
+    prompt = f"{_atlas_np_word(subject)} is {article}"
+    ids = _encode_prompt(tokenizer, prompt)
+    if not ids or len(ids) > config.block_size:
+        return None
+    idx = np.asarray([ids], dtype=np.int64)
+    base = _forward_capture(params, config, idx)
+    base_p = float(_softmax_rows(base["logits"][0, -1])[target_id])
+    layer_count = config.n_layer + 1
+    effects = []
+    for concept in concepts:
+        row = []
+        for layer_index in range(layer_count):
+            direction = _np.asarray(concept_vectors[layer_index][index[concept]], dtype=_np.float64)
+            capture = _forward_capture(
+                params,
+                config,
+                idx,
+                intervention={"layer": layer_index, "mode": "project_out", "direction": direction},
+            )
+            probability = float(_softmax_rows(capture["logits"][0, -1])[target_id])
+            row.append(_atlas_clean(base_p - probability, 4))
+        effects.append(row)
+    return {
+        "prompt": prompt,
+        "subject": subject,
+        "target": target,
+        "p_base": _atlas_clean(base_p, 4),
+        "concepts": concepts,
+        "layers": _atlas_layer_labels(config),
+        "effects": effects,
+    }
+
+
+def _single_linkage(distances):
+    n = distances.shape[0]
+    active = {i: {"members": [i]} for i in range(n)}
+    pair_distance = {}
+    for i in range(n):
+        for j in range(i + 1, n):
+            pair_distance[(i, j)] = float(distances[i, j])
+    merges = []
+    next_id = n
+    while len(active) > 1:
+        best_pair = None
+        best_value = float("inf")
+        for (a, b), value in pair_distance.items():
+            if a in active and b in active and value < best_value:
+                best_value = value
+                best_pair = (a, b)
+        if best_pair is None:
+            break
+        a, b = best_pair
+        new_id = next_id
+        next_id += 1
+        merges.append(
+            {
+                "left": int(a),
+                "right": int(b),
+                "distance": _atlas_clean(best_value, 4),
+                "size": len(active[a]["members"]) + len(active[b]["members"]),
+            }
+        )
+        for k in list(active.keys()):
+            if k in (a, b):
+                continue
+            key_a = (min(a, k), max(a, k))
+            key_b = (min(b, k), max(b, k))
+            value = min(pair_distance.get(key_a, float("inf")), pair_distance.get(key_b, float("inf")))
+            pair_distance[(min(new_id, k), max(new_id, k))] = value
+        active[new_id] = {"members": active[a]["members"] + active[b]["members"]}
+        del active[a]
+        del active[b]
+        for key in list(pair_distance.keys()):
+            if key[0] in (a, b) or key[1] in (a, b):
+                del pair_distance[key]
+    children = {n + i: (merge["left"], merge["right"]) for i, merge in enumerate(merges)}
+    order: List[int] = []
+
+    def walk(node):
+        if node < n:
+            order.append(node)
+            return
+        left, right = children[node]
+        walk(left)
+        walk(right)
+
+    if merges:
+        walk(n + len(merges) - 1)
+    else:
+        order = list(range(n))
+    return merges, order
+
+
+def _atlas_dendrogram(nodes: List[Dict[str, Any]], concept_vectors):
+    if not nodes or not concept_vectors:
+        return None
+    labels = [node["id"] for node in nodes]
+    merges = []
+    orders = []
+    for layer_vectors in concept_vectors:
+        vectors = _np.asarray(layer_vectors, dtype=_np.float64)
+        norms = _np.linalg.norm(vectors, axis=1, keepdims=True)
+        norms[norms < 1e-12] = 1.0
+        unit = vectors / norms
+        cosine = unit @ unit.T
+        distances = _np.clip(1.0 - cosine, 0.0, 2.0)
+        layer_merges, order = _single_linkage(distances)
+        merges.append(layer_merges)
+        orders.append(order)
+    return {"labels": labels, "merges": merges, "order": orders}
+
+
+def _build_atlas(
+    params: Dict[str, np.ndarray],
+    config: ModelConfig,
+    tokenizer: WordTokenizer,
+    context: Optional[SemanticContext],
+    step: int,
+    run_id: str,
+    data_label: str,
+):
+    nodes, parents = _atlas_nodes(context)
+    prompts = _atlas_prompts(context, tokenizer, config)
+    layer_labels = _atlas_layer_labels(config)
+    layer_count = config.n_layer + 1
+
+    prompt_data = []
+    all_vectors = []
+    vector_slots = []
+    layer_representations = [[] for _ in range(layer_count)]
+    capture_cache = []
+    for prompt in prompts:
+        ids = prompt["ids"]
+        capture = _forward_capture(params, config, np.asarray([ids], dtype=np.int64))
+        capture_cache.append(capture)
+        states = capture["states"]
+        attention = [layer["attention"][0] for layer in capture["layers"]]
+        mlp = [layer["mlp_activation"][0] for layer in capture["layers"]]
+        lens = _logit_lens(params, config, tokenizer, states)
+        prompt_entry = {
+            "text": prompt["text"],
+            "labels": prompt["labels"],
+            "ids": prompt["ids"],
+            "attention": _atlas_nested(attention, 4),
+            "attn_out": _atlas_nested(
+                [layer["attention_output"][0] for layer in capture["layers"]], 4
+            ),
+            "mlp_out": _atlas_nested(
+                [layer["mlp_output"][0] for layer in capture["layers"]], 4
+            ),
+            "mlp": _atlas_nested(mlp, 4),
+            "logit_lens": [
+                [
+                    [
+                        {"token": item["token"], "p": item["p"]}
+                        for item in position
+                    ]
+                    for position in layer_rows
+                ]
+                for layer_rows in lens
+            ],
+            "states": _atlas_nested([state[0] for state in states], 4),
+        }
+        prompt_data.append(prompt_entry)
+        for layer_index, state in enumerate(states):
+            for position in range(state.shape[1]):
+                all_vectors.append(state[0, position, :])
+                vector_slots.append(("token", len(prompt_data) - 1, layer_index, position))
+            layer_representations[layer_index].append(state[0])
+
+    concept_nodes, concept_vectors, concept_mlp_vectors = (
+        _concept_matrices(params, config, tokenizer, nodes) if nodes else ([], [], [])
+    )
+    concept_present = []
+    for layer_index in range(layer_count):
+        if concept_vectors and concept_vectors[layer_index]:
+            for node_index in range(len(concept_nodes)):
+                vec = concept_vectors[layer_index][node_index]
+                all_vectors.append(vec)
+                vector_slots.append(("concept", node_index, layer_index, 0))
+        concept_present.append(
+            len(concept_vectors[layer_index]) if concept_vectors else 0
+        )
+
+    combined = _np.asarray(all_vectors, dtype=_np.float64) if all_vectors else _np.zeros((0, config.n_embd))
+    coords, explained, _ = _pca_fit(combined, 3)
+    coord_index = {}
+    for index, slot in enumerate(vector_slots):
+        coord_index[slot] = coords[index] if coords.size else _np.zeros(3)
+
+    for prompt_index, prompt_entry in enumerate(prompt_data):
+        trajectory = []
+        for layer_index in range(layer_count):
+            row = []
+            for position in range(len(prompt_entry["labels"])):
+                row.append(
+                    [
+                        _atlas_clean(value, 4)
+                        for value in coord_index[("token", prompt_index, layer_index, position)]
+                    ]
+                )
+            trajectory.append(row)
+        prompt_entry["pca"] = trajectory
+
+    concept_pca = []
+    for layer_index in range(layer_count):
+        row = []
+        for node_index in range(len(concept_nodes)):
+            row.append(
+                [
+                    _atlas_clean(value, 4)
+                    for value in coord_index[("concept", node_index, layer_index, 0)]
+                ]
+            )
+        concept_pca.append(row)
+
+    # ---- linearity metrics -------------------------------------------------
+    metrics = []
+    if concept_nodes:
+        ids = [node["id"] for node in concept_nodes]
+        index = {name: i for i, name in enumerate(ids)}
+        edge_pairs = [
+            (index[child], index[parent])
+            for child, parent in parents.items()
+            if child in index and parent in index
+        ]
+        ancestor = _ancestor_matrix(concept_nodes, parents)
+        upper = _np.triu_indices(len(concept_nodes), k=1)
+        for layer_index in range(layer_count):
+            vectors = _np.asarray(concept_vectors[layer_index])
+            if len(edge_pairs) < 2:
+                metrics.append(
+                    {
+                        "layer": layer_labels[layer_index],
+                        "relation_concentration": None,
+                        "cv_r2": None,
+                        "parent_accuracy": None,
+                        "parent_baseline": None,
+                        "structure_correlation": None,
+                    }
+                )
+                continue
+            child = _np.asarray([vectors[child_index] for child_index, _ in edge_pairs])
+            parent = _np.asarray([vectors[parent_index] for _, parent_index in edge_pairs])
+            deltas = parent - child
+            norms = _np.linalg.norm(deltas, axis=1, keepdims=True)
+            norms[norms < 1e-12] = 1.0
+            unit = deltas / norms
+            concentration = float(_np.linalg.norm(unit.mean(axis=0)))
+            labels = [parents[ids[child_index]] for child_index, _ in edge_pairs]
+            accuracy, baseline = _loo_centroid_accuracy(child, labels)
+            cosine = _cosine_matrix(vectors)
+            correlation = _spearman(cosine[upper], ancestor[upper])
+            metrics.append(
+                {
+                    "layer": layer_labels[layer_index],
+                    "relation_concentration": _atlas_clean(concentration, 4),
+                    "cv_r2": _atlas_clean(_cv_diag_r2(child, parent), 4),
+                    "parent_accuracy": _atlas_clean(accuracy, 4),
+                    "parent_baseline": _atlas_clean(baseline, 4),
+                    "structure_correlation": _atlas_clean(correlation, 4),
+                }
+            )
+
+    cka = _cka_matrix([_np.vstack(rows) for rows in layer_representations]) if prompts else _np.zeros((0, 0))
+    steering = (
+        _atlas_steering(params, config, tokenizer, concept_nodes, concept_vectors, parents)
+        if concept_nodes
+        else None
+    )
+    chain = _atlas_chain(params, config, tokenizer, parents) if parents else []
+    identity = _atlas_identity(
+        params, config, tokenizer, concept_nodes, concept_vectors, parents
+    ) if concept_nodes else None
+    world_model = (
+        _atlas_world_model(concept_nodes, parents, concept_vectors)
+        if concept_nodes
+        else None
+    )
+    causal = _atlas_causal(params, config, tokenizer, parents) if parents else None
+    deep = _atlas_deep(concept_nodes, parents, concept_vectors) if concept_nodes else None
+    relation_matrix = (
+        _atlas_relation_matrix(params, config, tokenizer, concept_nodes, parents)
+        if concept_nodes
+        else None
+    )
+    dla = _atlas_dla(params, config, tokenizer, concept_nodes, parents) if concept_nodes else None
+    tuned_lens = (
+        _atlas_tuned_lens(params, config, tokenizer, prompt_data, parents)
+        if prompt_data
+        else None
+    )
+    behavior = (
+        _atlas_behavior(params, config, tokenizer, concept_nodes, parents)
+        if concept_nodes
+        else None
+    )
+    surgery = (
+        _atlas_surgery(
+            params, config, tokenizer, concept_nodes, parents, concept_vectors
+        )
+        if concept_nodes
+        else None
+    )
+    dendrogram = (
+        _atlas_dendrogram(concept_nodes, concept_vectors) if concept_nodes else None
+    )
+    token_vectors = []
+    for node in concept_nodes:
+        token_id = tokenizer.stoi.get(node["id"])
+        if token_id is None:
+            token_vectors.append(None)
+        else:
+            token_vectors.append(_atlas_json(params["token_embedding"][token_id], 4))
+
+    return {
+        "meta": {
+            "step": int(step),
+            "run": run_id,
+            "data": data_label,
+            "tokenizer": tokenizer.mode,
+            "vocab_size": int(config.vocab_size),
+            "block_size": int(config.block_size),
+            "n_layer": int(config.n_layer),
+            "n_head": int(config.n_head),
+            "n_embd": int(config.n_embd),
+            "mlp_hidden": int(mlp_hidden_size(config)),
+            "layers": layer_labels,
+            "created": now(),
+        },
+        "pca_explained": [_atlas_clean(value, 4) for value in explained],
+        "prompts": prompt_data,
+        "nodes": concept_nodes,
+        "concept_pca": concept_pca,
+        "concept_vectors": [_atlas_nested(layer, 4) for layer in concept_vectors],
+        "concept_mlp_vectors": [_atlas_nested(layer, 4) for layer in concept_mlp_vectors],
+        "concept_present": concept_present,
+        "edges": [
+            {"source": node["id"], "target": node["parent"]}
+            for node in concept_nodes
+            if node["parent"] in {item["id"] for item in concept_nodes}
+        ],
+        "metrics": metrics,
+        "cka": _atlas_list(cka, 4),
+        "steering": steering,
+        "chain": chain,
+        "identity": identity,
+        "token_vectors": token_vectors,
+        "world_model": world_model,
+        "causal": causal,
+        "deep": deep,
+        "relation_matrix": relation_matrix,
+        "dla": dla,
+        "tuned_lens": tuned_lens,
+        "behavior": behavior,
+        "surgery": surgery,
+        "dendrogram": dendrogram,
+        "citations": [
+            {"label": "Linear representation hypothesis", "url": "https://arxiv.org/abs/2311.03658"},
+            {"label": "Language models represent space and time", "url": "https://arxiv.org/abs/2310.02207"},
+            {"label": "The geometry of truth", "url": "https://arxiv.org/abs/2310.06824"},
+            {"label": "CKA similarity", "url": "https://arxiv.org/abs/1905.00414"},
+            {"label": "Locating and editing factual associations (ROME)", "url": "https://arxiv.org/abs/2202.05262"},
+            {"label": "World Models (Ha & Schmidhuber)", "url": "https://arxiv.org/abs/1803.10122"},
+            {"label": "A comprehensive survey of world models", "url": "https://arxiv.org/abs/2411.14499"},
+            {"label": "DreamerV3 world model", "url": "https://arxiv.org/abs/2301.04104"},
+            {"label": "Attention rollout", "url": "https://arxiv.org/abs/2005.00928"},
+            {"label": "Tuned lens", "url": "https://arxiv.org/abs/2303.08112"},
+            {"label": "Activation patching best practices", "url": "https://arxiv.org/abs/2309.16042"},
+            {"label": "Path patching / IOI circuit", "url": "https://arxiv.org/abs/2211.00593"},
+            {"label": "Model stitching", "url": "https://arxiv.org/abs/2106.07682"},
+            {"label": "TwoNN intrinsic dimension", "url": "https://www.nature.com/articles/s41598-017-11873-y"},
+            {"label": "LEACE concept erasure", "url": "https://arxiv.org/abs/2306.03819"},
+        ],
+    }
+
+
+def _safe_slug(text: str, limit: int = 64) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "_", str(text).lower()).strip("_")
+    return (slug or "milestone")[:limit]
+
+
+def _milestone_root(run_dir: pathlib.Path) -> pathlib.Path:
+    root = run_dir / "milestones"
+    root.mkdir(parents=True, exist_ok=True)
+    return root
+
+
+def save_milestone(
+    run_dir: pathlib.Path,
+    key: str,
+    label: str,
+    step: int,
+    params: Dict[str, np.ndarray],
+    model_config: ModelConfig,
+    tokenizer: WordTokenizer,
+    train_config: TrainConfig,
+    atlas_data: Dict[str, Any],
+    examples: Sequence[Any],
+    semantic_results: Sequence[Any],
+    metrics: Dict[str, Any],
+    extra: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    root = _milestone_root(run_dir)
+    slug = f"{int(step):06d}__{_safe_slug(key)}"
+    folder = root / slug
+    if folder.exists():
+        try:
+            return safe_json_load(folder / "meta.json")
+        except UserError:
+            pass
+    stats = atlas_analysis.summarize(atlas_data, params)
+    topology_layers = (stats.get("topology") or {}).get("layers") or []
+    max_betti1 = max((int(layer.get("max_betti1", 0)) for layer in topology_layers), default=0)
+    max_betti0 = max((int(layer.get("max_betti0", 0)) for layer in topology_layers), default=0)
+    world = atlas_data.get("world_model") or {}
+    effective_rank = (world.get("effective_rank") or [None])[-1]
+    meta = {
+        "name": slug,
+        "key": key,
+        "label": label,
+        "step": int(step),
+        "created": now(),
+        "metrics": metrics,
+        "sample_count": len(examples or []),
+        "semantic_count": len(semantic_results or []),
+        "model_config": asdict(model_config),
+        "tokenizer_mode": tokenizer.mode,
+        "max_betti1": max_betti1,
+        "max_betti0": max_betti0,
+        "effective_rank": effective_rank,
+        **(extra or {}),
+    }
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    (folder / "atlas.json").write_text(json.dumps(atlas_data), encoding="utf-8")
+    (folder / "stats.json").write_text(json.dumps(stats), encoding="utf-8")
+    (folder / "samples.json").write_text(
+        json.dumps({"examples": list(examples or []), "semantic": list(semantic_results or [])}),
+        encoding="utf-8",
+    )
+    with (folder / "params.pkl").open("wb") as handle:
+        pickle.dump(
+            {
+                "format": "worldllm-milestone-v1",
+                "step": int(step),
+                "params": params,
+                "model_config": asdict(model_config),
+                "tokenizer": tokenizer.to_dict(),
+                "train_config": asdict(train_config),
+            },
+            handle,
+            protocol=pickle.HIGHEST_PROTOCOL,
+        )
+    return meta
+
+
+def list_milestones(run_dir: pathlib.Path) -> List[Dict[str, Any]]:
+    root = run_dir / "milestones"
+    if not root.exists():
+        return []
+    items: List[Dict[str, Any]] = []
+    for child in sorted(root.iterdir()):
+        if not child.is_dir():
+            continue
+        meta_path = child / "meta.json"
+        if not meta_path.exists():
+            continue
+        try:
+            items.append(safe_json_load(meta_path))
+        except UserError:
+            continue
+    items.sort(key=lambda item: (item.get("step", 0), item.get("name", "")))
+    return items
+
+
+def load_milestone(run_dir: pathlib.Path, name: str) -> Optional[Dict[str, Any]]:
+    folder = run_dir / "milestones" / name
+    if not folder.exists() or not (folder / "meta.json").exists():
+        return None
+    meta = safe_json_load(folder / "meta.json")
+    stats = safe_json_load(folder / "stats.json") if (folder / "stats.json").exists() else {}
+    atlas = safe_json_load(folder / "atlas.json") if (folder / "atlas.json").exists() else {}
+    samples = safe_json_load(folder / "samples.json") if (folder / "samples.json").exists() else {}
+    return {"meta": meta, "stats": stats, "atlas": atlas, "samples": samples, "folder": str(folder)}
+
+
+def _joint_milestone_geometry(a: Dict[str, Any], b: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    a_atlas = a.get("atlas") or {}
+    b_atlas = b.get("atlas") or {}
+    a_nodes = a_atlas.get("nodes") or []
+    b_nodes = b_atlas.get("nodes") or []
+    b_index = {node["id"]: i for i, node in enumerate(b_nodes)}
+    common = [node for node in a_nodes if node["id"] in b_index]
+    if len(common) < 3:
+        return None
+    a_index = {node["id"]: i for i, node in enumerate(a_nodes)}
+    a_vectors = a_atlas.get("concept_vectors") or []
+    b_vectors = b_atlas.get("concept_vectors") or []
+    layer_count = min(len(a_vectors), len(b_vectors))
+    pca_a = []
+    pca_b = []
+    raw_a = []
+    raw_b = []
+    explained = []
+    for layer in range(layer_count):
+        xa = _np.asarray([a_vectors[layer][a_index[node["id"]]] for node in common], dtype=_np.float64)
+        xb = _np.asarray([b_vectors[layer][b_index[node["id"]]] for node in common], dtype=_np.float64)
+        combined = _np.vstack([xa, xb])
+        coords, variance, _ = _pca_fit(combined, 3)
+        pca_a.append(_atlas_nested(coords[: len(common)]))
+        pca_b.append(_atlas_nested(coords[len(common) :]))
+        raw_a.append(_atlas_nested(xa))
+        raw_b.append(_atlas_nested(xb))
+        explained.append([_atlas_clean(value, 4) for value in variance])
+    edges = []
+    ids = {node["id"] for node in common}
+    for edge in a_atlas.get("edges") or []:
+        if edge.get("source") in ids and edge.get("target") in ids:
+            edges.append(edge)
+    return {
+        "nodes": common,
+        "edges": edges,
+        "layers": (a_atlas.get("meta") or {}).get("layers", [])[:layer_count],
+        "pca": {"a": pca_a, "b": pca_b},
+        "raw": {"a": raw_a, "b": raw_b},
+        "explained": explained,
+    }
+
+
+def milestone_compare(
+    run_dir: pathlib.Path,
+    a_name: str,
+    b_name: str,
+) -> Dict[str, Any]:
+    a = load_milestone(run_dir, a_name)
+    b = load_milestone(run_dir, b_name)
+    if a is None or b is None:
+        raise UserError(
+            "Could not load both milestones.",
+            "Refresh the milestone list and choose two existing entries.",
+        )
+    a_atlas = a["atlas"]
+    b_atlas = b["atlas"]
+    a_flat_meta = {**a["meta"], **(a["meta"].get("metrics") or {})}
+    b_flat_meta = {**b["meta"], **(b["meta"].get("metrics") or {})}
+    narrative = atlas_analysis.compare_narratives(
+        {**a_atlas, "_milestone_meta": a_flat_meta, "_stats": a["stats"]},
+        {**b_atlas, "_milestone_meta": b_flat_meta, "_stats": b["stats"]},
+    )
+    def summary(item):
+        atlas = item["atlas"]
+        meta = item["meta"]
+        stats = item["stats"]
+        return {
+            "meta": meta,
+            "metrics": atlas.get("metrics", []),
+            "deep": atlas.get("deep"),
+            "world_model": atlas.get("world_model"),
+            "topology": stats.get("topology", {}),
+            "parameters": stats.get("parameters", {}),
+            "activations": stats.get("activations", {}),
+            "identity": atlas.get("identity"),
+            "samples": item.get("samples", {}),
+        }
+    return {
+        "a": summary(a),
+        "b": summary(b),
+        "narrative": narrative,
+        "geometry": _joint_milestone_geometry(a, b),
+    }
+
+
+def _trace_prediction(
+    params: Dict[str, np.ndarray],
+    config: ModelConfig,
+    tokenizer: WordTokenizer,
+    prompt: str,
+    max_words: int,
+    temperature: float,
+    top_k: int,
+    rng,
+):
+    """Generate a continuation and return a compact residual-stream trace."""
+    text = prompt
+    if tokenizer.mode != "word" and text and not text.endswith(" "):
+        text += " "
+    ids = tokenizer.encode(text)
+    if not ids:
+        ids = [tokenizer.unk_id]
+    if len(ids) > config.block_size:
+        ids = ids[-config.block_size :]
+    generated_tokens: List[int] = []
+    steps = []
+    trace_vectors = []
+    trace_slots = []
+    words = 0
+    prev_letter = False
+    max_new_tokens = max_words * 16 + 16
+    for _ in range(max_new_tokens):
+        idx = _np.asarray([ids[-config.block_size :]], dtype=_np.int64)
+        capture = _forward_capture(params, config, idx)
+        logits = _np.asarray(capture["logits"][0, -1], dtype=_np.float64)
+        if temperature <= 0:
+            next_id = int(_np.argmax(logits))
+        else:
+            scaled = logits / max(temperature, 1e-8)
+            if top_k > 0:
+                top = _np.argpartition(scaled, -min(top_k, len(scaled)))[-min(top_k, len(scaled)) :]
+                keep = _np.full_like(scaled, -_np.inf)
+                keep[top] = scaled[top]
+                scaled = keep
+            probs = _softmax_rows(scaled)
+            next_id = int(rng.choice(len(probs), p=probs))
+        token = tokenizer.itos.get(next_id, "<unk>")
+        layer_probs = []
+        for state in capture["states"]:
+            normed = layer_norm(state, params["lnf.g"], params["lnf.b"])
+            lens_logits = _np.asarray(_unembed(params, config, normed))
+            lens_probs = _softmax_rows(lens_logits[0, -1])
+            order = _np.argsort(lens_probs)[::-1][:3]
+            layer_probs.append(
+                [
+                    {
+                        "token": tokenizer.itos.get(int(index), "<unk>"),
+                        "p": _atlas_clean(lens_probs[index], 4),
+                    }
+                    for index in order
+                ]
+            )
+        raw_states = [state[0, -1, :] for state in capture["states"]]
+        context_labels = [
+            tokenizer.itos.get(int(token), "<unk>")
+            for token in idx[0]
+        ]
+        step_index = len(steps)
+        for layer_index, raw_state in enumerate(raw_states):
+            trace_vectors.append(raw_state)
+            trace_slots.append((step_index, layer_index))
+        steps.append(
+            {
+                "token": token,
+                "step": len(generated_tokens) + 1,
+                "states": _atlas_nested(raw_states, 4),
+                "context": context_labels,
+                "logit_lens": layer_probs,
+                "attention": _atlas_nested(
+                    [layer["attention"][0, :, -1, :] for layer in capture["layers"]], 4
+                ),
+                "mlp_top": [
+                    [
+                        {"unit": int(unit), "value": _atlas_clean(value, 4)}
+                        for unit, value in sorted(
+                            enumerate(layer["mlp_activation"][0, -1, :]),
+                            key=lambda item: abs(float(item[1])),
+                            reverse=True,
+                        )[:6]
+                    ]
+                    for layer in capture["layers"]
+                ],
+            }
+        )
+        ids.append(next_id)
+        if next_id in (tokenizer.pad_id, tokenizer.unk_id):
+            continue
+        generated_tokens.append(next_id)
+        if token == ".":
+            break
+        if tokenizer.mode == "chars":
+            is_letter = token.isalpha()
+            if is_letter and not prev_letter:
+                words += 1
+            prev_letter = is_letter
+        else:
+            if tokenizer.is_word_token(token):
+                words += 1
+        if words >= max_words:
+            break
+    trace_pca = []
+    trace_explained = []
+    if trace_vectors:
+        coords, explained, _ = _pca_fit(_np.asarray(trace_vectors, dtype=_np.float64), 3)
+        trace_explained = [_atlas_clean(value, 4) for value in explained]
+        for step_index, step in enumerate(steps):
+            row = []
+            for layer_index in range(len(step["states"])):
+                slot = trace_slots.index((step_index, layer_index))
+                row.append([_atlas_clean(value, 4) for value in coords[slot]])
+            trace_pca.append(row)
+    return {
+        "prompt": prompt,
+        "continuation": tokenizer.decode(generated_tokens),
+        "tokens": [tokenizer.itos.get(int(token), "<unk>") for token in generated_tokens],
+        "steps": steps,
+        "pca": trace_pca,
+        "pca_explained": trace_explained,
+        "layers": _atlas_layer_labels(config),
+    }
+
+
+def _web_model_tree(params: Dict[str, np.ndarray], config: ModelConfig) -> str:
+    dims = config.n_embd
+    heads = config.n_head
+    head_dim = dims // heads
+    hidden = mlp_hidden_size(config)
+    vocab = config.vocab_size
+    block = config.block_size
+    total = param_count(params)
+    token_params = int(params["token_embedding"].size)
+    pos_params = int(params["position_embedding"].size)
+    lines = [
+        f"Model  Transformer  pre-norm, residual stream, causal self-attention  params={human_int(total)}",
+        f"├─ token_embedding  Embedding  ({human_int(vocab)},{dims})  params={human_int(token_params)}",
+        f"├─ position_embedding  Embedding  ({block},{dims})  params={human_int(pos_params)}",
+    ]
+    for i in range(config.n_layer):
+        prefix = f"blocks.{i}"
+        attn = sum(int(p.size) for name, p in params.items() if name.startswith(prefix + ".attn."))
+        mlp = sum(int(p.size) for name, p in params.items() if name.startswith(prefix + ".mlp."))
+        ln1 = sum(int(p.size) for name, p in params.items() if name.startswith(prefix + ".ln1."))
+        ln2 = sum(int(p.size) for name, p in params.items() if name.startswith(prefix + ".ln2."))
+        last = i == config.n_layer - 1
+        top = "└─" if last else "├─"
+        child = "   " if last else "│  "
+        lines.append(
+            f"{top} {prefix}  Block  residual stream, heads={heads}, head_dim={head_dim}  "
+            f"params={human_int(ln1 + attn + ln2 + mlp)}"
+        )
+        lines.append(f"{child}├─ ln1  LayerNorm  ({dims},)  params={human_int(ln1)}")
+        lines.append(
+            f"{child}├─ attn  Attn  heads={heads}, head_dim={head_dim}, "
+            f"qkv=({dims},{3 * dims}), proj=({dims},{dims})  params={human_int(attn)}"
+        )
+        lines.append(f"{child}├─ ln2  LayerNorm  ({dims},)  params={human_int(ln2)}")
+        lines.append(
+            f"{child}└─ mlp  MLP  w1=({dims},{hidden}), w2=({hidden},{dims}), gelu  "
+            f"params={human_int(mlp)}"
+        )
+    lnf = sum(int(p.size) for name, p in params.items() if name.startswith("lnf."))
+    lines.append(f"├─ ln_f  LayerNorm  ({dims},)  params={human_int(lnf)}")
+    if config.tie_weights:
+        lines.append(
+            f"└─ lm_head  Linear  ({dims},{human_int(vocab)}) tied to token_embedding  0 extra"
+        )
+    else:
+        lines.append(
+            f"└─ lm_head  Linear  ({dims},{human_int(vocab)})  "
+            f"params={human_int(int(params['lm_head'].size))}"
+        )
+    return "\n".join(lines)
+
+
+def _web_sections(state: Dict[str, Any]) -> Dict[str, str]:
+    run_id = state["run_id"]
+    data_label = state["data"]
+    tokenizer_mode = state["tokenizer"]
+    config = state["model_config"]
+    train_config = state["train_config"]
+    params = state["params"]
+    train_hist = state["train_hist"]
+    val_hist = state["val_hist"]
+    lr_hist = state["lr_hist"]
+    examples = state["examples"]
+    semantic_results = state["semantic_results"]
+    semantic_accuracy = state["semantic_accuracy"] or 0.0
+    examples_step = state.get("examples_step")
+    semantic_step = state.get("semantic_step")
+    semantic_hist = state.get("semantic_hist", [])
+    saved_predictions = state.get("saved_predictions", [])
+    step = state["step"]
+    latest_train = state["latest_train"]
+    latest_val = state["latest_val"]
+    latest_lr = state["latest_lr"]
+    latest_grad = state["latest_grad"]
+    latest_tok_s = state["latest_tok_s"]
+    best_val = state["best_val"]
+    best_step = state["best_step"]
+    elapsed = state["elapsed"]
+    live = state["live"]
+    updated = state["updated"]
+
+    steps_per_epoch = train_config.steps_per_epoch or 0
+    epoch = step / steps_per_epoch if steps_per_epoch > 0 else 0.0
+    best_epoch = (
+        best_step / steps_per_epoch if best_step is not None and steps_per_epoch > 0 else None
+    )
+    tokens_per_step = (
+        train_config.batch_size * config.block_size * train_config.grad_accum
+    )
+    tokens_seen = (step + 1) * tokens_per_step
+    semantic_correct = sum(1 for *_, ok in semantic_results if ok)
+    semantic_total = len(semantic_results)
+
+    def fmt(value: Optional[float], digits: int = 4) -> str:
+        return "-" if value is None else f"{value:.{digits}f}"
+
+    live_badge = (
+        '<span class="pill live"><span class="dot"></span>LIVE</span>'
+        if live
+        else '<span class="pill done">FINISHED</span>'
+    )
+    header = (
+        f'<div class="headline"><span class="run">run {html_escape(run_id)}</span> {live_badge}</div>'
+        f'<div class="sub">data <b>{html_escape(data_label)}</b> · tokenizer '
+        f'<b>{html_escape(tokenizer_mode)}</b> · step <b>{step}</b> · epoch '
+        f'<b>{epoch:.2f}</b> · updated <b>{html_escape(updated)}</b></div>'
+    )
+    warm_info = state.get("warm_start")
+    if warm_info:
+        header += (
+            f'<div class="sub">warm start from step <b>{warm_info.get("old_step", 0)}</b>'
+            f' · vocab <b>{warm_info.get("old_vocab", "?")} → {warm_info.get("new_vocab", "?")}</b>'
+            f' · context <b>{warm_info.get("old_context", "?")} → {warm_info.get("new_context", "?")}</b>'
+            f' · optimizer reset</div>'
+        )
+
+    def card(label: str, value: str, cls: str = "") -> str:
+        return (
+            f'<div class="card {cls}"><div class="label">{html_escape(label)}</div>'
+            f'<div class="value">{html_escape(value)}</div></div>'
+        )
+
+    cards = '<div class="cards">' + "".join([
+        card("train loss", fmt(latest_train)),
+        card("val loss", fmt(latest_val)),
+        card("best val", fmt(best_val)),
+        card("lr", f"{latest_lr:.2e}"),
+        card("grad norm", fmt(latest_grad, 2)),
+        card("tok/s", f"{latest_tok_s:,.0f}"),
+        card("tokens seen", human_int(tokens_seen)),
+        card("elapsed", f"{elapsed:,.0f}s"),
+        card("best step", "-" if best_step is None else str(best_step)),
+        card("best epoch", "-" if best_epoch is None else f"{best_epoch:.2f}"),
+        card("semantic", f"{semantic_correct}/{semantic_total} ({semantic_accuracy * 100:.1f}%)"),
+        card("params", human_int(param_count(params))),
+    ]) + '</div>'
+
+    train_trend = None
+    if len(train_hist) >= 2:
+        train_trend = float(train_hist[-1][1] - train_hist[-2][1])
+    trend_text = ""
+    if train_trend is not None:
+        arrow = "▼" if train_trend < 0 else "▲" if train_trend > 0 else "="
+        cls = "down" if train_trend < 0 else "up" if train_trend > 0 else "flat"
+        trend_text = f'<span class="trend {cls}">{arrow} {abs(train_trend):.4f}</span>'
+
+    def chip(label: str, value: str, extra: str = "") -> str:
+        return (
+            f'<div class="chip"><span>{html_escape(label)}</span>'
+            f'<b>{html_escape(value)}</b>{extra}</div>'
+        )
+
+    topstats = '<div class="topstats">' + "".join([
+        chip("step", f"{step}/{train_config.steps}"),
+        chip("epoch", f"{epoch:.2f}"),
+        chip("train", fmt(latest_train), trend_text),
+        chip("val", fmt(latest_val)),
+        chip("best", fmt(best_val)),
+        chip("lr", f"{latest_lr:.2e}"),
+        chip("semantic", f"{semantic_accuracy * 100:.1f}%"),
+        chip("grad", fmt(latest_grad, 2)),
+    ]) + '</div>'
+
+    mini_plot = (
+        '<div class="mini-title">loss</div>'
+        + _web_svg_chart(
+            [("train", "#38bdf8", train_hist), ("val", "#a78bfa", val_hist)],
+            width=260,
+            height=140,
+            compact=True,
+        )
+    )
+
+    quality_cls = (
+        "good" if semantic_accuracy >= 0.7 else "ok" if semantic_accuracy >= 0.4 else "bad"
+    )
+    quality = (
+        f'<div class="quality"><div class="ring {quality_cls}" '
+        f'style="--pct:{semantic_accuracy * 100:.1f}">'
+        f'<div class="ring-inner"><b>{semantic_accuracy * 100:.1f}%</b>'
+        '<small>semantic</small></div></div>'
+        '<div class="quality-copy"><div class="quality-title">content quality</div>'
+        f'<div class="quality-sub">{semantic_correct}/{semantic_total} checks correct</div>'
+        f'<div class="quality-sub">best val {fmt(best_val)} · best step '
+        f'{best_step if best_step is not None else "-"} · epoch {epoch:.2f}</div></div></div>'
+    )
+
+    if semantic_accuracy >= 0.7:
+        health_cls, health_title = "good", "Content quality is good"
+    elif semantic_accuracy >= 0.4:
+        health_cls, health_title = "ok", "Content quality is mixed"
+    else:
+        health_cls, health_title = "bad", "Content quality is still poor"
+    if train_trend is None:
+        trend_sentence = "Waiting for more loss data."
+    elif train_trend < 0:
+        trend_sentence = "Training loss is falling."
+    elif train_trend > 0:
+        trend_sentence = "Training loss is rising."
+    else:
+        trend_sentence = "Training loss is flat."
+    health = (
+        f'<div class="health {health_cls}"><div class="health-mark"></div>'
+        f'<div><div class="health-title">{health_title}</div>'
+        f'<div class="health-sub">{trend_sentence} Best val {fmt(best_val)} at step '
+        f'{best_step if best_step is not None else "-"}.</div></div></div>'
+    )
+
+    dims = config.n_embd
+    heads = config.n_head
+    head_dim = dims // heads
+    hidden = mlp_hidden_size(config)
+    total = param_count(params)
+    token_params = int(params["token_embedding"].size)
+    pos_params = int(params["position_embedding"].size)
+    block_params = sum(int(p.size) for name, p in params.items() if name.startswith("blocks."))
+    lnf_params = sum(int(p.size) for name, p in params.items() if name.startswith("lnf."))
+    lm_head_params = 0 if config.tie_weights else int(params["lm_head"].size)
+    summary_rows = [
+        ("architecture", "decoder-only transformer"),
+        ("backend", "autograd + numpy (CPU)"),
+        ("tokenizer", tokenizer_mode),
+        ("vocab_size", human_int(config.vocab_size)),
+        ("block_size", str(config.block_size)),
+        ("layers", str(config.n_layer)),
+        ("heads", str(heads)),
+        ("dims", str(dims)),
+        ("head_dim", str(head_dim)),
+        ("mlp_mult", str(config.mlp_mult)),
+        ("mlp_size", "auto" if config.mlp_size == 0 else str(config.mlp_size)),
+        ("mlp_hidden", str(hidden)),
+        ("dropout", str(config.dropout)),
+        ("bias", str(config.bias)),
+        ("tie_weights", str(config.tie_weights)),
+        ("total_params", human_int(total)),
+        ("embedding_params", human_int(token_params + pos_params)),
+        ("transformer_params", human_int(block_params)),
+        ("final_norm_params", human_int(lnf_params)),
+        ("lm_head_params", "tied" if config.tie_weights else human_int(lm_head_params)),
+    ]
+    summary_table = '<table class="kv"><tbody>' + "".join(
+        f'<tr><th>{html_escape(str(k))}</th><td>{html_escape(str(v))}</td></tr>'
+        for k, v in summary_rows
+    ) + '</tbody></table>'
+    layer_rows = [
+        ("Model", "Transformer", "pre-norm, residual stream, causal self-attention", total),
+        ("token_embedding", "Embedding", f"({human_int(config.vocab_size)},{dims})", token_params),
+        ("position_embedding", "Embedding", f"({config.block_size},{dims})", pos_params),
+    ]
+    for i in range(config.n_layer):
+        prefix = f"blocks.{i}"
+        attn = sum(int(p.size) for name, p in params.items() if name.startswith(prefix + ".attn."))
+        mlp = sum(int(p.size) for name, p in params.items() if name.startswith(prefix + ".mlp."))
+        ln1 = sum(int(p.size) for name, p in params.items() if name.startswith(prefix + ".ln1."))
+        ln2 = sum(int(p.size) for name, p in params.items() if name.startswith(prefix + ".ln2."))
+        layer_rows.append(
+            (f"blocks.{i}", "Block", f"residual stream, heads={heads}, head_dim={head_dim}", ln1 + attn + ln2 + mlp)
+        )
+        layer_rows.append((f"blocks.{i}.ln1", "LayerNorm", f"({dims},)", ln1))
+        layer_rows.append(
+            (f"blocks.{i}.attn", "Attn", f"heads={heads}, head_dim={head_dim}, qkv=({dims},{3 * dims}), proj=({dims},{dims})", attn)
+        )
+        layer_rows.append((f"blocks.{i}.ln2", "LayerNorm", f"({dims},)", ln2))
+        layer_rows.append(
+            (f"blocks.{i}.mlp", "MLP", f"w1=({dims},{hidden}), w2=({hidden},{dims}), gelu", mlp)
+        )
+    layer_rows.append(("ln_f", "LayerNorm", f"({dims},)", lnf_params))
+    if config.tie_weights:
+        layer_rows.append(("lm_head", "Linear", f"({dims},{human_int(config.vocab_size)}) tied to token_embedding", 0))
+    else:
+        layer_rows.append(("lm_head", "Linear", f"({dims},{human_int(config.vocab_size)})", lm_head_params))
+    layer_table = (
+        '<h3>layer table</h3><table class="data model-table"><thead><tr>'
+        '<th>Layer</th><th>Type</th><th>Settings</th><th>Params</th>'
+        '</tr></thead><tbody>'
+        + "".join(
+            f'<tr><td><code>{html_escape(name)}</code></td><td>{html_escape(kind)}</td>'
+            f'<td class="rule">{html_escape(settings)}</td>'
+            f'<td class="num">{human_int(count)}</td></tr>'
+            for name, kind, settings, count in layer_rows
+        )
+        + '</tbody></table>'
+    )
+    model_summary = (
+        '<div class="grid2"><div>' + summary_table + '</div>'
+        '<pre class="tree">' + html_escape(_web_model_tree(params, config)) + '</pre></div>'
+        + layer_table
+    )
+
+    def config_table(title: str, obj: Any) -> str:
+        rows = "".join(
+            f'<tr><th>{html_escape(str(k))}</th><td>{html_escape(str(v))}</td></tr>'
+            for k, v in asdict(obj).items()
+        )
+        return f'<table class="kv"><thead><tr><th colspan="2">{html_escape(title)}</th></tr></thead><tbody>{rows}</tbody></table>'
+
+    config_html = '<div class="grid2">' + config_table("model config", config) + config_table("training config", train_config) + '</div>'
+
+    loss_plot = _web_svg_chart(
+        [("train", "#38bdf8", train_hist), ("val", "#a78bfa", val_hist)],
+        title="loss",
+        ylabel="loss",
+    )
+    lr_plot = _web_svg_chart(
+        [("lr", "#fbbf24", lr_hist)],
+        title="learning rate",
+        ylabel="lr",
+    )
+    semantic_points = [(s, acc * 100.0) for s, acc, _, _ in semantic_hist]
+    semantic_plot = _web_svg_chart(
+        [("accuracy", "#34d399", semantic_points)],
+        title="semantic accuracy",
+        ylabel="%",
+        height=300,
+        y_min=0.0,
+        y_max=100.0,
+    )
+
+    if examples:
+        example_correct = sum(1 for *_, ok, _ in examples if ok)
+        example_pct = 100.0 * example_correct / len(examples)
+        rows = []
+        for i, (prompt, continuation, words, correct, rule) in enumerate(examples, 1):
+            rows.append(
+                f'<tr><td class="num">{i}</td><td><code>{html_escape(prompt)}</code></td>'
+                f'<td><code>{html_escape(continuation)}</code></td>'
+                f'<td class="num">{words}</td><td>{_web_badge(correct)}</td>'
+                f'<td class="rule">{html_escape(rule or "-")}</td></tr>'
+            )
+        examples_html = (
+            f'<div class="semantic-summary"><div class="semantic-score">'
+            f'{example_correct}/{len(examples)}</div>'
+            f'<div class="progress"><span style="width:{example_pct:.1f}%"></span></div>'
+            f'<div class="muted">examples correct · generated at step '
+            f'{examples_step if examples_step is not None else "-"}</div></div>'
+            '<table class="data"><thead><tr><th>#</th><th>prompt</th><th>continuation</th>'
+            '<th>words</th><th>check</th><th>rule / clauses</th></tr></thead><tbody>'
+            + "".join(rows)
+            + "</tbody></table>"
+        )
+    else:
+        examples_html = '<div class="muted">waiting for the first sample ...</div>'
+
+    if semantic_results:
+        rows = []
+        for i, (prompt, prediction, rule, ok) in enumerate(semantic_results, 1):
+            rows.append(
+                f'<tr><td class="num">{i}</td><td><code>{html_escape(prompt)}</code></td>'
+                f'<td><code>{html_escape(prediction or "-")}</code></td>'
+                f'<td class="rule">{html_escape(rule)}</td><td>{_web_badge(ok)}</td></tr>'
+            )
+        semantic_html = (
+            f'<div class="semantic-summary"><div class="semantic-score">'
+            f'{semantic_accuracy * 100:.1f}%</div>'
+            f'<div class="progress"><span style="width:{semantic_accuracy * 100:.1f}%"></span></div>'
+            f'<div class="muted">{semantic_correct}/{semantic_total} correct · checked at step '
+            f'{semantic_step if semantic_step is not None else "-"}</div></div>'
+            '<table class="data"><thead><tr><th>#</th><th>prompt</th><th>prediction</th>'
+            '<th>rule</th><th>result</th></tr></thead><tbody>'
+            + "".join(rows)
+            + "</tbody></table>"
+        )
+    else:
+        semantic_html = '<div class="muted">waiting for the first semantic check ...</div>'
+
+    if saved_predictions:
+        rows = []
+        for i, item in enumerate(reversed(saved_predictions), 1):
+            rows.append(
+                f'<tr><td class="num">{i}</td>'
+                f'<td><b>{html_escape(str(item.get("name", "unnamed")))}</b></td>'
+                f'<td><code>{html_escape(str(item.get("prompt", "")))}</code></td>'
+                f'<td><code>{html_escape(str(item.get("continuation", "")))}</code></td>'
+                f'<td>{_web_badge(bool(item.get("correct", False)))}</td>'
+                f'<td class="num">{item.get("step", "-")}</td>'
+                f'<td class="muted">{html_escape(str(item.get("saved_at", "")))}</td></tr>'
+            )
+        saved_html = (
+            '<table class="data"><thead><tr><th>#</th><th>name</th><th>prompt</th>'
+            '<th>continuation</th><th>check</th><th>step</th><th>saved</th></tr></thead><tbody>'
+            + "".join(rows)
+            + '</tbody></table>'
+        )
+    else:
+        saved_html = '<div class="muted">No saved results yet. Use Save result in the Playground.</div>'
+
+    return {
+        "header": header,
+        "topstats": topstats,
+        "mini_plot": mini_plot,
+        "cards": cards,
+        "quality": quality,
+        "health": health,
+        "model_summary": model_summary,
+        "config": config_html,
+        "loss_plot": loss_plot,
+        "lr_plot": lr_plot,
+        "semantic_plot": semantic_plot,
+        "examples": examples_html,
+        "semantic": semantic_html,
+        "saved": saved_html,
+    }
+
+
+WEB_CSS = """
+:root {
+  color-scheme: dark;
+  --bg: #020617;
+  --panel: #0b1220;
+  --panel-2: #0f172a;
+  --line: #1e293b;
+  --line-2: #293548;
+  --text: #e2e8f0;
+  --muted: #94a3b8;
+  --dim: #64748b;
+  --accent: #38bdf8;
+  --accent-2: #818cf8;
+  --good: #4ade80;
+  --warn: #fbbf24;
+  --bad: #f87171;
+  --radius: 16px;
+}
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; }
+body {
+  margin: 0;
+  background:
+    radial-gradient(1100px 700px at 8% -8%, rgba(56,189,248,.09), transparent 55%),
+    radial-gradient(900px 650px at 100% 0%, rgba(129,140,248,.09), transparent 55%),
+    var(--bg);
+  color: var(--text);
+  font-family: Inter, ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+}
+*::-webkit-scrollbar { width: 10px; height: 10px; }
+*::-webkit-scrollbar-thumb { background: #1e293b; border-radius: 999px; }
+*::-webkit-scrollbar-track { background: transparent; }
+
+.app { display: grid; grid-template-columns: 292px minmax(0, 1fr); min-height: 100vh; }
+.sidebar {
+  position: sticky; top: 0; align-self: start; height: 100vh; overflow-y: auto;
+  padding: 20px 16px; border-right: 1px solid var(--line);
+  background: rgba(3, 7, 18, .88); backdrop-filter: blur(18px);
+}
+.main { min-width: 0; }
+.topbar {
+  position: sticky; top: 0; z-index: 40;
+  padding: 16px 28px 14px;
+  background: rgba(2, 6, 23, .86); backdrop-filter: blur(18px);
+  border-bottom: 1px solid var(--line);
+}
+.content { max-width: 1520px; padding: 24px 28px 72px; }
+
+.brand { display: flex; align-items: center; gap: 12px; padding: 4px 8px 18px; }
+.logo-mark {
+  width: 42px; height: 42px; border-radius: 13px;
+  display: grid; place-items: center; font-size: 21px; font-weight: 900;
+  color: #04111f; background: linear-gradient(135deg, var(--accent), var(--accent-2));
+  box-shadow: 0 10px 28px rgba(56, 189, 248, .25);
+}
+.logo { font-size: 18px; font-weight: 800; letter-spacing: -.02em; }
+.brand-sub { margin-top: 2px; color: var(--muted); font-size: 9px; text-transform: uppercase; letter-spacing: .14em; }
+.sidebar-plot {
+  margin-bottom: 20px; padding: 10px 12px;
+  background: linear-gradient(180deg, rgba(15,23,42,.92), rgba(11,18,32,.92));
+  border: 1px solid var(--line); border-radius: 14px;
+}
+.sidebar-plot .chart { max-height: 132px; }
+.mini-title { color: var(--dim); font-size: 9px; text-transform: uppercase; letter-spacing: .12em; margin-bottom: 2px; }
+.nav { display: flex; flex-direction: column; }
+.nav-group { margin-bottom: 14px; }
+.nav-label { padding: 0 10px; margin-bottom: 6px; color: var(--dim); font-size: 9px; text-transform: uppercase; letter-spacing: .14em; }
+.tab-button {
+  position: relative; display: block; width: 100%; text-align: left;
+  padding: 9px 12px; border-radius: 10px; border: 1px solid transparent;
+  background: transparent; color: #cbd5e1; font: inherit; font-size: 13px; font-weight: 600;
+  cursor: pointer; transition: background .15s ease, border-color .15s ease, color .15s ease;
+}
+.tab-button:hover { background: rgba(56, 189, 248, .08); color: #f8fafc; }
+.tab-button.active {
+  color: #f8fafc; border-color: rgba(56,189,248,.28);
+  background: linear-gradient(90deg, rgba(56,189,248,.17), rgba(129,140,248,.10));
+}
+.tab-button.active::before {
+  content: ""; position: absolute; left: -1px; top: 8px; bottom: 8px; width: 3px;
+  border-radius: 0 3px 3px 0; background: var(--accent);
+}
+.sidebar-footer { margin-top: 18px; padding: 14px 10px 0; border-top: 1px solid var(--line); font-size: 11px; line-height: 1.55; }
+
+.topline { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; flex-wrap: wrap; }
+.headline { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.run { font-size: 20px; font-weight: 800; letter-spacing: -.02em; color: #f8fafc; }
+.sub { margin-top: 4px; color: var(--muted); font-size: 11.5px; }
+.sub b { color: var(--text); font-weight: 600; }
+.pill {
+  display: inline-flex; align-items: center; gap: 7px; padding: 5px 11px;
+  border-radius: 999px; font-size: 10px; font-weight: 800; letter-spacing: .09em;
+}
+.pill.live { color: #052e16; background: var(--good); }
+.pill.done { color: #111827; background: #cbd5e1; }
+.dot { width: 7px; height: 7px; border-radius: 50%; background: #052e16; animation: pulse 1.2s infinite; }
+@keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: .25; } }
+.topstats { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 14px; }
+.chip {
+  flex: 1 1 100px; min-width: 92px; padding: 8px 11px;
+  background: linear-gradient(180deg, rgba(15,23,42,.92), rgba(11,18,32,.92));
+  border: 1px solid var(--line); border-radius: 11px;
+}
+.chip span { display: block; color: var(--dim); font-size: 9px; text-transform: uppercase; letter-spacing: .09em; }
+.chip b { display: block; margin-top: 3px; color: #f8fafc; font-size: 15px; font-variant-numeric: tabular-nums; }
+.trend { display: inline-block; margin-top: 2px; font-size: 10px; font-weight: 800; }
+.trend.down { color: var(--good); } .trend.up { color: var(--bad); } .trend.flat { color: var(--muted); }
+.topbar-actions { display: flex; align-items: center; gap: 10px; margin-top: 12px; flex-wrap: wrap; }
+#refresh-status, #save-status { font-size: 11px; }
+
+.primary {
+  border: 0; border-radius: 999px; padding: 10px 18px; cursor: pointer;
+  background: linear-gradient(135deg, var(--accent), #0ea5e9); color: #04111f;
+  font: inherit; font-weight: 800; box-shadow: 0 8px 24px rgba(56,189,248,.18);
+  transition: transform .15s ease, filter .15s ease;
+}
+.primary:hover { filter: brightness(1.08); transform: translateY(-1px); }
+.primary:disabled { opacity: .55; cursor: default; transform: none; }
+.primary.small { padding: 8px 14px; font-size: 12px; }
+.ghost {
+  border: 1px solid var(--line-2); border-radius: 999px; padding: 7px 12px;
+  background: transparent; color: #cbd5e1; font: inherit; font-size: 11px; font-weight: 600;
+  cursor: pointer; transition: border-color .15s ease, color .15s ease, background .15s ease;
+}
+.ghost:hover { border-color: var(--accent); color: #f8fafc; background: rgba(56,189,248,.06); }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+.page-head { margin-bottom: 18px; }
+.page-head h1 { margin: 0; font-size: 25px; letter-spacing: -.035em; color: #f8fafc; }
+.page-head p { margin: 6px 0 0; color: var(--muted); font-size: 13px; }
+.tab-pane { display: none; }
+.tab-pane.active { display: block; animation: fade .18s ease; }
+@keyframes fade { from { opacity: 0; transform: translateY(3px); } to { opacity: 1; transform: none; } }
+
+.panel {
+  background: linear-gradient(180deg, rgba(15,23,42,.94), rgba(11,18,32,.94));
+  border: 1px solid var(--line); border-radius: var(--radius); padding: 20px;
+  box-shadow: 0 12px 34px rgba(0,0,0,.18); overflow-x: auto;
+}
+.panel h2 { margin: 0 0 14px; font-size: 14px; letter-spacing: .05em; text-transform: uppercase; color: #93c5fd; }
+.panel h3 { margin: 20px 0 10px; font-size: 12px; letter-spacing: .07em; text-transform: uppercase; color: #bfdbfe; }
+.panel + .panel { margin-top: 16px; }
+
+.overview-grid { display: grid; grid-template-columns: minmax(0,1.15fr) minmax(280px,.85fr); gap: 16px; }
+.overview-grid .panel { margin-top: 0; }
+.panel-metrics { grid-column: 1 / -1; }
+.panel-health, .panel-ring { min-height: 180px; }
+.plot-grid { display: grid; grid-template-columns: 1.6fr 1fr; gap: 16px; margin-bottom: 16px; }
+.grid2 { display: grid; grid-template-columns: minmax(0,1fr) minmax(0,1fr); gap: 16px; align-items: start; }
+.model-table { margin-top: 4px; }
+
+.plot-grid .panel { margin-top: 0; }
+.playground-grid { display: grid; grid-template-columns: minmax(320px,.9fr) minmax(0,1.1fr); gap: 16px; align-items: start; }
+.playground-grid .panel { margin-top: 0; }
+
+.health {
+  display: flex; gap: 16px; align-items: center; padding: 16px 18px;
+  border-radius: 14px; border: 1px solid var(--line); background: rgba(2,6,23,.5);
+}
+.health-mark { width: 8px; align-self: stretch; border-radius: 999px; background: var(--dim); }
+.health.good { border-color: #166534; background: rgba(22,101,52,.12); }
+.health.good .health-mark { background: var(--good); }
+.health.ok { border-color: #92400e; background: rgba(146,64,14,.12); }
+.health.ok .health-mark { background: var(--warn); }
+.health.bad { border-color: #991b1b; background: rgba(153,27,27,.12); }
+.health.bad .health-mark { background: var(--bad); }
+.health-title { font-size: 18px; font-weight: 800; color: #f8fafc; }
+.health-sub { margin-top: 4px; color: var(--muted); font-size: 13px; line-height: 1.5; }
+
+.quality { display: flex; align-items: center; gap: 22px; flex-wrap: wrap; }
+.ring {
+  width: 132px; height: 132px; border-radius: 50%;
+  background: conic-gradient(var(--ring-color) calc(var(--pct) * 1%), #1e293b 0);
+  display: grid; place-items: center; flex: 0 0 auto;
+  box-shadow: inset 0 0 0 1px rgba(255,255,255,.04);
+}
+.ring.good { --ring-color: var(--good); }
+.ring.ok { --ring-color: var(--warn); }
+.ring.bad { --ring-color: var(--bad); }
+.ring-inner {
+  width: 101px; height: 101px; border-radius: 50%; background: #0b1220;
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+}
+.ring-inner b { font-size: 24px; color: #f8fafc; }
+.ring-inner small { margin-top: 2px; color: var(--muted); font-size: 9px; text-transform: uppercase; letter-spacing: .09em; }
+.quality-copy { flex: 1 1 240px; }
+.quality-title { font-size: 21px; font-weight: 800; color: #f8fafc; }
+.quality-sub { margin-top: 6px; color: var(--muted); font-size: 13px; line-height: 1.5; }
+
+.cards { display: grid; grid-template-columns: repeat(4, minmax(0,1fr)); gap: 12px; }
+.card {
+  background: rgba(2,6,23,.52); border: 1px solid var(--line); border-radius: 12px;
+  padding: 13px 15px; transition: transform .15s ease, border-color .15s ease;
+}
+.card:hover { transform: translateY(-1px); border-color: var(--line-2); }
+.card .label { color: var(--muted); font-size: 10px; text-transform: uppercase; letter-spacing: .08em; }
+.card .value { margin-top: 6px; color: #f8fafc; font-size: 20px; font-weight: 800; font-variant-numeric: tabular-nums; }
+
+.kv { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+.kv th, .kv td { padding: 8px 10px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; overflow-wrap: anywhere; word-break: break-word; }
+.kv th { color: var(--muted); font-weight: 600; width: 45%; }
+.kv td { color: var(--text); font-variant-numeric: tabular-nums; }
+.kv thead th { color: #93c5fd; font-size: 11px; letter-spacing: .07em; text-transform: uppercase; }
+.tree {
+  margin: 0; padding: 16px; background: rgba(2,6,23,.65); border: 1px solid var(--line);
+  border-radius: 12px; overflow: auto; color: #cbd5e1;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px; line-height: 1.65;
+}
+.data { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+.data th, .data td { padding: 9px 10px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; overflow-wrap: anywhere; word-break: break-word; }
+.data th { position: sticky; top: 0; z-index: 1; background: #0b1220; color: var(--muted); font-size: 10px; text-transform: uppercase; letter-spacing: .08em; }
+.data tbody tr:nth-child(even) td { background: rgba(255,255,255,.015); }
+.data tr:hover td { background: rgba(56,189,248,.05); }
+.data code { color: var(--text); white-space: pre-wrap; word-break: break-word; }
+.num { text-align: right; color: var(--muted); font-variant-numeric: tabular-nums; }
+.rule { color: #cbd5e1; max-width: 520px; white-space: pre-wrap; word-break: break-word; }
+.badge { display: inline-block; padding: 4px 9px; border-radius: 999px; font-size: 10px; font-weight: 800; letter-spacing: .04em; }
+.badge.ok { background: rgba(5,46,22,.8); color: var(--good); border: 1px solid #166534; }
+.badge.bad { background: rgba(69,10,10,.8); color: var(--bad); border: 1px solid #991b1b; }
+.muted { color: var(--dim); font-style: italic; }
+.chart { width: 100%; height: auto; display: block; }
+.semantic-head { margin-bottom: 10px; color: var(--text); font-weight: 700; }
+.semantic-summary { display: flex; flex-direction: column; gap: 7px; margin-bottom: 14px; }
+.semantic-score { font-size: 22px; font-weight: 800; color: #f8fafc; }
+.progress { height: 8px; border-radius: 999px; background: #1e293b; overflow: hidden; }
+.progress span { display: block; height: 100%; border-radius: 999px; background: linear-gradient(90deg, var(--accent), var(--good)); transition: width .3s ease; }
+
+.custom-form { display: flex; flex-direction: column; gap: 12px; }
+#custom-prompt {
+  width: 100%; padding: 13px 15px; border-radius: 12px; border: 1px solid #334155;
+  background: rgba(2,6,23,.75); color: var(--text); font: inherit; font-size: 16px;
+  outline: none; transition: border-color .15s ease, box-shadow .15s ease;
+}
+#custom-prompt:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(56,189,248,.14); }
+.custom-controls { display: flex; gap: 14px; flex-wrap: wrap; align-items: center; }
+.custom-controls label { color: var(--muted); font-size: 12px; display: flex; align-items: center; gap: 7px; }
+.custom-controls input[type=number] {
+  width: 76px; padding: 7px 8px; border-radius: 8px; border: 1px solid #334155;
+  background: rgba(2,6,23,.75); color: var(--text); font: inherit;
+}
+.custom-controls .check { cursor: pointer; }
+.save-row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+#custom-name {
+  flex: 1 1 220px; padding: 10px 12px; border-radius: 10px; border: 1px solid #334155;
+  background: rgba(2,6,23,.75); color: var(--text); font: inherit;
+}
+.quick-prompts { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; color: var(--muted); font-size: 12px; }
+.custom-output {
+  min-height: 320px; padding: 16px; border-radius: 12px;
+  background: rgba(2,6,23,.65); border: 1px solid var(--line);
+  overflow-wrap: anywhere;
+}
+.custom-line { margin-bottom: 10px; font-size: 16px; line-height: 1.8; }
+.custom-line code { color: var(--text); white-space: pre-wrap; word-break: break-word; }
+.custom-line b { color: var(--good); margin-left: 8px; }
+.custom-output table { margin-top: 12px; }
+
+@media (max-width: 1180px) {
+  .overview-grid, .plot-grid, .playground-grid, .grid2 { grid-template-columns: 1fr; }
+  .panel-metrics { grid-column: auto; }
+  .cards { grid-template-columns: repeat(2, minmax(0,1fr)); }
+}
+@media (max-width: 980px) {
+  .app { grid-template-columns: 1fr; }
+  .sidebar {
+    position: static; height: auto; border-right: 0; border-bottom: 1px solid var(--line);
+    padding: 16px;
+  }
+  .nav { flex-direction: row; flex-wrap: wrap; gap: 4px; }
+  .nav-group { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 8px; }
+  .nav-label { display: none; }
+  .tab-button { width: auto; }
+  .tab-button.active::before { display: none; }
+  .topbar { position: static; }
+}
+@media (max-width: 640px) {
+  .topbar, .content { padding-left: 14px; padding-right: 14px; }
+  .cards { grid-template-columns: 1fr; }
+  .chip { flex: 1 1 42%; }
+  .run { font-size: 18px; }
+  .quality { gap: 14px; }
+  .ring { width: 112px; height: 112px; }
+  .ring-inner { width: 86px; height: 86px; }
+}
+"""
+
+TABS_JS = """
+document.querySelectorAll('.tab-button').forEach(btn => {
+  btn.addEventListener('click', () => {
+    const tab = btn.dataset.tab;
+    document.querySelectorAll('.tab-button').forEach(b => b.classList.toggle('active', b === btn));
+    document.querySelectorAll('.tab-pane').forEach(p => p.classList.toggle('active', p.id === 'pane-' + tab));
+  });
+});
+"""
+
+WEB_JS = """
+const cache = {};
+async function tick() {
+  try {
+    const res = await fetch('/state', { cache: 'no-store' });
+    const data = await res.json();
+    for (const [id, html] of Object.entries(data.sections || {})) {
+      if (cache[id] === html) continue;
+      const el = document.getElementById(id);
+      if (el) { el.innerHTML = html; cache[id] = html; }
+    }
+    if (data.live) setTimeout(tick, 1000);
+  } catch (err) {
+    setTimeout(tick, 2000);
+  }
+}
+tick();
+async function refreshCurrent() {
+  const btn = document.getElementById('refresh-button');
+  const status = document.getElementById('refresh-status');
+  if (!btn) return;
+  btn.disabled = true;
+  btn.textContent = 'Updating...';
+  if (status) status.textContent = 'regenerating examples and semantic checks from the live model ...';
+  try {
+    const res = await fetch('/refresh', { cache: 'no-store' });
+    const data = await res.json();
+    if (data.error) {
+      if (status) status.textContent = data.error;
+    } else {
+      for (const [id, html] of Object.entries(data.sections || {})) {
+        const el = document.getElementById(id);
+        if (el) { el.innerHTML = html; cache[id] = html; }
+      }
+      if (status) status.textContent = 'updated at ' + new Date().toLocaleTimeString();
+    }
+  } catch (err) {
+    if (status) status.textContent = 'update failed';
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Update now';
+  }
+}
+const refreshButton = document.getElementById('refresh-button');
+if (refreshButton) refreshButton.addEventListener('click', refreshCurrent);
+"""
+
+
+PLAYGROUND_HTML = """ 
+<div class="playground-grid">
+  <div class="panel">
+    <h2>prompt</h2>
+    <div class="custom-form">
+      <input id="custom-prompt" type="text" placeholder="e.g. a cat is a" autocomplete="off">
+      <div class="quick-prompts">
+        <span>try:</span>
+        <button class="ghost" data-prompt="a cat is a">a cat is a</button>
+        <button class="ghost" data-prompt="a whale is a mammal so it is an">whale inference</button>
+        <button class="ghost" data-prompt="not every animal is a">not every animal</button>
+        <button class="ghost" data-prompt="a dog can">a dog can</button>
+      </div>
+      <div class="custom-controls">
+        <label>temperature <input id="custom-temp" type="number" step="0.1" min="0" max="2" value="0.7"></label>
+        <label>max words <input id="custom-max" type="number" min="1" max="64" value="30"></label>
+        <label class="check"><input id="custom-auto" type="checkbox" checked> auto-refresh from live model</label>
+        <button id="custom-run" class="primary">Predict</button>
+      </div>
+      <div class="save-row">
+        <input id="custom-name" type="text" placeholder="name this result" autocomplete="off">
+        <button id="custom-save" class="ghost">Save result</button>
+        <span id="save-status" class="muted"></span>
+      </div>
+      <div id="custom-status" class="muted">live model snapshot · auto-refresh every 3s</div>
+      <div class="muted">A prediction is correct only if every clause is true and the sentence ends with a dot.</div>
+    </div>
+  </div>
+  <div class="panel">
+    <h2>prediction</h2>
+    <div id="custom-output" class="custom-output">
+      <div class="muted">Enter a prompt and press Predict. The prediction refreshes while training continues.</div>
+    </div>
+  </div>
+</div>
+<div class="panel" style="margin-top:16px">
+  <h2>residual stream monitor</h2>
+  <div id="custom-trace" class="custom-trace">
+    <div class="muted">Run a prediction to watch the last-position residual stream at every layer, for every generated token.</div>
+  </div>
+</div>
+"""
+
+PLAYGROUND_JS = """
+function escapeHtml(value) {
+  return String(value).replace(/[&<>"']/g, ch => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+  }[ch]));
+}
+let playgroundBusy = false;
+let lastPlaygroundResult = null;
+async function runPlayground() {
+  if (playgroundBusy) return;
+  const promptEl = document.getElementById('custom-prompt');
+  const outEl = document.getElementById('custom-output');
+  const statusEl = document.getElementById('custom-status');
+  if (!promptEl || !outEl || !statusEl) return;
+  const prompt = promptEl.value.trim();
+  if (!prompt) {
+    outEl.innerHTML = '<div class="muted">Enter a prompt to see a prediction.</div>';
+    const traceReset = document.getElementById('custom-trace');
+    if (traceReset) traceReset.innerHTML = '<div class="muted">Run a prediction to watch the last-position residual stream at every layer.</div>';
+    statusEl.textContent = 'live model snapshot · auto-refresh every 3s';
+    return;
+  }
+  playgroundBusy = true;
+  lastPlaygroundResult = null;
+  statusEl.textContent = 'generating from the live model ...';
+  try {
+    const params = new URLSearchParams({
+      prompt: prompt,
+      max_words: document.getElementById('custom-max').value,
+      temperature: document.getElementById('custom-temp').value,
+      trace: '1'
+    });
+    const res = await fetch('/predict?' + params.toString(), { cache: 'no-store' });
+    const data = await res.json();
+    if (data.error) {
+      outEl.innerHTML = '<div class="muted">' + escapeHtml(data.error) + '</div>';
+    } else {
+      lastPlaygroundResult = data;
+      const overall = data.correct
+        ? '<span class="badge ok">correct</span>'
+        : '<span class="badge bad">wrong</span>';
+      const rows = (data.clauses || []).map(item => {
+        const ok = item.correct
+          ? '<span class="badge ok">true</span>'
+          : '<span class="badge bad">false</span>';
+        return '<tr><td>' + ok + '</td><td><code>' + escapeHtml(item.clause) +
+               '</code></td><td class="rule">' + escapeHtml(item.rule) + '</td></tr>';
+      }).join('');
+      outEl.innerHTML =
+        '<div class="custom-line"><code>' + escapeHtml(data.prompt) + '</code>' +
+        ' <b>' + escapeHtml(data.continuation) + '</b></div>' +
+        '<div>' + overall + ' <span class="muted">' + data.words +
+        ' generated words</span></div>' +
+        '<table class="data"><thead><tr><th>check</th><th>clause</th><th>rule</th>' +
+        '</tr></thead><tbody>' +
+        (rows || '<tr><td colspan="3" class="muted">no checkable clause</td></tr>') +
+        '</tbody></table>';
+      const traceEl = document.getElementById('custom-trace');
+      if (traceEl && window.Atlas && data.trace) {
+        traceEl.innerHTML = '';
+        window.Atlas.renderTrace(data.trace, traceEl, true);
+      }
+    }
+    statusEl.textContent = 'live model snapshot · last update ' + new Date().toLocaleTimeString();
+  } catch (err) {
+    outEl.innerHTML = '<div class="muted">prediction failed: ' + escapeHtml(String(err)) + '</div>';
+    statusEl.textContent = 'prediction failed';
+  } finally {
+    playgroundBusy = false;
+  }
+}
+const playgroundAuto = document.getElementById('custom-auto');
+let playgroundTimer = null;
+function schedulePlayground() {
+  if (playgroundTimer) clearInterval(playgroundTimer);
+  playgroundTimer = null;
+  if (playgroundAuto && playgroundAuto.checked) {
+    playgroundTimer = setInterval(runPlayground, 3000);
+  }
+}
+const playgroundRun = document.getElementById('custom-run');
+const playgroundPrompt = document.getElementById('custom-prompt');
+if (playgroundRun) playgroundRun.addEventListener('click', runPlayground);
+if (playgroundPrompt) {
+  playgroundPrompt.addEventListener('keydown', e => {
+    if (e.key === 'Enter') runPlayground();
+  });
+}
+if (playgroundAuto) playgroundAuto.addEventListener('change', schedulePlayground);
+
+async function savePlaygroundResult() {
+  const statusEl = document.getElementById('save-status');
+  const nameEl = document.getElementById('custom-name');
+  const btn = document.getElementById('custom-save');
+  if (!lastPlaygroundResult) {
+    if (statusEl) statusEl.textContent = 'run a prediction first';
+    return;
+  }
+  const name = (nameEl && nameEl.value.trim()) || 'unnamed';
+  if (btn) { btn.disabled = true; btn.textContent = 'Saving...'; }
+  try {
+    const res = await fetch('/save_prediction', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: name, result: lastPlaygroundResult })
+    });
+    const data = await res.json();
+    if (data.error) {
+      if (statusEl) statusEl.textContent = data.error;
+    } else {
+      for (const [id, html] of Object.entries(data.sections || {})) {
+        const el = document.getElementById(id);
+        if (el) el.innerHTML = html;
+      }
+      if (statusEl) statusEl.textContent = 'saved as ' + name;
+    }
+  } catch (err) {
+    if (statusEl) statusEl.textContent = 'save failed';
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = 'Save result'; }
+  }
+}
+const saveButton = document.getElementById('custom-save');
+if (saveButton) saveButton.addEventListener('click', savePlaygroundResult);
+
+document.querySelectorAll('.quick-prompts .ghost').forEach(btn => {
+  btn.addEventListener('click', () => {
+    if (playgroundPrompt) {
+      playgroundPrompt.value = btn.dataset.prompt || '';
+      runPlayground();
+    }
+  });
+});
+schedulePlayground();
+"""
+
+
+ATLAS_CSS = r"""
+/* ------------------------------------------------------------------ */
+/* Latent Atlas                                                        */
+/* ------------------------------------------------------------------ */
+.atlas-toolbar { display:flex; justify-content:space-between; align-items:flex-end; gap:16px; flex-wrap:wrap; margin-bottom:6px; }
+.atlas-title { font-size:20px; font-weight:800; letter-spacing:-.03em; color:#f8fafc; }
+.atlas-sub { margin-top:4px; color:var(--muted); font-size:12px; line-height:1.5; max-width:820px; }
+.atlas-actions { display:flex; gap:8px; flex-wrap:wrap; }
+.atlas-kpis { display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:10px; margin:16px 0 4px; }
+.atlas-kpi { padding:12px 14px; border:1px solid var(--line); border-radius:13px; background:rgba(2,6,23,.55); }
+.atlas-kpi .k { font-size:9px; letter-spacing:.14em; text-transform:uppercase; color:var(--muted); }
+.atlas-kpi .v { margin-top:3px; font-size:19px; font-weight:800; color:#f8fafc; font-variant-numeric:tabular-nums; }
+.atlas-kpi .s { margin-top:2px; font-size:11px; color:var(--dim); }
+.atlas-subtabs { display:flex; gap:6px; flex-wrap:wrap; margin:18px 0 18px; padding-bottom:12px; border-bottom:1px solid var(--line); }
+.atlas-subtab { border:1px solid transparent; background:transparent; color:#94a3b8; font:inherit; font-size:12px; font-weight:700; padding:7px 12px; border-radius:999px; cursor:pointer; }
+.atlas-subtab:hover { color:#e2e8f0; background:rgba(56,189,248,.07); }
+.atlas-subtab.active { color:#f8fafc; border-color:rgba(56,189,248,.32); background:linear-gradient(90deg,rgba(56,189,248,.16),rgba(167,139,250,.1)); }
+.atlas-pane { display:none; }
+.atlas-pane.active { display:block; animation:fade .18s ease; }
+.atlas-grid { display:grid; gap:16px; margin-bottom:16px; }
+.atlas-grid.two { grid-template-columns:minmax(0,1.05fr) minmax(0,.95fr); }
+.atlas-grid.even { grid-template-columns:minmax(0,1fr) minmax(0,1fr); }
+.atlas-card { background:linear-gradient(180deg,rgba(15,23,42,.94),rgba(8,14,26,.94)); border:1px solid var(--line); border-radius:16px; padding:16px 16px 14px; min-width:0; overflow:hidden; }
+.atlas-card.wide { grid-column:1 / -1; }
+.atlas-card h3 { margin:0 0 4px; font-size:12px; letter-spacing:.08em; text-transform:uppercase; color:#93c5fd; }
+.atlas-caption { color:var(--muted); font-size:11.5px; line-height:1.55; margin:2px 0 10px; }
+.atlas-caption b { color:#e2e8f0; }
+.atlas-controls { display:flex; align-items:center; gap:10px; flex-wrap:wrap; margin:8px 0 10px; }
+.atlas-controls label { display:flex; align-items:center; gap:6px; font-size:10px; letter-spacing:.06em; text-transform:uppercase; color:var(--muted); }
+.atlas-controls select, .atlas-controls input[type=text], .atlas-controls input[type=number], .atlas-controls input[type=range] {
+  background:rgba(2,6,23,.85); border:1px solid var(--line-2); color:#e2e8f0; border-radius:8px;
+  padding:6px 8px; font:inherit; font-size:11px; max-width:220px;
+}
+.atlas-controls input[type=range] { padding:0; width:130px; accent-color:#38bdf8; }
+.atlas-controls select:focus, .atlas-controls input:focus { outline:1px solid #38bdf8; }
+.atlas-controls .check { text-transform:none; letter-spacing:0; font-size:11px; }
+.atlas-canvas { width:100%; display:block; border-radius:12px; background:radial-gradient(120% 120% at 50% 0%,#0d1830 0%,#070d18 62%,#050a12 100%); cursor:grab; touch-action:none; }
+.atlas-canvas:active { cursor:grabbing; }
+.atlas-canvas.heat { cursor:crosshair; }
+.atlas-legend { display:flex; flex-wrap:wrap; gap:12px; margin-top:8px; font-size:10px; color:var(--muted); }
+.atlas-legend span { display:inline-flex; align-items:center; gap:5px; }
+.atlas-legend i { width:9px; height:9px; border-radius:3px; display:inline-block; }
+.atlas-table { width:100%; border-collapse:collapse; font-size:11px; }
+.atlas-table th { text-align:left; color:var(--dim); font-weight:700; font-size:9px; letter-spacing:.09em; text-transform:uppercase; padding:6px 6px; border-bottom:1px solid var(--line); }
+.atlas-table td { padding:6px 6px; border-bottom:1px solid rgba(30,41,59,.6); color:#cbd5e1; vertical-align:top; }
+.atlas-table tr:last-child td { border-bottom:0; }
+.atlas-table td.num { text-align:right; font-variant-numeric:tabular-nums; color:#e2e8f0; }
+.atlas-table .good { color:#34d399; } .atlas-table .warn { color:#fbbf24; } .atlas-table .bad { color:#fb7185; }
+.atlas-metrics { display:grid; grid-template-columns:repeat(auto-fit,minmax(130px,1fr)); gap:8px; margin:10px 0; }
+.atlas-metric { border:1px solid var(--line); border-radius:11px; padding:10px; background:rgba(2,6,23,.5); }
+.atlas-metric .k { font-size:9px; text-transform:uppercase; letter-spacing:.1em; color:var(--dim); }
+.atlas-metric .v { margin-top:3px; font-size:16px; font-weight:800; color:#f8fafc; font-variant-numeric:tabular-nums; }
+.atlas-metric .s { font-size:10px; color:var(--muted); margin-top:2px; }
+.atlas-note { border-left:2px solid #38bdf8; padding:8px 11px; background:rgba(56,189,248,.055); border-radius:0 9px 9px 0; color:#bae6fd; font-size:11.5px; line-height:1.55; margin:10px 0; }
+.atlas-note.warn { border-color:#fbbf24; background:rgba(251,191,36,.06); color:#fde68a; }
+.atlas-graph-scroll { overflow:auto; border-radius:12px; border:1px solid rgba(30,41,59,.6); background:rgba(2,6,23,.35); padding:4px; }
+.atlas-graph-scroll svg { display:block; min-width:100%; }
+.atlas-node { cursor:pointer; }
+.atlas-node circle { transition:r .15s ease, fill .15s ease; }
+.atlas-node:hover circle { r:9; }
+.atlas-human { font-size:11px; color:var(--muted); line-height:1.6; }
+.atlas-human b { color:#e2e8f0; }
+.atlas-human code { font-family:var(--mono); font-size:10.5px; color:#67e8f9; background:rgba(56,189,248,.08); padding:1px 4px; border-radius:4px; }
+.math { display:inline-block; color:#e2e8f0; }
+.math-raw { font-family:var(--mono); font-size:10.5px; color:#7dd3fc; white-space:pre-wrap; border:1px dashed rgba(56,189,248,.25); border-radius:6px; padding:2px 5px; }
+.katex-display { margin:.4em 0 !important; }
+.atlas-equation { margin-top:8px; padding:8px 10px; border-radius:9px; background:rgba(2,6,23,.5); border:1px solid rgba(30,41,59,.7); overflow-x:auto; font-size:12px; }
+.atlas-badge { display:inline-flex; align-items:center; gap:4px; padding:2px 7px; border-radius:999px; border:1px solid rgba(56,189,248,.28); background:rgba(56,189,248,.09); color:#7dd3fc; font-family:var(--mono); font-size:9px; letter-spacing:.05em; white-space:nowrap; }
+.atlas-badge.self { border-color:rgba(52,211,153,.38); background:rgba(52,211,153,.1); color:#6ee7b7; }
+.atlas-badge.other { border-color:rgba(251,113,133,.38); background:rgba(251,113,133,.1); color:#fda4af; }
+.atlas-fingerprint { display:block; width:100%; height:22px; border-radius:5px; background:#020617; }
+.atlas-object-row { cursor:pointer; }
+.atlas-object-row:hover td { background:rgba(56,189,248,.045); }
+.atlas-object-row.selected td { background:rgba(56,189,248,.09); }
+.atlas-object-row.selected td:first-child { box-shadow:inset 2px 0 0 #38bdf8; }
+.atlas-menu { position:fixed; z-index:99999; min-width:230px; max-width:520px; padding:10px; border-radius:11px; border:1px solid #334155; background:#0b1220; box-shadow:0 18px 50px rgba(0,0,0,.55); display:none; }
+.atlas-menu .lbl { font-size:9px; letter-spacing:.12em; text-transform:uppercase; color:#94a3b8; margin-bottom:6px; }
+.atlas-menu code { display:block; font-family:var(--mono); font-size:10.5px; color:#7dd3fc; white-space:pre-wrap; word-break:break-word; max-height:180px; overflow:auto; background:#020617; border:1px solid #1e293b; border-radius:7px; padding:8px; margin-bottom:8px; }
+.atlas-menu button { border:1px solid #334155; background:#13213a; color:#e2e8f0; border-radius:7px; padding:6px 10px; font:inherit; font-size:11px; cursor:pointer; }
+.atlas-menu button:hover { border-color:#38bdf8; color:#fff; }
+.atlas-tooltip { position:fixed; z-index:99998; pointer-events:none; max-width:260px; padding:7px 9px; border-radius:8px; border:1px solid #334155; background:rgba(2,6,23,.96); color:#e2e8f0; font-size:10.5px; line-height:1.45; box-shadow:0 10px 30px rgba(0,0,0,.45); display:none; }
+.atlas-tooltip b { color:#7dd3fc; }
+.atlas-empty { padding:26px; border:1px dashed var(--line-2); border-radius:12px; color:var(--muted); text-align:center; font-size:12px; }
+.atlas-loading { display:flex; align-items:center; gap:10px; color:var(--muted); font-size:12px; padding:14px 0; }
+.atlas-spinner { width:16px; height:16px; border-radius:50%; border:2px solid rgba(56,189,248,.22); border-top-color:#38bdf8; animation:atlas-spin .7s linear infinite; }
+@keyframes atlas-spin { to { transform:rotate(360deg); } }
+.atlas-trace-grid { display:grid; grid-template-columns:minmax(0,1.1fr) minmax(0,.9fr); gap:14px; margin-top:10px; }
+.atlas-trace-card { border:1px solid var(--line); border-radius:12px; padding:10px; background:rgba(2,6,23,.4); min-width:0; }
+.atlas-trace-card h4 { margin:0 0 6px; font-size:10px; letter-spacing:.1em; text-transform:uppercase; color:#93c5fd; }
+.atlas-code { font-family:var(--mono); font-size:10px; color:#cbd5e1; white-space:pre-wrap; word-break:break-word; max-height:320px; overflow:auto; background:#020617; border:1px solid #1e293b; border-radius:8px; padding:10px; }
+@media (max-width:980px) { .atlas-grid.two, .atlas-grid.even, .atlas-trace-grid { grid-template-columns:1fr; } }
+
+"""
+
+ATLAS_HTML = r"""
+<div class="atlas-toolbar">
+  <div>
+    <div class="atlas-title">From the situs to the residual stream</div>
+    <div class="atlas-sub" id="atlas-status">Analyse the current model snapshot to expose how the ontology is represented inside it.</div>
+    <div class="atlas-legend" style="margin-top:7px">
+      <span><b class="atlas-badge" id="atlas-stream-badge">stream: —</b></span>
+      <span class="muted">the situs graph is the data-generating graph and is layer-free; the stream badge applies to the internal vectors</span>
+    </div>
+  </div>
+  <div class="atlas-actions">
+    <button id="atlas-load" class="primary small">Analyze snapshot</button>
+    <button id="atlas-download" class="ghost" disabled>Download JSON</button>
+  </div>
+</div>
+<div class="atlas-kpis" id="atlas-kpis"></div>
+<div class="atlas-subtabs" id="atlas-subtabs">
+  <button class="atlas-subtab" data-atlas-tab="geometry">Geometry of meaning</button>
+  <button class="atlas-subtab active" data-atlas-tab="objects">Objects ↔ internals</button>
+  <button class="atlas-subtab" data-atlas-tab="world">World-model lab</button>
+  <button class="atlas-subtab" data-atlas-tab="interventions">Behavior &amp; surgery</button>
+  <button class="atlas-subtab" data-atlas-tab="arrows">Arrows: ontology → internals</button>
+  <button class="atlas-subtab" data-atlas-tab="trajectories">Residual trajectories</button>
+  <button class="atlas-subtab" data-atlas-tab="circuits">Heads &amp; FFN</button>
+  <button class="atlas-subtab" data-atlas-tab="evidence">Where is “cat is an animal”?</button>
+  <button class="atlas-subtab" data-atlas-tab="raw">Raw data</button>
+  <button class="atlas-subtab" data-atlas-tab="live">Live prediction trace</button>
+</div>
+<div class="atlas-pane" id="atlas-pane-geometry"></div>
+<div class="atlas-pane active" id="atlas-pane-objects"></div>
+<div class="atlas-pane" id="atlas-pane-world"></div>
+<div class="atlas-pane" id="atlas-pane-interventions"></div>
+<div class="atlas-pane" id="atlas-pane-arrows"></div>
+<div class="atlas-pane" id="atlas-pane-trajectories"></div>
+<div class="atlas-pane" id="atlas-pane-circuits"></div>
+<div class="atlas-pane" id="atlas-pane-evidence"></div>
+<div class="atlas-pane" id="atlas-pane-raw"></div>
+<div class="atlas-pane" id="atlas-pane-live"></div>
+<div class="atlas-menu" id="atlas-menu">
+  <div class="lbl">raw LaTeX</div>
+  <code id="atlas-menu-tex"></code>
+  <button id="atlas-menu-copy">Copy LaTeX</button>
+</div>
+<div class="atlas-tooltip" id="atlas-tooltip"></div>
+
+"""
+
+ATLAS_JS = r"""
+const Atlas = (function () {
+  const state = {
+    data: null,
+    loading: false,
+    tab: 'objects',
+    layer: 0,
+    prompt: 0,
+    head: 0,
+    trajView: '2d',
+    trajColor: 'layer',
+    trajLayer: 0,
+    geoView: '2d',
+    block: 0,
+    dimX: 0,
+    dimY: 1,
+    dimZ: 2,
+    dimView: '2d',
+    showEdges: true,
+    showFit: true,
+    focusNode: null,
+    writeToken: -1,
+    sankeyK: 5,
+    steerLayer: -1,
+    trace: null,
+    traceView: '2d'
+  };
+  const COL = {
+    cyan: '#38bdf8', violet: '#a78bfa', emerald: '#34d399', amber: '#fbbf24',
+    rose: '#fb7185', slate: '#94a3b8', ink: '#0b1220', fog: '#64748b',
+    blue: '#60a5fa', pink: '#f472b6'
+  };
+  const LAYER_RAMP = ['#38bdf8', '#818cf8', '#a78bfa', '#f472b6', '#fbbf24'];
+  const STATIC_SNAPSHOT = !!window.__ATLAS_DATA__;
+
+  function id(value) { return document.getElementById(value); }
+  function h(value) {
+    return String(value == null ? '' : value).replace(/[&<>"']/g, ch => ({
+      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+    }[ch]));
+  }
+  function attr(value) { return h(value); }
+  const esc = h;
+  function fmt(value, digits) {
+    if (value == null || Number.isNaN(Number(value))) return '–';
+    return Number(value).toFixed(digits == null ? 3 : digits);
+  }
+  function clamp(value, lo, hi) { return Math.max(lo, Math.min(hi, value)); }
+  function shortToken(token) {
+    if (token === ' ') return '·';
+    return token == null ? '?' : token;
+  }
+  function layerColor(index, count) {
+    const t = count <= 1 ? 0 : index / (count - 1);
+    return ramp(t, LAYER_RAMP);
+  }
+  function hashHue(text) {
+    let hash = 0;
+    const value = String(text == null ? '' : text);
+    for (let i = 0; i < value.length; i++) hash = (hash * 31 + value.charCodeAt(i)) % 360;
+    return hash;
+  }
+  function tokenColor(token) { return 'hsl(' + hashHue(token) + ',76%,66%)'; }
+  function depthColor(depth, maxDepth) {
+    return ramp(maxDepth <= 0 ? 0 : depth / maxDepth, ['#fbbf24', '#38bdf8', '#a78bfa', '#fb7185']);
+  }
+  function parseHex(hex) {
+    const value = hex.replace('#', '');
+    return [parseInt(value.slice(0, 2), 16), parseInt(value.slice(2, 4), 16), parseInt(value.slice(4, 6), 16)];
+  }
+  function mix(a, b, t) {
+    const x = parseHex(a), y = parseHex(b);
+    const r = Math.round(x[0] + (y[0] - x[0]) * t);
+    const g = Math.round(x[1] + (y[1] - x[1]) * t);
+    const bl = Math.round(x[2] + (y[2] - x[2]) * t);
+    return 'rgb(' + r + ',' + g + ',' + bl + ')';
+  }
+  function ramp(t, stops) {
+    const x = clamp(t, 0, 1) * (stops.length - 1);
+    const i = Math.min(stops.length - 2, Math.floor(x));
+    return mix(stops[i], stops[i + 1], x - i);
+  }
+  function diverging(value, maxAbs) {
+    const m = Math.max(1e-9, maxAbs);
+    const t = clamp(value / m, -1, 1);
+    return t >= 0 ? mix('#0b1220', '#fb7185', t) : mix('#0b1220', '#38bdf8', -t);
+  }
+  function sequential(value, lo, hi, from, to) {
+    const t = hi - lo < 1e-12 ? 0 : (value - lo) / (hi - lo);
+    return mix(from || '#0b1220', to || '#38bdf8', clamp(t, 0, 1));
+  }
+
+  const MATH_READY = () => !!(window.katex && window.katex.render);
+  function math(tex, display) {
+    return '<span class="math" data-tex="' + attr(tex) + '"' + (display ? ' data-display="1"' : '') + '></span>';
+  }
+  function renderOneMath(node) {
+    const tex = node.getAttribute('data-tex') || '';
+    if (MATH_READY()) {
+      try {
+        window.katex.render(tex, node, { throwOnError: false, displayMode: node.getAttribute('data-display') === '1' });
+        node.classList.remove('math-raw');
+      } catch (err) {
+        node.textContent = tex;
+        node.classList.add('math-raw');
+      }
+    } else {
+      node.textContent = tex;
+      node.classList.add('math-raw');
+    }
+  }
+  function renderMathIn(root) {
+    const nodes = (root || document).querySelectorAll('.math');
+    nodes.forEach(renderOneMath);
+    if (!MATH_READY() && nodes.length) {
+      setTimeout(() => { if (MATH_READY()) nodes.forEach(renderOneMath); }, 350);
+    }
+  }
+
+  function tooltip() { return id('atlas-tooltip'); }
+  function showTooltip(event, html) {
+    const el = tooltip();
+    if (!el) return;
+    el.innerHTML = html;
+    el.style.display = 'block';
+    const pad = 14;
+    let x = event.clientX + pad;
+    let y = event.clientY + pad;
+    const box = el.getBoundingClientRect();
+    if (x + box.width > window.innerWidth - 8) x = event.clientX - box.width - pad;
+    if (y + box.height > window.innerHeight - 8) y = event.clientY - box.height - pad;
+    el.style.left = Math.max(8, x) + 'px';
+    el.style.top = Math.max(8, y) + 'px';
+  }
+  function hideTooltip() { const el = tooltip(); if (el) el.style.display = 'none'; }
+  function attachHits(canvas, hits) {
+    canvas._atlasHits = hits || [];
+    if (canvas._atlasHoverBound) return;
+    canvas._atlasHoverBound = true;
+    canvas.addEventListener('mousemove', event => {
+      const rect = canvas.getBoundingClientRect();
+      const x = event.clientX - rect.left;
+      const y = event.clientY - rect.top;
+      let best = null;
+      let bestDist = 144;
+      for (const hit of canvas._atlasHits || []) {
+        const dx = hit.x - x, dy = hit.y - y;
+        const dist = dx * dx + dy * dy;
+        if (dist < bestDist) { best = hit; bestDist = dist; }
+      }
+      if (best) showTooltip(event, best.html);
+      else hideTooltip();
+    });
+    canvas.addEventListener('mouseleave', hideTooltip);
+  }
+
+  function prep(canvas, height) {
+    const parent = canvas.parentElement;
+    const width = Math.max(80, Math.floor((parent ? parent.clientWidth : 0) || canvas.clientWidth || 320));
+    const h = Math.max(120, Math.floor(height || canvas.dataset.height || 320));
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    canvas.style.height = h + 'px';
+    canvas.width = Math.round(width * dpr);
+    canvas.height = Math.round(h * dpr);
+    const ctx = canvas.getContext('2d');
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, width, h);
+    return { ctx, w: width, h };
+  }
+  function projector(points, w, h, pad) {
+    const xs = points.map(p => p.x), ys = points.map(p => p.y);
+    let minX = Math.min.apply(null, xs), maxX = Math.max.apply(null, xs);
+    let minY = Math.min.apply(null, ys), maxY = Math.max.apply(null, ys);
+    if (!isFinite(minX)) { minX = -1; maxX = 1; minY = -1; maxY = 1; }
+    const spanX = Math.max(0.35, maxX - minX);
+    const spanY = Math.max(0.35, maxY - minY);
+    const scale = Math.min((w - 2 * pad) / spanX, (h - 2 * pad) / spanY);
+    const cx = (minX + maxX) / 2, cy = (minY + maxY) / 2;
+    return {
+      scale,
+      x: v => w / 2 + (v - cx) * scale,
+      y: v => h / 2 - (v - cy) * scale
+    };
+  }
+  function backgroundGrid(ctx, w, h) {
+    ctx.save();
+    ctx.strokeStyle = 'rgba(148,163,184,.075)';
+    ctx.lineWidth = 1;
+    for (let i = 1; i < 5; i++) {
+      const x = (w * i) / 5, y = (h * i) / 5;
+      ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, h); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke();
+    }
+    ctx.restore();
+  }
+  function dot(ctx, x, y, r, fill, alpha) {
+    ctx.save();
+    ctx.globalAlpha = alpha == null ? 1 : alpha;
+    ctx.fillStyle = fill;
+    ctx.shadowColor = fill;
+    ctx.shadowBlur = r > 4 ? 12 : 6;
+    ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fill();
+    ctx.restore();
+  }
+  function label(ctx, text, x, y, color, size, align) {
+    ctx.save();
+    ctx.font = (size || 10) + 'px ui-sans-serif, system-ui, sans-serif';
+    ctx.fillStyle = color || '#cbd5e1';
+    ctx.textAlign = align || 'left';
+    ctx.textBaseline = 'middle';
+    ctx.shadowColor = 'rgba(2,6,23,.95)';
+    ctx.shadowBlur = 4;
+    ctx.fillText(text, x, y);
+    ctx.restore();
+  }
+
+  function draw2D(canvas, scene, opts) {
+    opts = opts || {};
+    const pad = opts.pad == null ? 24 : opts.pad;
+    const { ctx, w, h } = prep(canvas, opts.height);
+    backgroundGrid(ctx, w, h);
+    const all = [];
+    (scene.points || []).forEach(p => all.push(p));
+    (scene.lines || []).forEach(line => line.points.forEach(p => all.push(p)));
+    if (!all.length) return;
+    const proj = projector(all, w, h, pad);
+    (scene.lines || []).forEach(line => {
+      if (!line.points.length) return;
+      ctx.save();
+      ctx.globalAlpha = line.alpha == null ? 0.35 : line.alpha;
+      ctx.strokeStyle = line.color || COL.slate;
+      ctx.lineWidth = line.width || 1;
+      ctx.lineJoin = 'round'; ctx.lineCap = 'round';
+      if (line.dash) ctx.setLineDash(line.dash);
+      ctx.beginPath();
+      line.points.forEach((p, i) => {
+        const x = proj.x(p.x), y = proj.y(p.y);
+        if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      });
+      ctx.stroke();
+      ctx.restore();
+    });
+    const hits = [];
+    (scene.points || []).forEach(p => {
+      const x = proj.x(p.x), y = proj.y(p.y);
+      if (p.ring) {
+        ctx.save();
+        ctx.strokeStyle = p.color || COL.cyan;
+        ctx.globalAlpha = 0.8;
+        ctx.lineWidth = 1.4;
+        ctx.beginPath(); ctx.arc(x, y, p.r + 5, 0, Math.PI * 2); ctx.stroke();
+        ctx.restore();
+      }
+      dot(ctx, x, y, p.r || 4, p.color || COL.cyan, p.alpha == null ? 1 : p.alpha);
+      if (opts.labels && p.label) label(ctx, shortToken(p.label), x + (p.r || 4) + 4, y - (p.r || 4) - 4, '#cbd5e1', opts.labelSize || 9.5);
+      if (p.html) hits.push({ x, y, html: p.html });
+    });
+    attachHits(canvas, hits);
+  }
+
+  function bindRotate(canvas) {
+    if (canvas._atlasRotBound) return;
+    canvas._atlasRotBound = true;
+    if (!canvas._atlasRot) canvas._atlasRot = { yaw: -0.65, pitch: 0.36 };
+    let drag = null;
+    canvas.addEventListener('pointerdown', event => {
+      drag = { x: event.clientX, y: event.clientY };
+      canvas.setPointerCapture(event.pointerId);
+    });
+    canvas.addEventListener('pointermove', event => {
+      if (!drag) return;
+      const rot = canvas._atlasRot;
+      rot.yaw += (event.clientX - drag.x) * 0.009;
+      rot.pitch = clamp(rot.pitch + (event.clientY - drag.y) * 0.009, -1.45, 1.45);
+      drag = { x: event.clientX, y: event.clientY };
+      if (canvas._atlasRender) canvas._atlasRender();
+    });
+    const stop = event => {
+      drag = null;
+      if (canvas.releasePointerCapture && event.pointerId != null) {
+        try { canvas.releasePointerCapture(event.pointerId); } catch (err) {}
+      }
+    };
+    canvas.addEventListener('pointerup', stop);
+    canvas.addEventListener('pointercancel', stop);
+  }
+
+  function draw3D(canvas, scene, opts) {
+    opts = opts || {};
+    const { ctx, w, h } = prep(canvas, opts.height);
+    backgroundGrid(ctx, w, h);
+    const all = [];
+    (scene.points || []).forEach(p => all.push(p));
+    (scene.lines || []).forEach(line => line.points.forEach(p => all.push(p)));
+    if (!all.length) return;
+    const cx = all.reduce((s, p) => s + p.x, 0) / all.length;
+    const cy = all.reduce((s, p) => s + p.y, 0) / all.length;
+    const cz = all.reduce((s, p) => s + p.z, 0) / all.length;
+    const radius = Math.max(0.6, Math.sqrt(all.reduce((s, p) => s + (p.x - cx) ** 2 + (p.y - cy) ** 2 + (p.z - cz) ** 2, 0) / all.length));
+    const rot = canvas._atlasRot || (canvas._atlasRot = { yaw: -0.65, pitch: 0.36 });
+    const cyw = Math.cos(rot.yaw), syw = Math.sin(rot.yaw);
+    const cp = Math.cos(rot.pitch), sp = Math.sin(rot.pitch);
+    function project(p) {
+      const x0 = p.x - cx, y0 = p.y - cy, z0 = p.z - cz;
+      const x1 = x0 * cyw + z0 * syw;
+      const z1 = -x0 * syw + z0 * cyw;
+      const y1 = y0 * cp - z1 * sp;
+      const z2 = y0 * sp + z1 * cp;
+      const persp = 1 / (1 + 0.16 * (z2 / radius));
+      return { x: x1 * persp, y: y1 * persp, depth: z2 };
+    }
+    const projectedPoints = (scene.points || []).map(p => ({ p, q: project(p) }));
+    const projectedLines = (scene.lines || []).map(line => ({ line, qs: line.points.map(project) }));
+    const flat = projectedPoints.map(item => item.q).concat(projectedLines.flatMap(item => item.qs));
+    const proj = projector(flat, w, h, opts.pad == null ? 34 : opts.pad);
+    projectedLines.forEach(item => {
+      ctx.save();
+      ctx.globalAlpha = item.line.alpha == null ? 0.28 : item.line.alpha;
+      ctx.strokeStyle = item.line.color || COL.slate;
+      ctx.lineWidth = item.line.width || 1;
+      if (item.line.dash) ctx.setLineDash(item.line.dash);
+      ctx.beginPath();
+      item.qs.forEach((q, i) => {
+        const x = proj.x(q.x), y = proj.y(q.y);
+        if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      });
+      ctx.stroke();
+      ctx.restore();
+    });
+    projectedPoints.sort((a, b) => a.q.depth - b.q.depth);
+    const hits = [];
+    projectedPoints.forEach(item => {
+      const p = item.p, x = proj.x(item.q.x), y = proj.y(item.q.y);
+      const depthAlpha = clamp(0.55 + 0.45 * (1 - (item.q.depth / (radius * 2) + 0.5)), 0.35, 1);
+      dot(ctx, x, y, (p.r || 4) * (0.85 + 0.3 * depthAlpha), p.color || COL.cyan, (p.alpha == null ? 1 : p.alpha) * depthAlpha);
+      if (opts.labels && p.label) label(ctx, shortToken(p.label), x + 6, y - 6, '#cbd5e1', opts.labelSize || 9);
+      if (p.html) hits.push({ x, y, html: p.html });
+    });
+    attachHits(canvas, hits);
+    bindRotate(canvas);
+    canvas._atlasRender = () => draw3D(canvas, scene, opts);
+  }
+
+  function drawHeatmap(canvas, matrix, opts) {
+    opts = opts || {};
+    const { ctx, w, h } = prep(canvas, opts.height || (matrix.length > 14 ? 360 : 300));
+    const rows = matrix.length, cols = rows ? matrix[0].length : 0;
+    if (!rows || !cols) { label(ctx, 'no data', w / 2, h / 2, '#64748b', 12, 'center'); return; }
+    const left = opts.left == null ? 62 : opts.left;
+    const right = 14, top = opts.top == null ? 24 : opts.top, bottom = opts.bottom == null ? 30 : opts.bottom;
+    const plotW = Math.max(10, w - left - right), plotH = Math.max(10, h - top - bottom);
+    const cw = plotW / cols, ch = plotH / rows;
+    let lo = Infinity, hi = -Infinity, maxAbs = 0;
+    matrix.forEach(row => row.forEach(value => {
+      if (value == null || Number.isNaN(Number(value))) return;
+      lo = Math.min(lo, value); hi = Math.max(hi, value); maxAbs = Math.max(maxAbs, Math.abs(value));
+    }));
+    if (!isFinite(lo)) { lo = 0; hi = 1; maxAbs = 1; }
+    const kind = opts.kind || 'sequential';
+    function color(value) {
+      if (value == null || Number.isNaN(Number(value))) return '#0b1220';
+      return kind === 'diverging' ? diverging(value, maxAbs) : sequential(value, lo, hi, opts.from, opts.to);
+    }
+    for (let r = 0; r < rows; r++) {
+      for (let c = 0; c < cols; c++) {
+        ctx.fillStyle = color(matrix[r][c]);
+        ctx.fillRect(left + c * cw, top + r * ch, Math.ceil(cw + 0.4), Math.ceil(ch + 0.4));
+      }
+    }
+    ctx.strokeStyle = 'rgba(148,163,184,.18)';
+    ctx.strokeRect(left, top, plotW, plotH);
+    ctx.font = '9px ui-monospace, monospace';
+    ctx.fillStyle = '#94a3b8';
+    ctx.textAlign = 'right';
+    ctx.textBaseline = 'middle';
+    const rowEvery = opts.rowEvery || Math.max(1, Math.ceil(rows / 18));
+    if (opts.rowLabels) {
+      for (let r = 0; r < rows; r += rowEvery) {
+        ctx.fillText(shortToken(opts.rowLabels[r]), left - 6, top + (r + 0.5) * ch);
+      }
+    }
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'top';
+    const colEvery = opts.colEvery || Math.max(1, Math.ceil(cols / 12));
+    if (opts.colLabels) {
+      for (let c = 0; c < cols; c += colEvery) {
+        ctx.save();
+        ctx.translate(left + (c + 0.5) * cw, top + plotH + 5);
+        ctx.rotate(-0.7);
+        ctx.fillText(shortToken(opts.colLabels[c]), 0, 0);
+        ctx.restore();
+      }
+    }
+    // colorbar
+    const barW = 78, barH = 5, bx = w - right - barW, by = 8;
+    const grad = ctx.createLinearGradient(bx, 0, bx + barW, 0);
+    if (kind === 'diverging') {
+      grad.addColorStop(0, '#38bdf8'); grad.addColorStop(0.5, '#0b1220'); grad.addColorStop(1, '#fb7185');
+    } else {
+      grad.addColorStop(0, opts.from || '#0b1220'); grad.addColorStop(1, opts.to || '#38bdf8');
+    }
+    ctx.fillStyle = grad;
+    ctx.fillRect(bx, by, barW, barH);
+    ctx.font = '8px ui-monospace, monospace';
+    ctx.fillStyle = '#94a3b8';
+    ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+    ctx.fillText(fmt(lo, 2), bx - 18, by + barH / 2);
+    ctx.textAlign = 'right';
+    ctx.fillText(fmt(hi, 2), bx + barW + 18, by + barH / 2);
+    const hits = [];
+    if (opts.hitLabel) {
+      canvas._atlasHeat = { matrix, left, top, cw, ch, rows, cols };
+      if (!canvas._atlasHeatBound) {
+        canvas._atlasHeatBound = true;
+        canvas.addEventListener('mousemove', event => {
+          const info = canvas._atlasHeat;
+          if (!info) return;
+          const rect = canvas.getBoundingClientRect();
+          const c = Math.floor((event.clientX - rect.left - info.left) / info.cw);
+          const r = Math.floor((event.clientY - rect.top - info.top) / info.ch);
+          if (r >= 0 && r < info.rows && c >= 0 && c < info.cols) {
+            const row = opts.rowLabels ? shortToken(opts.rowLabels[r]) : 'row ' + r;
+            const col = opts.colLabels ? shortToken(opts.colLabels[c]) : 'col ' + c;
+            showTooltip(event, '<b>' + h(row) + '</b> × <b>' + h(col) + '</b><br>' + h(fmt(info.matrix[r][c], 4)));
+          } else hideTooltip();
+        });
+        canvas.addEventListener('mouseleave', hideTooltip);
+      }
+    }
+  }
+
+  function drawLineChart(canvas, series, opts) {
+    opts = opts || {};
+    const { ctx, w, h } = prep(canvas, opts.height || 260);
+    backgroundGrid(ctx, w, h);
+    const left = 46, right = 16, top = 18, bottom = 32;
+    const plotW = w - left - right, plotH = h - top - bottom;
+    const points = series.flatMap(item => item.points);
+    if (!points.length) return;
+    let xMin = opts.xMin == null ? Math.min.apply(null, points.map(p => p[0])) : opts.xMin;
+    let xMax = opts.xMax == null ? Math.max.apply(null, points.map(p => p[0])) : opts.xMax;
+    let yMin = opts.yMin == null ? Math.min.apply(null, points.map(p => p[1])) : opts.yMin;
+    let yMax = opts.yMax == null ? Math.max.apply(null, points.map(p => p[1])) : opts.yMax;
+    if (xMax - xMin < 1e-9) xMax = xMin + 1;
+    if (yMax - yMin < 1e-9) { yMin -= 0.5; yMax += 0.5; }
+    const sx = x => left + (x - xMin) / (xMax - xMin) * plotW;
+    const sy = y => top + plotH - (y - yMin) / (yMax - yMin) * plotH;
+    ctx.save();
+    ctx.strokeStyle = 'rgba(148,163,184,.22)';
+    ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(left, top); ctx.lineTo(left, top + plotH); ctx.lineTo(left + plotW, top + plotH); ctx.stroke();
+    ctx.restore();
+    for (let i = 0; i <= 4; i++) {
+      const y = top + plotH * i / 4;
+      const value = yMax - (yMax - yMin) * i / 4;
+      ctx.save();
+      ctx.strokeStyle = 'rgba(148,163,184,.08)';
+      ctx.beginPath(); ctx.moveTo(left, y); ctx.lineTo(left + plotW, y); ctx.stroke();
+      ctx.fillStyle = '#64748b'; ctx.font = '8px ui-monospace, monospace'; ctx.textAlign = 'right'; ctx.textBaseline = 'middle';
+      ctx.fillText(fmt(value, 2), left - 6, y);
+      ctx.restore();
+    }
+    series.forEach(item => {
+      ctx.save();
+      ctx.strokeStyle = item.color; ctx.lineWidth = item.width || 1.8; ctx.globalAlpha = item.alpha == null ? 1 : item.alpha;
+      ctx.beginPath();
+      item.points.forEach((p, i) => { const x = sx(p[0]), y = sy(p[1]); if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); });
+      ctx.stroke();
+      ctx.restore();
+    });
+    ctx.fillStyle = '#64748b'; ctx.font = '9px ui-monospace, monospace'; ctx.textAlign = 'center'; ctx.textBaseline = 'top';
+    for (let i = 0; i <= 4; i++) {
+      const x = left + plotW * i / 4;
+      const value = xMin + (xMax - xMin) * i / 4;
+      ctx.fillText(fmt(value, 2), x, top + plotH + 7);
+    }
+    if (opts.xlabel) { ctx.fillStyle = '#94a3b8'; ctx.fillText(opts.xlabel, left + plotW / 2, h - 12); }
+  }
+
+  function drawGroupedBars(canvas, labels, series, opts) {
+    opts = opts || {};
+    const { ctx, w, h } = prep(canvas, opts.height || 260);
+    backgroundGrid(ctx, w, h);
+    const left = 46, right = 16, top = 18, bottom = 42;
+    const plotW = w - left - right, plotH = h - top - bottom;
+    let hi = opts.max;
+    if (hi == null) {
+      hi = 0;
+      series.forEach(item => item.values.forEach(value => { if (value != null) hi = Math.max(hi, value); }));
+      hi = Math.max(0.01, hi * 1.12);
+    }
+    const groupW = plotW / Math.max(1, labels.length);
+    const barW = Math.max(2, (groupW * 0.72) / Math.max(1, series.length));
+    labels.forEach((text, gi) => {
+      series.forEach((item, si) => {
+        const value = item.values[gi];
+        if (value == null || Number.isNaN(Number(value))) return;
+        const x = left + gi * groupW + groupW * 0.14 + si * barW;
+        const bh = (value / hi) * plotH;
+        ctx.fillStyle = item.color;
+        ctx.fillRect(x, top + plotH - bh, Math.max(1, barW - 2), bh);
+      });
+      ctx.save();
+      ctx.translate(left + gi * groupW + groupW / 2, top + plotH + 6);
+      ctx.rotate(-0.6);
+      ctx.fillStyle = '#94a3b8'; ctx.font = '8px ui-monospace, monospace'; ctx.textAlign = 'right'; ctx.textBaseline = 'middle';
+      ctx.fillText(text, 0, 0);
+      ctx.restore();
+    });
+    ctx.save();
+    ctx.strokeStyle = 'rgba(148,163,184,.22)';
+    ctx.beginPath(); ctx.moveTo(left, top); ctx.lineTo(left, top + plotH); ctx.lineTo(left + plotW, top + plotH); ctx.stroke();
+    ctx.fillStyle = '#64748b'; ctx.font = '8px ui-monospace, monospace'; ctx.textAlign = 'right'; ctx.textBaseline = 'middle';
+    for (let i = 0; i <= 4; i++) {
+      const y = top + plotH - plotH * i / 4;
+      ctx.fillText(fmt(hi * i / 4, 2), left - 6, y);
+    }
+    ctx.restore();
+  }
+
+  function drawSignedBars(canvas, labels, values, opts) {
+    opts = opts || {};
+    const { ctx, w, h } = prep(canvas, opts.height || 260);
+    backgroundGrid(ctx, w, h);
+    const left = 46, right = 14, top = 18, bottom = 42;
+    const plotW = w - left - right, plotH = h - top - bottom;
+    let hi = Math.max.apply(null, values.concat([0]));
+    let lo = Math.min.apply(null, values.concat([0]));
+    if (hi - lo < 1e-9) { hi = 1; lo = -1; }
+    const pad = (hi - lo) * 0.1;
+    hi += pad; lo -= pad;
+    const zeroY = top + plotH - (0 - lo) / (hi - lo) * plotH;
+    const groupW = plotW / Math.max(1, labels.length);
+    const barW = Math.max(3, groupW * 0.58);
+    ctx.save();
+    ctx.strokeStyle = 'rgba(148,163,184,.35)';
+    ctx.beginPath(); ctx.moveTo(left, zeroY); ctx.lineTo(left + plotW, zeroY); ctx.stroke();
+    values.forEach((value, i) => {
+      if (value == null || Number.isNaN(Number(value))) return;
+      const x = left + i * groupW + (groupW - barW) / 2;
+      const y = top + plotH - (value - lo) / (hi - lo) * plotH;
+      ctx.fillStyle = opts.colors ? opts.colors[i % opts.colors.length] : (value >= 0 ? '#fb7185' : '#38bdf8');
+      ctx.globalAlpha = 0.9;
+      ctx.fillRect(x, Math.min(y, zeroY), barW, Math.max(1, Math.abs(zeroY - y)));
+      ctx.globalAlpha = 1;
+      ctx.save();
+      ctx.translate(left + i * groupW + groupW / 2, top + plotH + 6);
+      ctx.rotate(-0.6);
+      ctx.fillStyle = '#94a3b8'; ctx.font = '8px ui-monospace, monospace'; ctx.textAlign = 'right'; ctx.textBaseline = 'middle';
+      ctx.fillText(labels[i], 0, 0);
+      ctx.restore();
+    });
+    ctx.fillStyle = '#64748b'; ctx.font = '8px ui-monospace, monospace'; ctx.textAlign = 'right'; ctx.textBaseline = 'middle';
+    for (let i = 0; i <= 4; i++) {
+      const value = lo + (hi - lo) * i / 4;
+      const y = top + plotH - (value - lo) / (hi - lo) * plotH;
+      ctx.fillText(fmt(value, 2), left - 6, y);
+    }
+    ctx.restore();
+  }
+
+  function pca2Rows(rows) {
+    const n = rows.length;
+    if (!n) return [];
+    const d = rows[0].length;
+    const mean = new Array(d).fill(0);
+    rows.forEach(row => row.forEach((value, j) => { mean[j] += value / n; }));
+    const x = rows.map(row => row.map((value, j) => value - mean[j]));
+    const mul = v => {
+      const out = new Array(d).fill(0);
+      for (let i = 0; i < n; i++) {
+        let dot = 0;
+        for (let j = 0; j < d; j++) dot += x[i][j] * v[j];
+        for (let j = 0; j < d; j++) out[j] += x[i][j] * dot;
+      }
+      return out;
+    };
+    const norm = v => Math.sqrt(v.reduce((s, value) => s + value * value, 0)) || 1;
+    let v1 = new Array(d).fill(0).map((_, j) => Math.sin((j + 1) * 1.7) + 0.1);
+    let len = norm(v1); v1 = v1.map(value => value / len);
+    for (let it = 0; it < 36; it++) { v1 = mul(v1); len = norm(v1); v1 = v1.map(value => value / len); }
+    let v2 = new Array(d).fill(0).map((_, j) => Math.cos((j + 1) * 0.9) + 0.1);
+    for (let it = 0; it < 36; it++) {
+      v2 = mul(v2);
+      const proj = v1.reduce((s, value, j) => s + value * v2[j], 0);
+      v2 = v2.map((value, j) => value - proj * v1[j]);
+      len = norm(v2); v2 = v2.map(value => value / len);
+    }
+    return x.map(row => [
+      row.reduce((s, value, j) => s + value * v1[j], 0),
+      row.reduce((s, value, j) => s + value * v2[j], 0)
+    ]);
+  }
+
+  function graphSVG(data) {
+    const nodes = data.nodes || [];
+    if (!nodes.length) return '<div class="atlas-empty">No ontology sidecar — the graph is unavailable for this data file.</div>';
+    const edges = data.edges || [];
+    const byDepth = {};
+    nodes.forEach(node => { const d = node.depth || 0; (byDepth[d] = byDepth[d] || []).push(node); });
+    const depths = Object.keys(byDepth).map(Number).sort((a, b) => a - b);
+    const maxDepth = Math.max.apply(null, depths.concat([0]));
+    const maxCount = Math.max.apply(null, depths.map(d => byDepth[d].length).concat([1]));
+    const colW = 96, rowH = 86;
+    const W = Math.max(720, maxCount * colW + 130);
+    const H = (maxDepth + 1) * rowH + 34;
+    const pos = {};
+    depths.forEach(d => {
+      const list = byDepth[d].slice().sort((a, b) => a.id.localeCompare(b.id));
+      list.forEach((node, i) => {
+        pos[node.id] = {
+          x: W / 2 + (i - (list.length - 1) / 2) * colW,
+          y: 30 + d * rowH
+        };
+      });
+    });
+    const childCount = {};
+    edges.forEach(edge => { childCount[edge.target] = (childCount[edge.target] || 0) + 1; });
+    const parts = ['<svg viewBox="0 0 ' + W + ' ' + H + '" role="img" style="width:' + W + 'px;height:' + H + 'px">'];
+    edges.forEach(edge => {
+      const a = pos[edge.source], b = pos[edge.target];
+      if (!a || !b) return;
+      parts.push('<path d="M' + a.x + ' ' + a.y + ' C' + a.x + ' ' + (a.y - 34) + ' ' + b.x + ' ' + (b.y + 34) + ' ' + b.x + ' ' + b.y + '" fill="none" stroke="rgba(148,163,184,.30)" stroke-width="1.1"/>');
+    });
+    nodes.forEach(node => {
+      const p = pos[node.id];
+      if (!p) return;
+      const color = depthColor(node.depth || 0, maxDepth);
+      const r = 5.5 + Math.min(6, (childCount[node.id] || 0) * 0.85);
+      const title = node.id + (node.parent ? ' → ' + node.parent : ' (root)') + ' · depth ' + (node.depth || 0);
+      parts.push('<g class="atlas-node" data-node="' + attr(node.id) + '"><title>' + h(title) + '</title>' +
+        '<circle cx="' + p.x + '" cy="' + p.y + '" r="14" fill="transparent" pointer-events="all"/>' +
+        (node.id === state.focusNode ? '<circle cx="' + p.x + '" cy="' + p.y + '" r="' + (r + 4) + '" fill="none" stroke="#fbbf24" stroke-width="1.5"/>' : '') +
+        '<circle cx="' + p.x + '" cy="' + p.y + '" r="' + r + '" fill="' + color + '" stroke="#020617" stroke-width="1.4"/>' +
+        '<text x="' + p.x + '" y="' + (p.y + r + 12) + '" text-anchor="middle" font-size="9.5" fill="#cbd5e1">' + h(node.id) + '</text></g>');
+    });
+    parts.push('</svg>');
+    return parts.join('');
+  }
+
+  function setStatus(text, busy) {
+    const el = id('atlas-status');
+    if (!el) return;
+    el.innerHTML = (busy ? '<span class="atlas-spinner"></span> ' : '') + h(text);
+  }
+  function downloadJSON() {
+    if (!state.data) return;
+    const blob = new Blob([JSON.stringify(state.data, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'worldllm_atlas_step_' + (state.data.meta.step || 0) + '.json';
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1200);
+  }
+  async function load(force) {
+    if (state.loading) return;
+    if (state.data && !force) { renderAll(); return; }
+    state.loading = true;
+    setStatus('Capturing residual stream, attention, MLP activations, probes and steering …', true);
+    try {
+      const res = await fetch('/atlas', { cache: 'no-store' });
+      const data = await res.json();
+      if (data.error) throw new Error(data.error);
+      state.data = data;
+      const lastStream = data.meta.layers.length - 1;
+      state.layer = lastStream;
+      state.block = Math.max(0, data.meta.n_layer - 1);
+      state.prompt = 0;
+      state.head = 0;
+      state.trajLayer = lastStream;
+      state.steerLayer = lastStream;
+      state.focusNode = (data.nodes || []).some(node => node.id === 'cat') ? 'cat' : ((data.nodes || [])[0] || {}).id || null;
+      setStatus('Snapshot step ' + data.meta.step + ' · ' + data.prompts.length + ' sentences · ' + data.nodes.length + ' concepts · ' + data.meta.n_layer + ' blocks.');
+      const dl = id('atlas-download');
+      if (dl) dl.disabled = false;
+      renderAll();
+    } catch (err) {
+      setStatus('Analysis failed: ' + String(err.message || err));
+    } finally {
+      state.loading = false;
+    }
+  }
+
+  function kpiHTML() {
+    if (!state.data) return '';
+    const metrics = state.data.metrics || [];
+    let bestAcc = null, bestStruct = null;
+    metrics.forEach(m => {
+      if (m.parent_accuracy != null && (!bestAcc || m.parent_accuracy > bestAcc.parent_accuracy)) bestAcc = m;
+      if (m.structure_correlation != null && (!bestStruct || m.structure_correlation > bestStruct.structure_correlation)) bestStruct = m;
+    });
+    const steer = state.data.steering;
+    const wm = state.data.world_model;
+    const deep = state.data.deep;
+    const causal = state.data.causal;
+    const layerIndex = state.layer;
+    const nn3 = wm && wm.precision_related && wm.precision_related[layerIndex] ? wm.precision_related[layerIndex][2] : null;
+    const graphProc = deep && deep.graph_procrustes ? deep.graph_procrustes[layerIndex] : null;
+    const intrinsic = deep && deep.intrinsic_dimension ? deep.intrinsic_dimension[layerIndex] : null;
+    const causalMax = causal && causal.layer_effects && causal.layer_effects.length
+      ? Math.max.apply(null, causal.layer_effects.map(item => item.delta == null ? 0 : item.delta)) : null;
+    const explained = (state.data.pca_explained || []).slice(0, 3).map(value => (value * 100).toFixed(1) + '%').join(' / ');
+    const cards = [
+      ['snapshot', 'step ' + state.data.meta.step, state.data.meta.layers.length + ' streams · dim ' + state.data.meta.n_embd],
+      ['concepts', String((state.data.nodes || []).length), 'ontology nodes with vectors'],
+      ['parent probe', bestAcc && bestAcc.parent_accuracy != null ? (bestAcc.parent_accuracy * 100).toFixed(0) + '%' : '–', bestAcc ? 'peak at ' + bestAcc.layer + ' · baseline ' + (bestAcc.parent_baseline * 100).toFixed(0) + '%' : 'no probe'],
+      ['structural ρ', bestStruct && bestStruct.structure_correlation != null ? bestStruct.structure_correlation.toFixed(3) : '–', bestStruct ? 'best at ' + bestStruct.layer : 'no graph signal'],
+      ['steering Δ', steer && steer.total_effect != null ? steer.total_effect.toFixed(3) : '–', steer ? 'p(' + steer.target + ') at final layer' : 'no direction'],
+      ['NN precision@3', nn3 == null ? '–' : (nn3 * 100).toFixed(0) + '%', 'internal neighbours within graph distance 2'],
+      ['graph Procrustes', graphProc == null ? '–' : graphProc.toFixed(3), 'selected stream vs graph spectrum'],
+      ['TwoNN dimension', intrinsic == null ? '–' : intrinsic.toFixed(2), 'local manifold dimension'],
+      ['causal Δ', causalMax == null ? '–' : causalMax.toFixed(3), 'max layer zero-ablation effect'],
+      ['PCA variance', explained || '–', 'first three components']
+    ];
+    return cards.map(item => '<div class="atlas-kpi"><div class="k">' + h(item[0]) + '</div><div class="v">' + h(item[1]) + '</div><div class="s">' + h(item[2]) + '</div></div>').join('');
+  }
+
+  function renderGeometry() {
+    const el = id('atlas-pane-geometry');
+    if (!el) return;
+    if (!state.data) { el.innerHTML = '<div class="atlas-empty">Analyze a snapshot to open the atlas.</div>'; return; }
+    const data = state.data;
+    const layers = data.meta.layers;
+    const layerOptions = layers.map((name, i) => '<option value="' + i + '"' + (i === state.layer ? ' selected' : '') + '>' + h(name) + '</option>').join('');
+    const metricsRows = (data.metrics || []).map(m => {
+      const acc = m.parent_accuracy == null ? '–' : (m.parent_accuracy * 100).toFixed(1) + '%';
+      const accCls = m.parent_accuracy != null && m.parent_baseline != null && m.parent_accuracy >= m.parent_baseline ? 'good' : 'warn';
+      return '<tr><td>' + h(m.layer) + '</td><td class="num">' + (m.relation_concentration == null ? '–' : m.relation_concentration.toFixed(3)) + '</td>' +
+        '<td class="num">' + (m.cv_r2 == null ? '–' : m.cv_r2.toFixed(3)) + '</td>' +
+        '<td class="num ' + accCls + '">' + acc + '</td><td class="num">' + (m.parent_baseline == null ? '–' : (m.parent_baseline * 100).toFixed(1) + '%') + '</td>' +
+        '<td class="num">' + (m.structure_correlation == null ? '–' : m.structure_correlation.toFixed(3)) + '</td></tr>';
+    }).join('');
+    el.innerHTML =
+      '<div class="atlas-grid two">' +
+        '<div class="atlas-card"><h3>The situs</h3>' +
+          '<div class="atlas-caption">The ontology graph that generated the text. Every training sentence is a path or a statement inside this graph. <b>This graph is layer-free:</b> it is the data-generating situs, not a model state. The stream selector on the right applies to the internal concept vectors.</div>' +
+          '<div class="atlas-graph-scroll">' + graphSVG(data) + '</div>' +
+          '<div class="atlas-equation">' + math('G=(V,E),\\quad (u\\to v)\\in E \\iff u \\text{ is a } v', true) + '</div>' +
+        '</div>' +
+        '<div class="atlas-card"><h3>Concept vectors <span class="atlas-badge" id="atlas-concept-stream">stream: —</span></h3>' +
+          '<div class="atlas-caption">Each node becomes a mean residual-stream state. Rotate the 3D view; the is-a edges are drawn on top. If the representation is a homomorphism, edges should become consistent directions. This is the linear representation hypothesis (Park, Choe & Veitch, 2024).</div>' +
+          '<div class="atlas-controls"><label>stream <select id="atlas-layer">' + layerOptions + '</select></label>' +
+          '<label>view <select id="atlas-view"><option' + (state.geoView === '2d' ? ' selected' : '') + ' value="2d">2D</option><option' + (state.geoView === '3d' ? ' selected' : '') + ' value="3d">3D</option></select></label>' +
+          '<label class="check"><input type="checkbox" id="atlas-edges"' + (state.showEdges ? ' checked' : '') + '> is-a edges</label>' +
+          '<label class="check"><input type="checkbox" id="atlas-fit"' + (state.showFit ? ' checked' : '') + '> linear-fit residuals</label></div>' +
+          '<canvas id="atlas-concept-canvas" class="atlas-canvas" style="height:430px"></canvas>' +
+          '<div class="atlas-legend"><span><i style="background:#fbbf24"></i>root</span><span><i style="background:#38bdf8"></i>depth 1</span><span><i style="background:#a78bfa"></i>depth 2</span><span><i style="background:#fb7185"></i>depth 3+</span><span><i style="background:#fb7185;opacity:.55"></i>dashed = residual of h(parent) ≈ h(child)+d</span></div>' +
+          '<div class="atlas-equation">' + math('h_l(v)=\\frac{1}{|T_v|}\\sum_{t\\in T_v} H_l(v,t)', true) + '</div>' +
+        '</div>' +
+      '</div>' +
+      '<div class="atlas-card wide"><h3>Network localization <span class="atlas-badge" id="atlas-local-title">click a node</span></h3>' +
+        '<div class="atlas-caption"><b>Click any node in the situs graph.</b> This panel shows where that concept lives across layers: its residual-neuron profile, its MLP-unit profile, the nearest internal concept per layer, and a layer × concept co-activation map. Use it to see whether a concept is concentrated in one block or shared across several layers.</div>' +
+        '<div class="atlas-grid two">' +
+          '<div class="atlas-card"><h3>Residual neurons</h3><canvas id="atlas-local-res-canvas" class="atlas-canvas heat" style="height:250px"></canvas></div>' +
+          '<div class="atlas-card"><h3>MLP units</h3><canvas id="atlas-local-mlp-canvas" class="atlas-canvas heat" style="height:250px"></canvas></div>' +
+        '</div>' +
+        '<h3 style="margin-top:14px">Co-activation with other concepts</h3>' +
+        '<canvas id="atlas-local-coact-canvas" class="atlas-canvas heat" style="height:280px"></canvas>' +
+        '<div id="atlas-local-summary" class="atlas-human" style="margin-top:8px"></div>' +
+        '<div class="atlas-equation">' + math('\\mathrm{coact}_l(v,u)=\\cos(h_l(v),h_l(u)),\\quad \\mathrm{top}_l(v)=\\mathrm{argsort}(|\\mathrm{MLP}_l(v)|)', true) + '</div>' +
+      '</div>' +
+      '<div class="atlas-grid two">' +
+        '<div class="atlas-card"><h3>Linear homomorphism test</h3>' +
+          '<div class="atlas-caption">We do not assume linearity — we measure it. Relation concentration is the mean resultant length of parent−child directions. CV R² fits a diagonal affine map with 5-fold cross-validation. The parent probe is a leave-one-out nearest-centroid classifier.</div>' +
+          '<table class="atlas-table"><thead><tr><th>stream</th><th>relation conc.</th><th>CV R²</th><th>parent probe</th><th>baseline</th><th>structural ρ</th></tr></thead><tbody>' + metricsRows + '</tbody></table>' +
+          '<div class="atlas-equation">' + math('h_l(\\mathrm{parent}) \\approx a_l \\odot h_l(\\mathrm{child}) + b_l', true) + '</div>' +
+          '<div class="atlas-note">A value near 1 for concentration means all is-a edges point in nearly the same direction. A positive structural ρ means the cosine geometry of concepts mirrors graph ancestry.</div>' +
+        '</div>' +
+        '<div class="atlas-card"><h3>Structural alignment</h3>' +
+          '<div class="atlas-caption">Cosine similarity between concept vectors at the selected stream. Compare this matrix with the graph: blocks should correspond to branches.</div>' +
+          '<canvas id="atlas-struct-canvas" class="atlas-canvas heat" style="height:360px"></canvas>' +
+          '<div class="atlas-equation">' + math('S_{uv}=\\cos(h_l(u),h_l(v)),\\quad \\rho=\\mathrm{Spearman}(S_{uv},\\mathbf{1}[u\\prec v])', true) + '</div>' +
+        '</div>' +
+      '</div>';
+    const layerSel = id('atlas-layer');
+    const viewSel = id('atlas-view');
+    const edgeBox = id('atlas-edges');
+    const fitBox = id('atlas-fit');
+    if (layerSel) layerSel.addEventListener('change', () => { state.layer = Number(layerSel.value); updateStreamBadge(); drawConcept(); drawStructure(); });
+    if (viewSel) viewSel.addEventListener('change', () => { state.geoView = viewSel.value; drawConcept(); });
+    if (edgeBox) edgeBox.addEventListener('change', () => { state.showEdges = edgeBox.checked; drawConcept(); });
+    if (fitBox) fitBox.addEventListener('change', () => { state.showFit = fitBox.checked; drawConcept(); });
+    drawConcept();
+    drawStructure();
+    drawLocalization();
+    bindGraphNodes(el);
+    renderMathIn(el);
+  }
+
+  function bindGraphNodes(root) {
+    if (!root) return;
+    root.querySelectorAll('.atlas-node[data-node]').forEach(group => {
+      if (group._atlasNodeBound) return;
+      group._atlasNodeBound = true;
+      group.addEventListener('click', () => setFocusNode(group.getAttribute('data-node')));
+    });
+  }
+
+  function setFocusNode(nodeId) {
+    if (!nodeId) return;
+    state.focusNode = nodeId;
+    const select = id('atlas-arrow-concept');
+    if (select) select.value = nodeId;
+    if (!state.data) return;
+    if (state.tab === 'geometry') { drawConcept(); drawStructure(); drawLocalization(); }
+    else if (state.tab === 'objects') { drawObjectMap(); drawObjectRows(); }
+    else if (state.tab === 'world') { drawNeighborGraph(); drawQuiver(); }
+    else if (state.tab === 'arrows') { drawBipartite(); drawQuiver(); drawLayerFan(); }
+    else if (state.tab === 'interventions') { renderInterventions(); }
+  }
+
+  function drawLocalization() {
+    const data = state.data;
+    const title = id('atlas-local-title');
+    const resCanvas = id('atlas-local-res-canvas');
+    const mlpCanvas = id('atlas-local-mlp-canvas');
+    const coactCanvas = id('atlas-local-coact-canvas');
+    const summary = id('atlas-local-summary');
+    if (!data || !resCanvas) return;
+    const nodes = data.nodes || [];
+    const vectors = data.concept_vectors || [];
+    const mlpVectors = data.concept_mlp_vectors || [];
+    if (!nodes.length || !vectors.length) {
+      if (title) title.textContent = 'no ontology';
+      return;
+    }
+    const focusIndex = Math.max(0, nodes.findIndex(node => node.id === state.focusNode));
+    const focus = nodes[focusIndex];
+    if (!focus) return;
+    if (title) title.textContent = focus.id + (focus.parent ? ' → ' + focus.parent : ' · root');
+    const layers = data.meta.layers || [];
+    const residual = vectors.map(layer => layer[focusIndex] || []);
+    const dimCount = residual.length ? residual[0].length : 0;
+    const dimScore = Array.from({ length: dimCount }, (_, dim) =>
+      residual.reduce((sum, vector) => sum + Math.abs(vector[dim] || 0), 0)
+    );
+    const topDims = dimScore.map((score, dim) => ({ dim, score }))
+      .sort((a, b) => b.score - a.score).slice(0, 24).map(item => item.dim);
+    const resMatrix = residual.map(vector => topDims.map(dim => vector[dim] == null ? 0 : vector[dim]));
+    drawHeatmap(resCanvas, resMatrix, {
+      height: 250, kind: 'diverging',
+      rowLabels: layers, colLabels: topDims.map(dim => 'd' + dim),
+      rowEvery: 1, colEvery: 1, hitLabel: true
+    });
+    const blocks = mlpVectors.length ? mlpVectors[0].length : 0;
+    const unitCount = mlpVectors.length && mlpVectors[0][focusIndex] ? mlpVectors[0][focusIndex].length : 0;
+    const mlpResidual = mlpVectors.map(layer => layer[focusIndex] || []);
+    const unitScore = Array.from({ length: unitCount }, (_, unit) =>
+      mlpResidual.reduce((sum, vector) => sum + Math.abs(vector[unit] || 0), 0)
+    );
+    const topUnits = unitScore.map((score, unit) => ({ unit, score }))
+      .sort((a, b) => b.score - a.score).slice(0, 24).map(item => item.unit);
+    const mlpMatrix = mlpResidual.map(vector => topUnits.map(unit => vector[unit] == null ? 0 : vector[unit]));
+    if (mlpCanvas) {
+      drawHeatmap(mlpCanvas, mlpMatrix, {
+        height: 250, kind: 'diverging',
+        rowLabels: layers.slice(1), colLabels: topUnits.map(unit => 'u' + unit),
+        rowEvery: 1, colEvery: 1, hitLabel: true
+      });
+    }
+    // co-activation columns: most similar concepts on average, plus the parent
+    const focusVectors = vectors.map(layer => layer[focusIndex] || []);
+    const similarities = nodes.map((node, i) => {
+      if (i === focusIndex) return null;
+      const mean = focusVectors.reduce((sum, vector, layer) => {
+        const other = vectors[layer][i] || [];
+        return sum + cosineVectors(vector, other);
+      }, 0) / Math.max(1, focusVectors.length);
+      return { id: node.id, index: i, mean };
+    }).filter(Boolean).sort((a, b) => b.mean - a.mean);
+    const chosen = similarities.slice(0, 11);
+    const parentEntry = focus.parent ? similarities.find(item => item.id === focus.parent) : null;
+    if (parentEntry && !chosen.some(item => item.id === parentEntry.id)) chosen[chosen.length - 1] = parentEntry;
+    const coactMatrix = vectors.map((layer, layerIndex) =>
+      chosen.map(item => cosineVectors(layer[focusIndex] || [], layer[item.index] || []))
+    );
+    if (coactCanvas) {
+      drawHeatmap(coactCanvas, coactMatrix, {
+        height: 280, kind: 'sequential', from: '#0b1220', to: '#38bdf8',
+        rowLabels: layers, colLabels: chosen.map(item => item.id),
+        rowEvery: 1, colEvery: 1, hitLabel: true
+      });
+    }
+    // summary text
+    const perLayerDims = residual.map((vector, layer) =>
+      topDims.slice().sort((a, b) => Math.abs(vector[b] || 0) - Math.abs(vector[a] || 0))
+        .slice(0, 3).map(dim => 'd' + dim + '=' + fmt(vector[dim], 2)).join(' ')
+    );
+    const perBlockUnits = mlpResidual.map((vector, block) =>
+      topUnits.slice().sort((a, b) => Math.abs(vector[b] || 0) - Math.abs(vector[a] || 0))
+        .slice(0, 3).map(unit => 'u' + unit + '=' + fmt(vector[unit], 2)).join(' ')
+    );
+    const nearest = ((data.identity && data.identity.nearest) || []).map((layerNearest, layer) => {
+      const item = layerNearest[focusIndex] || {};
+      return '<b>' + h(layers[layer]) + '</b>: ' + h(item.id || '–') + ' (cos ' + fmt(item.cosine, 2) + ')';
+    }).join(' · ');
+    let parentLayers = '';
+    if (focus.parent) {
+      const parentIndex = nodes.findIndex(node => node.id === focus.parent);
+      if (parentIndex >= 0) {
+        const scores = vectors.map((layer, layerIndex) => ({
+          layer: layers[layerIndex],
+          value: cosineVectors(layer[focusIndex] || [], layer[parentIndex] || [])
+        }));
+        const top = scores.slice().sort((a, b) => b.value - a.value).slice(0, 3);
+        parentLayers = '<br><b>closest to parent</b>: ' + top.map(item => h(item.layer) + ' (' + fmt(item.value, 2) + ')').join(' · ');
+      }
+    }
+    if (summary) {
+      summary.innerHTML =
+        '<b>top residual neurons</b><br>' + perLayerDims.map((text, layer) => h(layers[layer]) + ': ' + text).join(' · ') +
+        '<br><b>top MLP units</b><br>' + perBlockUnits.map((text, block) => h(layers[block + 1]) + ': ' + text).join(' · ') +
+        '<br><b>nearest internal concept per layer</b><br>' + nearest + parentLayers;
+    }
+  }
+
+  function drawConcept() {
+    const canvas = id('atlas-concept-canvas');
+    if (!canvas || !state.data) return;
+    const data = state.data;
+    const conceptBadge = id('atlas-concept-stream');
+    if (conceptBadge) conceptBadge.textContent = 'stream: ' + (data.meta.layers[state.layer] || '—');
+    const nodes = data.nodes || [];
+    const coords = (data.concept_pca || [])[state.layer] || [];
+    if (!nodes.length || !coords.length) {
+      const ctx = canvas.getContext('2d');
+      const size = prep(canvas, 430);
+      label(size.ctx, 'no concept vectors for this data file', size.w / 2, size.h / 2, '#64748b', 12, 'center');
+      return;
+    }
+    const maxDepth = Math.max.apply(null, nodes.map(n => n.depth || 0).concat([0]));
+    const index = {};
+    nodes.forEach((node, i) => { index[node.id] = i; });
+    const points = nodes.map((node, i) => {
+      const c = coords[i] || [0, 0, 0];
+      const selected = node.id === state.focusNode;
+      return {
+        x: c[0], y: c[1], z: c[2], label: node.id,
+        color: depthColor(node.depth || 0, maxDepth), r: (selected ? 6.2 : 4.5) + Math.min(3, (node.siblings || []).length * 0.12),
+        ring: selected,
+        html: '<b>' + esc(node.id) + '</b><br>parent: ' + esc(node.parent || '—') + '<br>depth: ' + (node.depth || 0)
+      };
+    });
+    const lines = [];
+    const edgePairs = [];
+    (data.edges || []).forEach(edge => {
+      if (index[edge.source] == null || index[edge.target] == null) return;
+      const a = coords[index[edge.source]], b = coords[index[edge.target]];
+      if (!a || !b) return;
+      edgePairs.push([a, b]);
+      if (state.showEdges) lines.push({ points: [{ x: a[0], y: a[1], z: a[2] }, { x: b[0], y: b[1], z: b[2] }], color: 'rgba(148,163,184,.55)', width: 1, alpha: 0.45 });
+    });
+    if (state.showFit && edgePairs.length) {
+      const mean = [0, 0, 0];
+      edgePairs.forEach(pair => { for (let d = 0; d < 3; d++) mean[d] += (pair[1][d] - pair[0][d]) / edgePairs.length; });
+      edgePairs.forEach(pair => {
+        const a = pair[0], b = pair[1];
+        const pred = [a[0] + mean[0], a[1] + mean[1], a[2] + mean[2]];
+        lines.push({
+          points: [{ x: pred[0], y: pred[1], z: pred[2] }, { x: b[0], y: b[1], z: b[2] }],
+          color: '#fb7185', width: 1.1, alpha: 0.55, dash: [4, 4]
+        });
+      });
+    }
+    if (state.geoView === '3d') draw3D(canvas, { points, lines }, { height: 430, labels: true, labelSize: 9 });
+    else draw2D(canvas, { points, lines }, { height: 430, labels: true, labelSize: 10 });
+    updateStreamBadge();
+  }
+
+  function drawStructure() {
+    const canvas = id('atlas-struct-canvas');
+    if (!canvas || !state.data) return;
+    const nodes = state.data.nodes || [];
+    const vectors = ((state.data.concept_vectors || [])[state.layer]) || [];
+    if (!nodes.length || !vectors.length) return;
+    const matrix = vectors.map(a => vectors.map(b => {
+      let dot = 0, na = 0, nb = 0;
+      for (let i = 0; i < a.length; i++) { dot += a[i] * b[i]; na += a[i] * a[i]; nb += b[i] * b[i]; }
+      return dot / Math.sqrt((na || 1) * (nb || 1));
+    }));
+    drawHeatmap(canvas, matrix, {
+      height: 360, kind: 'sequential', from: '#0b1220', to: '#34d399',
+      rowLabels: nodes.map(n => n.id), colLabels: nodes.map(n => n.id),
+      rowEvery: 2, colEvery: 3, hitLabel: true
+    });
+  }
+
+  function updateStreamBadge() {
+    if (!state.data) return;
+    const layers = state.data.meta.layers || [];
+    const text = 'stream: ' + (layers[state.layer] || '—') + ' · ' + (state.layer + 1) + '/' + layers.length;
+    const badge = id('atlas-stream-badge');
+    if (badge) badge.textContent = text;
+    const badge2 = id('atlas-obj-stream');
+    if (badge2) badge2.textContent = text;
+  }
+
+  function fingerprintSVG(vector) {
+    if (!vector || !vector.length) return '<span class="muted">no vector</span>';
+    const max = Math.max.apply(null, vector.map(value => Math.abs(value)).concat([1e-9]));
+    const w = 170, h = 20, step = w / vector.length;
+    let rects = '';
+    vector.forEach((value, i) => {
+      const t = value / max;
+      const color = t >= 0 ? mix('#0b1220', '#fb7185', Math.min(1, t)) : mix('#0b1220', '#38bdf8', Math.min(1, -t));
+      rects += '<rect x="' + (i * step).toFixed(2) + '" y="0" width="' + (step + 0.35).toFixed(2) + '" height="' + h + '" fill="' + color + '"/>';
+    });
+    return '<svg class="atlas-fingerprint" viewBox="0 0 ' + w + ' ' + h + '" preserveAspectRatio="none">' + rects + '</svg>';
+  }
+
+  function renderObjects() {
+    const el = id('atlas-pane-objects');
+    if (!el) return;
+    if (!state.data) { el.innerHTML = '<div class="atlas-empty">Analyze a snapshot first.</div>'; return; }
+    const data = state.data;
+    const identity = data.identity;
+    const nodes = data.nodes || [];
+    if (!identity || !nodes.length) {
+      el.innerHTML = '<div class="atlas-empty">This data file has no ontology sidecar, so there are no real objects to map.</div>';
+      return;
+    }
+    const layers = data.meta.layers;
+    const layerOptions = layers.map((name, i) => '<option value="' + i + '"' + (i === state.layer ? ' selected' : '') + '>' + h(name) + '</option>').join('');
+    const selfRate = (identity.self_rate[state.layer] || 0) * 100;
+    const parentRate = (identity.parent_rate[state.layer] || 0) * 100;
+    const align = identity.token_alignment[state.layer];
+    const closest = identity.closest_pair[state.layer] || {};
+    const probe = (data.metrics[state.layer] || {}).parent_accuracy;
+    const summary = [
+      ['objects recovered', selfRate.toFixed(0) + '%', 'top-1 decoded token = the real object'],
+      ['parent recovered', parentRate.toFixed(0) + '%', 'top-1 decoded token = its parent'],
+      ['min pair cosine', identity.min_pair_cosine[state.layer] == null ? '–' : identity.min_pair_cosine[state.layer].toFixed(3), closest.a ? 'closest: ' + closest.a + ' / ' + closest.b : ''],
+      ['token alignment', align == null ? '–' : align.toFixed(3), 'cos(h, embedding of the object word)'],
+      ['parent probe', probe == null ? '–' : (probe * 100).toFixed(0) + '%', 'linear read-out at this stream']
+    ].map(item => '<div class="atlas-metric"><div class="k">' + h(item[0]) + '</div><div class="v">' + h(item[1]) + '</div><div class="s">' + h(item[2]) + '</div></div>').join('');
+    el.innerHTML =
+      '<div class="atlas-card wide"><h3>Objects ↔ internal states</h3>' +
+        '<div class="atlas-caption">The situs graph is layer-free. This pane asks the sharper question: <b>at this stream, can each real object be found again as a distinct internal object?</b> A green badge means the internal concept decodes to the same word. The fingerprint is the raw residual vector; hovering a row and clicking it highlights the object in the map. Self-decode is necessary but not sufficient: even a random model preserves the input token, so read it together with the parent probe, nearest-other structure and steering.</div>' +
+        '<div class="atlas-controls"><label>stream <select id="atlas-obj-layer">' + layerOptions + '</select></label><span class="atlas-badge" id="atlas-obj-stream">stream: —</span></div>' +
+        '<div class="atlas-metrics">' + summary + '</div>' +
+      '</div>' +
+      '<div class="atlas-grid two">' +
+        '<div class="atlas-card"><h3>Identity across streams</h3>' +
+          '<div class="atlas-caption">Where does the 1:1 object survive? Green is self-decode (the internal concept still decodes to its own word), violet is parent-decode, amber is the linear parent probe.</div>' +
+          '<canvas id="atlas-identity-canvas" class="atlas-canvas" style="height:300px"></canvas>' +
+          '<div class="atlas-legend"><span><i style="background:#34d399"></i>self-decode</span><span><i style="background:#a78bfa"></i>parent-decode</span><span><i style="background:#fbbf24"></i>parent probe</span></div>' +
+          '<div class="atlas-equation">' + math('\\mathrm{self}_l=\\frac{1}{|V|}\\sum_{v\\in V}\\mathbf{1}[\\mathrm{top1}(W_U\\,\\mathrm{LN}_f(h_l(v)))=v]', true) + '</div>' +
+        '</div>' +
+        '<div class="atlas-card"><h3>Internal map at selected stream</h3>' +
+          '<div class="atlas-caption">Concept PCA at the selected stream. Click a table row to ring the corresponding internal object.</div>' +
+          '<canvas id="atlas-objects-canvas" class="atlas-canvas" style="height:300px"></canvas>' +
+          '<div id="atlas-object-detail" class="atlas-human" style="margin-top:8px"></div>' +
+        '</div>' +
+      '</div>' +
+      '<div class="atlas-card wide"><h3>1:1 correspondence table</h3>' +
+        '<div class="atlas-caption">Each row is one real object. <b>fingerprint</b> = raw concept vector (blue negative, rose positive). <b>decodes to</b> = top <i>word</i> token from the final unembedding. <b>nearest other</b> = the closest other concept — a direct measure of how distinct the internal objects are.</div>' +
+        '<div style="overflow:auto"><table class="atlas-table"><thead><tr><th>real object</th><th>parent</th><th>internal fingerprint</th><th>decodes to</th><th>self?</th><th>embed cos</th><th>nearest other</th><th>cos</th></tr></thead><tbody id="atlas-object-rows"></tbody></table></div>' +
+      '</div>';
+    const layerSel = id('atlas-obj-layer');
+    if (layerSel) layerSel.addEventListener('change', () => {
+      state.layer = Number(layerSel.value);
+      updateStreamBadge();
+      renderObjects();
+    });
+    if (!state.focusNode || !nodes.some(node => node.id === state.focusNode)) {
+      state.focusNode = nodes.some(node => node.id === 'cat') ? 'cat' : nodes[0].id;
+    }
+    drawIdentity();
+    drawObjectMap();
+    drawObjectRows();
+    updateStreamBadge();
+    renderMathIn(el);
+  }
+
+  function drawIdentity() {
+    const canvas = id('atlas-identity-canvas');
+    if (!canvas || !state.data || !state.data.identity) return;
+    const identity = state.data.identity;
+    const metrics = state.data.metrics || [];
+    const series = [
+      { color: '#34d399', width: 2.2, points: identity.self_rate.map((v, i) => [i, v || 0]) },
+      { color: '#a78bfa', width: 2.0, points: identity.parent_rate.map((v, i) => [i, v || 0]) },
+      { color: '#fbbf24', width: 1.6, alpha: 0.8, points: metrics.map((m, i) => [i, m.parent_accuracy == null ? 0 : m.parent_accuracy]) }
+    ];
+    drawLineChart(canvas, series, { height: 300, xMin: 0, xMax: Math.max(1, identity.self_rate.length - 1), yMin: 0, yMax: 1, xlabel: 'stream', ylabel: 'rate' });
+  }
+
+  function drawObjectMap() {
+    const canvas = id('atlas-objects-canvas');
+    if (!canvas || !state.data) return;
+    const data = state.data;
+    const nodes = data.nodes || [];
+    const coords = (data.concept_pca || [])[state.layer] || [];
+    if (!nodes.length || !coords.length) return;
+    const maxDepth = Math.max.apply(null, nodes.map(n => n.depth || 0).concat([0]));
+    const points = nodes.map((node, i) => ({
+      x: coords[i][0], y: coords[i][1], z: coords[i][2], label: node.id,
+      color: depthColor(node.depth || 0, maxDepth), r: node.id === state.focusNode ? 6 : 4.2,
+      ring: node.id === state.focusNode,
+      html: '<b>' + h(node.id) + '</b><br>parent: ' + h(node.parent || '—') + '<br>stream: ' + h(data.meta.layers[state.layer])
+    }));
+    const index = {};
+    nodes.forEach((node, i) => { index[node.id] = i; });
+    const lines = [];
+    (data.edges || []).forEach(edge => {
+      if (index[edge.source] == null || index[edge.target] == null) return;
+      const a = coords[index[edge.source]], b = coords[index[edge.target]];
+      if (!a || !b) return;
+      lines.push({ points: [{ x: a[0], y: a[1], z: a[2] }, { x: b[0], y: b[1], z: b[2] }], color: 'rgba(148,163,184,.4)', width: 1, alpha: 0.35 });
+    });
+    draw2D(canvas, { points, lines }, { height: 300, labels: true, labelSize: 9 });
+  }
+
+  function drawObjectRows() {
+    const tbody = id('atlas-object-rows');
+    if (!tbody || !state.data || !state.data.identity) return;
+    const data = state.data;
+    const nodes = data.nodes || [];
+    const identity = data.identity;
+    const vectors = (data.concept_vectors || [])[state.layer] || [];
+    const decode = (identity.decode || [])[state.layer] || [];
+    const nearest = (identity.nearest || [])[state.layer] || [];
+    const rows = nodes.map((node, i) => {
+      const top = (decode[i] || [])[0];
+      const self = top && top.token === node.id;
+      const near = nearest[i] || {};
+      const tokenVector = (data.token_vectors || [])[i];
+      const conceptVector = vectors[i] || [];
+      let embedCos = null;
+      if (tokenVector && conceptVector.length === tokenVector.length) {
+        let dot = 0, na = 0, nb = 0;
+        for (let d = 0; d < conceptVector.length; d++) {
+          dot += conceptVector[d] * tokenVector[d];
+          na += conceptVector[d] * conceptVector[d];
+          nb += tokenVector[d] * tokenVector[d];
+        }
+        embedCos = dot / Math.sqrt((na || 1) * (nb || 1));
+      }
+      return '<tr class="atlas-object-row' + (node.id === state.focusNode ? ' selected' : '') + '" data-node="' + attr(node.id) + '">' +
+        '<td><b>' + h(node.id) + '</b><br><span class="muted">depth ' + (node.depth || 0) + '</span></td>' +
+        '<td>' + h(node.parent || '—') + '</td>' +
+        '<td style="min-width:140px">' + fingerprintSVG(vectors[i]) + '</td>' +
+        '<td>' + (top ? '<span class="atlas-badge' + (self ? ' self' : ' other') + '">' + h(top.token) + '</span> <span class="muted">' + fmt(top.p, 2) + '</span>' : '–') + '</td>' +
+        '<td>' + (self ? '<span class="badge ok">yes</span>' : '<span class="badge bad">no</span>') + '</td>' +
+        '<td class="num">' + (embedCos == null ? '–' : fmt(embedCos, 3)) + '</td>' +
+        '<td>' + h(near.id || '–') + '</td>' +
+        '<td class="num">' + (near.cosine == null ? '–' : fmt(near.cosine, 3)) + '</td>' +
+        '</tr>';
+    }).join('');
+    tbody.innerHTML = rows;
+    tbody.querySelectorAll('.atlas-object-row').forEach(row => {
+      row.addEventListener('click', () => {
+        state.focusNode = row.getAttribute('data-node');
+        tbody.querySelectorAll('.atlas-object-row').forEach(other => other.classList.toggle('selected', other === row));
+        drawObjectMap();
+        drawObjectDetail();
+      });
+    });
+    drawObjectDetail();
+  }
+
+  function drawObjectDetail() {
+    const el = id('atlas-object-detail');
+    if (!el || !state.data || !state.data.identity) return;
+    const data = state.data;
+    const nodes = data.nodes || [];
+    const node = nodes.find(item => item.id === state.focusNode) || nodes[0];
+    if (!node) return;
+    const index = nodes.indexOf(node);
+    const vectors = (data.concept_vectors || [])[state.layer] || [];
+    const vector = vectors[index] || [];
+    const ranked = vector.map((value, dim) => ({ dim, value })).sort((a, b) => Math.abs(b.value) - Math.abs(a.value)).slice(0, 6);
+    const decodeAll = (data.identity.decode || []).map((layerRows, layer) =>
+      '<li>' + h(data.meta.layers[layer]) + ': ' + ((layerRows[index] || []).slice(0, 3).map(item => '<span class="atlas-badge">' + h(item.token) + '</span> ' + fmt(item.p, 2)).join(' · ') || '–') + '</li>'
+    ).join('');
+    el.innerHTML = '<b>' + h(node.id) + '</b> · parent ' + h(node.parent || '—') + '<br>' +
+      '<span class="muted">top dimensions at ' + h(data.meta.layers[state.layer]) + ':</span> ' +
+      ranked.map(item => 'd' + item.dim + '=' + fmt(item.value, 2)).join(', ') +
+      '<br><span class="muted">decodes to, per stream:</span><ul style="margin:4px 0 0;padding-left:16px;line-height:1.7">' + decodeAll + '</ul>';
+  }
+
+  function vectorNorm(vector) {
+    return Math.sqrt((vector || []).reduce((sum, value) => sum + value * value, 0));
+  }
+
+  function renderWorldModel() {
+    const el = id('atlas-pane-world');
+    if (!el) return;
+    if (!state.data) { el.innerHTML = '<div class="atlas-empty">Analyze a snapshot first.</div>'; return; }
+    const data = state.data;
+    const wm = data.world_model;
+    const causal = data.causal;
+    if (!wm || !causal) {
+      el.innerHTML = '<div class="atlas-empty">This data file has no ontology sidecar, so graph-vs-representation and causal panels are unavailable. Residual trajectories, attention and FFN still work.</div>';
+      return;
+    }
+    const layers = data.meta.layers;
+    const layerOptions = layers.map((name, i) => '<option value="' + i + '"' + (i === state.layer ? ' selected' : '') + '>' + h(name) + '</option>').join('');
+    const promptOptions = data.prompts.map((p, i) => '<option value="' + i + '"' + (i === state.prompt ? ' selected' : '') + '>' + h(p.text) + '</option>').join('');
+    const currentMargins = wm.margins[state.layer] || {};
+    const rankNow = wm.effective_rank[state.layer];
+    const bestRelated = Math.max.apply(null, wm.precision_related[state.layer] || [0]);
+    el.innerHTML =
+      '<div class="atlas-card wide"><h3>Internal neighborhoods ↔ ontology</h3>' +
+        '<div class="atlas-caption">Grey edges are the real is-a graph. Coloured edges are the <b>three nearest internal concepts</b>. Green means the internal neighbour is a parent, child or sibling; rose means it is semantically far in the graph. A coherent world model should make green edges dominate.</div>' +
+        '<div class="atlas-controls"><label>stream <select id="atlas-world-layer">' + layerOptions + '</select></label><span class="atlas-badge" id="atlas-world-badge">stream: —</span></div>' +
+        '<canvas id="atlas-neighbor-canvas" class="atlas-canvas" style="height:440px"></canvas>' +
+        '<div class="atlas-legend"><span><i style="background:#64748b"></i>ontology is-a</span><span><i style="background:#34d399"></i>internal NN · graph-related</span><span><i style="background:#fb7185"></i>internal NN · graph-far</span></div>' +
+        '<div class="atlas-equation">' + math('N_k(v)=\\mathrm{kNN}_k(h_l(v)),\\qquad \\mathrm{precision@}k=\\frac{1}{|V|}\\sum_{v}\\frac{|\\{u\\in N_k(v): d_G(u,v)\\le 2\\}|}{k}', true) + '</div>' +
+      '</div>' +
+      '<div class="atlas-card wide"><h3>Counterfactual relation matrix</h3>' +
+        '<div class="atlas-caption">Read the model as a relation table: each cell is <b>p(target | “subject is a/an”)</b> at the last position. Rows are subjects, columns are target concepts. Bright cells are the is-a relations the model has internalised. This is the closest thing to a directly readable world model.</div>' +
+        '<canvas id="atlas-relation-canvas" class="atlas-canvas heat" style="height:360px"></canvas>' +
+        '<div class="atlas-equation">' + math('M_{s,t}=p(t\\mid \\text{“}s\\text{ is a”})=\\mathrm{softmax}(W_U\\,\\mathrm{LN}_f(H_L[-1]))[t]', true) + '</div>' +
+      '</div>' +
+      '<div class="atlas-grid two">' +
+        '<div class="atlas-card"><h3>Graph agreement</h3>' +
+          '<div class="atlas-caption">Precision@k of internal nearest neighbours against the graph: green counts parent/child/sibling, amber counts exact parent/child edges. Low values mean the internal geometry is not yet a graph homomorphism.</div>' +
+          '<canvas id="atlas-precision-canvas" class="atlas-canvas" style="height:280px"></canvas>' +
+          '<div class="atlas-legend"><span><i style="background:#34d399"></i>related (distance ≤ 2)</span><span><i style="background:#fbbf24"></i>exact edge</span></div>' +
+        '</div>' +
+        '<div class="atlas-card"><h3>Graph margins at this stream</h3>' +
+          '<div class="atlas-caption">Mean cosine similarity for graph edges, siblings and unrelated pairs. A good world model orders them edge &gt; sibling &gt; unrelated.</div>' +
+          '<canvas id="atlas-margin-canvas" class="atlas-canvas" style="height:280px"></canvas>' +
+          '<div class="atlas-equation">' + math('\\Delta_{\\mathrm{edge}}=\\mathbb{E}[\\cos(h(u),h(v))\\mid d_G=1]-\\mathbb{E}[\\cos\\mid d_G\\ge 3]', true) + '</div>' +
+        '</div>' +
+      '</div>' +
+      '<div class="atlas-grid two">' +
+        '<div class="atlas-card"><h3>Causal ablation · layers</h3>' +
+          '<div class="atlas-caption">Prompt <b>' + h(causal.prompt) + '</b>, target <b>' + h(causal.target) + '</b> (baseline p = ' + fmt(causal.p_base, 3) + '). Each point zero-ablates the last-position residual at that stream and measures the drop in p(target). Larger positive values = more causally necessary.</div>' +
+          '<canvas id="atlas-causal-layer-canvas" class="atlas-canvas" style="height:260px"></canvas>' +
+          '<div class="atlas-equation">' + math('\\Delta_l=p(\\mathrm{target})-p(\\mathrm{target}\\mid H_l[-1]\\leftarrow 0)', true) + '</div>' +
+        '</div>' +
+        '<div class="atlas-card"><h3>Causal ablation · heads</h3>' +
+          '<div class="atlas-caption">Zero-ablate one attention head at the last position and measure the same p(target) drop. Rows are blocks, columns are heads.</div>' +
+          '<canvas id="atlas-causal-head-canvas" class="atlas-canvas heat" style="height:260px"></canvas>' +
+        '</div>' +
+      '</div>' +
+      '<div class="atlas-grid two">' +
+        '<div class="atlas-card"><h3>Effective rank &amp; intrinsic dimension</h3>' +
+          '<div class="atlas-caption">Effective rank counts the independent directions in the concept matrix; TwoNN estimates the local manifold dimension. Together they say how compressed the world model is.</div>' +
+          '<canvas id="atlas-rank-canvas" class="atlas-canvas" style="height:240px"></canvas>' +
+          '<canvas id="atlas-intrinsic-canvas" class="atlas-canvas" style="height:220px;margin-top:8px"></canvas>' +
+          '<div class="atlas-equation">' + math('R_{\\mathrm{eff}}=\\exp\\left(-\\sum_i p_i\\log p_i\\right),\\quad d_{\\mathrm{TwoNN}}=\\frac{N-1}{\\sum_i\\log(\\mu_i)}', true) + '</div>' +
+        '</div>' +
+        '<div class="atlas-card"><h3>Representation vs graph distance</h3>' +
+          '<div class="atlas-caption">Every pair of concepts: x = shortest-path distance in the ontology, y = cosine similarity of their internal vectors. A learned world model should show a downward trend.</div>' +
+          '<canvas id="atlas-rsa-canvas" class="atlas-canvas" style="height:300px"></canvas>' +
+          '<div class="atlas-legend"><span><i style="background:#34d399"></i>distance 1</span><span><i style="background:#38bdf8"></i>distance 2</span><span><i style="background:#fb7185"></i>distance ≥ 3</span></div>' +
+        '</div>' +
+      '</div>' +
+      '<div class="atlas-grid two">' +
+        '<div class="atlas-card"><h3>Procrustes alignment</h3>' +
+          '<div class="atlas-caption">How close is the concept geometry to the final stream (blue) and to a spectral embedding of the ontology graph (violet)? Orthogonal Procrustes similarity is 1 when the two point clouds are the same up to rotation and scale.</div>' +
+          '<canvas id="atlas-procrustes-canvas" class="atlas-canvas" style="height:280px"></canvas>' +
+          '<div class="atlas-legend"><span><i style="background:#38bdf8"></i>to final stream</span><span><i style="background:#a78bfa"></i>to graph spectrum</span></div>' +
+          '<div class="atlas-equation">' + math('\\mathrm{Proc}(X,Y)=\\frac{\\sum_i\\sigma_i(X_c^\\top Y_c)}{\\|X_c\\|_F\\,\\|Y_c\\|_F}', true) + '</div>' +
+        '</div>' +
+        '<div class="atlas-card"><h3>Reading the world-model lab</h3>' +
+          '<div class="atlas-human" id="atlas-world-reading">A green internal-neighbour graph, high precision@k, positive graph margins, a strong causal effect and a Procrustes score rising toward the final stream are the signature of a linearly readable world model. If the graph spectrum score stays near zero, the ontology is not yet represented as graph geometry — only as a bag of token identities.</div>' +
+          '<div class="atlas-note warn" style="margin-top:12px">Everything here is measured on the current checkpoint. A random model can have high self-decode because the residual stream preserves the token; the graph-aware panels are the ones that test learned structure.</div>' +
+        '</div>' +
+      '</div>' +
+      '<div class="atlas-card wide"><h3>Residual write decomposition</h3>' +
+        '<div class="atlas-caption">For one token, the attention and MLP writes into the residual stream at every block. This shows <b>where</b> the state is changed, not just what the final state is.</div>' +
+        '<div class="atlas-controls"><label>sentence <select id="atlas-writes-prompt">' + promptOptions + '</select></label><label>token <select id="atlas-writes-token"></select></label></div>' +
+        '<canvas id="atlas-writes-canvas" class="atlas-canvas" style="height:300px"></canvas>' +
+        '<div class="atlas-legend"><span><i style="background:#38bdf8"></i>attention write ‖·‖</span><span><i style="background:#a78bfa"></i>MLP write ‖·‖</span></div>' +
+        '<div class="atlas-equation">' + math('H_{l+1}=H_l+\\mathrm{Attn}_l(H_l)+\\mathrm{MLP}_l(H_l)', true) + '</div>' +
+      '</div>';
+    const layerSel = id('atlas-world-layer');
+    if (layerSel) layerSel.addEventListener('change', () => {
+      state.layer = Number(layerSel.value);
+      updateStreamBadge();
+      renderWorldModel();
+    });
+    const promptSel = id('atlas-writes-prompt');
+    const tokenSel = id('atlas-writes-token');
+    function fillTokens() {
+      if (!tokenSel) return;
+      const prompt = data.prompts[state.prompt] || data.prompts[0];
+      if (!prompt) return;
+      const maxToken = prompt.labels.length - 1;
+      if (state.writeToken < 0 || state.writeToken > maxToken) state.writeToken = maxToken;
+      tokenSel.innerHTML = prompt.labels.map((label, i) =>
+        '<option value="' + i + '"' + (i === state.writeToken ? ' selected' : '') + '>' + i + ' · ' + h(shortToken(label)) + '</option>'
+      ).join('');
+    }
+    if (promptSel) promptSel.addEventListener('change', () => {
+      state.prompt = Number(promptSel.value);
+      fillTokens();
+      drawWrites();
+    });
+    if (tokenSel) tokenSel.addEventListener('change', () => {
+      state.writeToken = Number(tokenSel.value);
+      drawWrites();
+    });
+    fillTokens();
+    drawNeighborGraph();
+    drawRelationMatrix();
+    drawPrecision();
+    drawMargins();
+    drawCausalLayer();
+    drawCausalHeads();
+    drawRank();
+    drawIntrinsic();
+    drawRsa();
+    drawProcrustes();
+    drawWrites();
+    updateStreamBadge();
+    renderMathIn(el);
+  }
+
+  function drawNeighborGraph() {
+    const canvas = id('atlas-neighbor-canvas');
+    if (!canvas || !state.data || !state.data.world_model) return;
+    const data = state.data;
+    const nodes = data.nodes || [];
+    const coords = (data.concept_pca || [])[state.layer] || [];
+    if (!nodes.length || !coords.length) return;
+    const index = {};
+    nodes.forEach((node, i) => { index[node.id] = i; });
+    const maxDepth = Math.max.apply(null, nodes.map(n => n.depth || 0).concat([0]));
+    const lines = [];
+    (data.edges || []).forEach(edge => {
+      if (index[edge.source] == null || index[edge.target] == null) return;
+      const a = coords[index[edge.source]], b = coords[index[edge.target]];
+      if (!a || !b) return;
+      lines.push({ points: [{ x: a[0], y: a[1], z: a[2] }, { x: b[0], y: b[1], z: b[2] }], color: 'rgba(100,116,139,.55)', width: 1.4, alpha: 0.45 });
+    });
+    const seen = new Set();
+    (state.data.world_model.nn_edges[state.layer] || []).forEach(edge => {
+      const aIndex = index[edge.source], bIndex = index[edge.target];
+      if (aIndex == null || bIndex == null) return;
+      const key = aIndex < bIndex ? aIndex + ':' + bIndex : bIndex + ':' + aIndex;
+      if (seen.has(key)) return;
+      seen.add(key);
+      const a = coords[aIndex], b = coords[bIndex];
+      if (!a || !b) return;
+      const related = edge.distance >= 1 && edge.distance <= 2;
+      lines.push({
+        points: [{ x: a[0], y: a[1], z: a[2] }, { x: b[0], y: b[1], z: b[2] }],
+        color: related ? '#34d399' : '#fb7185', width: 1.3, alpha: related ? 0.65 : 0.5, dash: related ? null : [4, 4]
+      });
+    });
+    const points = nodes.map((node, i) => ({
+      x: coords[i][0], y: coords[i][1], z: coords[i][2], label: node.id,
+      color: depthColor(node.depth || 0, maxDepth), r: 4.2,
+      html: '<b>' + h(node.id) + '</b><br>parent: ' + h(node.parent || '—') + '<br>stream: ' + h(data.meta.layers[state.layer])
+    }));
+    draw2D(canvas, { points, lines }, { height: 440, labels: true, labelSize: 9 });
+  }
+
+  function drawRelationMatrix() {
+    const canvas = id('atlas-relation-canvas');
+    if (!canvas || !state.data || !state.data.relation_matrix) return;
+    const rm = state.data.relation_matrix;
+    drawHeatmap(canvas, rm.probabilities, {
+      height: 360, kind: 'sequential', from: '#0b1220', to: '#fbbf24',
+      rowLabels: rm.subjects, colLabels: rm.targets, rowEvery: 1, colEvery: 1, hitLabel: true
+    });
+  }
+
+  function drawIntrinsic() {
+    const canvas = id('atlas-intrinsic-canvas');
+    if (!canvas || !state.data || !state.data.deep) return;
+    const values = state.data.deep.intrinsic_dimension || [];
+    const series = [{ color: '#a78bfa', width: 2.2, points: values.map((value, i) => [i, value == null ? 0 : value]) }];
+    drawLineChart(canvas, series, { height: 220, xMin: 0, xMax: Math.max(1, values.length - 1), yMin: 0, xlabel: 'stream index', ylabel: 'TwoNN dimension' });
+  }
+
+  function drawProcrustes() {
+    const canvas = id('atlas-procrustes-canvas');
+    if (!canvas || !state.data || !state.data.deep) return;
+    const deep = state.data.deep;
+    const series = [
+      { color: '#38bdf8', width: 2.2, points: (deep.procrustes_to_final || []).map((value, i) => [i, value == null ? 0 : value]) },
+      { color: '#a78bfa', width: 2.2, points: (deep.graph_procrustes || []).map((value, i) => [i, value == null ? 0 : value]) }
+    ];
+    drawLineChart(canvas, series, { height: 280, xMin: 0, xMax: Math.max(1, series[0].points.length - 1), yMin: 0, yMax: 1, xlabel: 'stream index', ylabel: 'Procrustes similarity' });
+    const reading = id('atlas-world-reading');
+    if (reading) {
+      const graphScores = deep.graph_procrustes || [];
+      const bestGraph = Math.max.apply(null, graphScores.concat([0]));
+      const bestLayer = graphScores.indexOf(bestGraph);
+      const intrinsic = deep.intrinsic_dimension || [];
+      const finalIntrinsic = intrinsic.length ? intrinsic[intrinsic.length - 1] : null;
+      reading.innerHTML =
+        '<b>Current snapshot, read aloud:</b> the graph-spectrum Procrustes peaks at <b>' +
+        h((state.data.meta.layers || [])[bestLayer] || '–') + '</b> with <b>' + fmt(bestGraph, 3) + '</b>; ' +
+        'the final-stream Procrustes is <b>' + fmt((deep.procrustes_to_final || [])[deep.procrustes_to_final.length - 1], 3) + '</b>; ' +
+        'the effective rank is <b>' + fmt((state.data.world_model.effective_rank || [])[state.layer], 2) + '</b> and the final TwoNN dimension is <b>' + fmt(finalIntrinsic, 2) + '</b>. ' +
+        'A graph-spectrum score near 0 means the model has not turned the ontology into graph-like geometry yet; a score near 1 means the graph can be recovered up to rotation and scale.';
+    }
+  }
+
+  function drawPrecision() {
+    const canvas = id('atlas-precision-canvas');
+    if (!canvas || !state.data || !state.data.world_model) return;
+    const wm = state.data.world_model;
+    const related = wm.precision_related[state.layer] || [];
+    const exact = wm.precision_edge[state.layer] || [];
+    const series = [
+      { color: '#34d399', width: 2.2, points: related.map((value, i) => [i + 1, value || 0]) },
+      { color: '#fbbf24', width: 1.6, points: exact.map((value, i) => [i + 1, value || 0]) }
+    ];
+    drawLineChart(canvas, series, { height: 280, xMin: 1, xMax: related.length, yMin: 0, yMax: 1, xlabel: 'k', ylabel: 'precision@k' });
+  }
+
+  function drawMargins() {
+    const canvas = id('atlas-margin-canvas');
+    if (!canvas || !state.data || !state.data.world_model) return;
+    const margin = state.data.world_model.margins[state.layer] || {};
+    drawSignedBars(canvas, ['edge', 'sibling', 'unrelated'],
+      [margin.edge, margin.sibling, margin.unrelated],
+      { height: 280, colors: ['#34d399', '#38bdf8', '#fb7185'] });
+  }
+
+  function drawCausalLayer() {
+    const canvas = id('atlas-causal-layer-canvas');
+    if (!canvas || !state.data || !state.data.causal) return;
+    const effects = state.data.causal.layer_effects || [];
+    drawSignedBars(canvas, effects.map(item => item.layer),
+      effects.map(item => item.delta == null ? 0 : item.delta),
+      { height: 260, colors: ['#38bdf8', '#a78bfa', '#fb7185', '#fbbf24', '#34d399'] });
+  }
+
+  function drawCausalHeads() {
+    const canvas = id('atlas-causal-head-canvas');
+    if (!canvas || !state.data || !state.data.causal) return;
+    const matrix = state.data.causal.head_effects || [];
+    const labels = (state.data.meta.layers || []).slice(1);
+    drawHeatmap(canvas, matrix, {
+      height: 260, kind: 'diverging',
+      rowLabels: labels, colLabels: Array.from({ length: matrix[0] ? matrix[0].length : 0 }, (_, i) => 'h' + i),
+      rowEvery: 1, colEvery: 1, hitLabel: true
+    });
+  }
+
+  function drawRank() {
+    const canvas = id('atlas-rank-canvas');
+    if (!canvas || !state.data || !state.data.world_model) return;
+    const values = state.data.world_model.effective_rank || [];
+    const series = [{ color: '#34d399', width: 2.2, points: values.map((value, i) => [i, value == null ? 0 : value]) }];
+    drawLineChart(canvas, series, { height: 260, xMin: 0, xMax: Math.max(1, values.length - 1), yMin: 0, xlabel: 'stream index', ylabel: 'effective rank' });
+  }
+
+  function drawRsa() {
+    const canvas = id('atlas-rsa-canvas');
+    if (!canvas || !state.data || !state.data.world_model) return;
+    const data = state.data;
+    const vectors = (data.concept_vectors || [])[state.layer] || [];
+    const distances = data.world_model.graph_distance || [];
+    if (!vectors.length || !distances.length) return;
+    const points = [];
+    for (let i = 0; i < vectors.length; i++) {
+      const a = vectors[i];
+      const na = vectorNorm(a) || 1;
+      for (let j = i + 1; j < vectors.length; j++) {
+        const b = vectors[j];
+        const nb = vectorNorm(b) || 1;
+        let dot = 0;
+        for (let d = 0; d < a.length; d++) dot += a[d] * b[d];
+        const cosine = dot / (na * nb);
+        const distance = distances[i][j];
+        if (distance < 0) continue;
+        const jitter = (Math.sin(i * 12.9898 + j * 78.233) * 0.16);
+        const color = distance === 1 ? '#34d399' : distance === 2 ? '#38bdf8' : '#fb7185';
+        points.push({
+          x: distance + jitter, y: cosine, color: color, r: 2.6, alpha: 0.6,
+          html: '<b>' + h(data.nodes[i].id) + '</b> ↔ <b>' + h(data.nodes[j].id) + '</b><br>distance ' + distance + ' · cosine ' + fmt(cosine, 3)
+        });
+      }
+    }
+    draw2D(canvas, { points, lines: [] }, { height: 260, labels: false });
+  }
+
+  function drawWrites() {
+    const canvas = id('atlas-writes-canvas');
+    if (!canvas || !state.data) return;
+    const data = state.data;
+    const prompt = data.prompts[state.prompt] || data.prompts[0];
+    if (!prompt) return;
+    const tokenIndex = clamp(state.writeToken < 0 ? prompt.labels.length - 1 : state.writeToken, 0, prompt.labels.length - 1);
+    const blocks = (prompt.attn_out || []).length;
+    const attnValues = [];
+    const mlpValues = [];
+    for (let layer = 0; layer < blocks; layer++) {
+      attnValues.push(vectorNorm(prompt.attn_out[layer][tokenIndex]));
+      mlpValues.push(vectorNorm(prompt.mlp_out[layer][tokenIndex]));
+    }
+    const labels = Array.from({ length: blocks }, (_, i) => 'block ' + (i + 1));
+    drawGroupedBars(canvas, labels, [
+      { color: '#38bdf8', values: attnValues },
+      { color: '#a78bfa', values: mlpValues }
+    ], { height: 300 });
+  }
+
+  function graphSVGModel(nodes, trueEdges, modelEdges) {
+    if (!nodes || !nodes.length) return '<div class="atlas-empty">No ontology graph.</div>';
+    const byDepth = {};
+    nodes.forEach(node => { const d = node.depth || 0; (byDepth[d] = byDepth[d] || []).push(node); });
+    const depths = Object.keys(byDepth).map(Number).sort((a, b) => a - b);
+    const maxDepth = Math.max.apply(null, depths.concat([0]));
+    const maxCount = Math.max.apply(null, depths.map(d => byDepth[d].length).concat([1]));
+    const colW = 96, rowH = 86;
+    const W = Math.max(720, maxCount * colW + 130);
+    const H = (maxDepth + 1) * rowH + 34;
+    const pos = {};
+    depths.forEach(d => {
+      const list = byDepth[d].slice().sort((a, b) => a.id.localeCompare(b.id));
+      list.forEach((node, i) => {
+        pos[node.id] = { x: W / 2 + (i - (list.length - 1) / 2) * colW, y: 30 + d * rowH };
+      });
+    });
+    const parts = ['<svg viewBox="0 0 ' + W + ' ' + H + '" role="img" style="width:' + W + 'px;height:' + H + 'px">'];
+    (trueEdges || []).forEach(edge => {
+      const a = pos[edge.source], b = pos[edge.target];
+      if (!a || !b) return;
+      parts.push('<path d="M' + a.x + ' ' + a.y + ' C' + a.x + ' ' + (a.y - 32) + ' ' + b.x + ' ' + (b.y + 32) + ' ' + b.x + ' ' + b.y + '" fill="none" stroke="rgba(100,116,139,.38)" stroke-width="1.1"/>');
+    });
+    (modelEdges || []).forEach(edge => {
+      const a = pos[edge.source], b = pos[edge.target];
+      if (!a || !b) return;
+      const color = edge.correct ? '#34d399' : '#fb7185';
+      parts.push('<path d="M' + a.x + ' ' + a.y + ' C' + a.x + ' ' + (a.y - 38) + ' ' + b.x + ' ' + (b.y + 38) + ' ' + b.x + ' ' + b.y + '" fill="none" stroke="' + color + '" stroke-width="1.6" stroke-dasharray="' + (edge.correct ? '0' : '5 4') + '" opacity="0.8"/>');
+    });
+    nodes.forEach(node => {
+      const p = pos[node.id];
+      if (!p) return;
+      const color = depthColor(node.depth || 0, maxDepth);
+      const r = 5.5;
+      parts.push('<g class="atlas-node" data-node="' + attr(node.id) + '"><title>' + h(node.id + (node.parent ? ' → ' + node.parent : '')) + '</title>' +
+        '<circle cx="' + p.x + '" cy="' + p.y + '" r="14" fill="transparent" pointer-events="all"/>' +
+        (node.id === state.focusNode ? '<circle cx="' + p.x + '" cy="' + p.y + '" r="' + (r + 4) + '" fill="none" stroke="#fbbf24" stroke-width="1.5"/>' : '') +
+        '<circle cx="' + p.x + '" cy="' + p.y + '" r="' + r + '" fill="' + color + '" stroke="#020617" stroke-width="1.4"/>' +
+        '<text x="' + p.x + '" y="' + (p.y + r + 12) + '" text-anchor="middle" font-size="9.5" fill="#cbd5e1">' + h(node.id) + '</text></g>');
+    });
+    parts.push('</svg>');
+    return parts.join('');
+  }
+
+  function renderInterventions() {
+    const el = id('atlas-pane-interventions');
+    if (!el) return;
+    if (!state.data) { el.innerHTML = '<div class="atlas-empty">Analyze a snapshot first.</div>'; return; }
+    const data = state.data;
+    const behavior = data.behavior;
+    const surgery = data.surgery;
+    const dendrogram = data.dendrogram;
+    if (!behavior || !surgery || !dendrogram) {
+      el.innerHTML = '<div class="atlas-empty">This data file has no ontology sidecar, so behavior/surgery panels are unavailable.</div>';
+      return;
+    }
+    const layers = data.meta.layers;
+    const layerOptions = layers.map((name, i) => '<option value="' + i + '"' + (i === state.layer ? ' selected' : '') + '>' + h(name) + '</option>').join('');
+    const wrong = behavior.edges.filter(edge => !edge.correct);
+    const wrongRows = wrong.slice(0, 14).map(edge =>
+      '<tr><td><b>' + h(edge.child) + '</b></td><td>' + h(edge.true_parent) + '</td>' +
+      '<td><span class="atlas-badge other">' + h(edge.predicted) + '</span></td>' +
+      '<td class="num">' + fmt(edge.probability, 3) + '</td>' +
+      '<td>' + (edge.ancestor ? '<span class="badge ok">ancestor</span>' : '<span class="badge bad">wrong</span>') + '</td></tr>'
+    ).join('');
+    el.innerHTML =
+      '<div class="atlas-card wide"><h3>Behavioral world-model audit</h3>' +
+        '<div class="atlas-caption">Instead of reading hidden states, ask the model directly: for every ontology edge, prompt <b>“child is a/an”</b> and take the top word over the ontology vocabulary. Grey edges are the true graph; green/rose edges are the model’s predicted edges. This is the world model at the behavioural level.</div>' +
+        '<div class="atlas-metrics">' +
+          '<div class="atlas-metric"><div class="k">exact parent</div><div class="v">' + (behavior.accuracy * 100).toFixed(0) + '%</div><div class="s">predicted = true parent</div></div>' +
+          '<div class="atlas-metric"><div class="k">ancestor</div><div class="v">' + (behavior.semantic_accuracy * 100).toFixed(0) + '%</div><div class="s">predicted is an ancestor of the child</div></div>' +
+          '<div class="atlas-metric"><div class="k">edges audited</div><div class="v">' + behavior.edges.length + '</div><div class="s">wrong: ' + wrong.length + '</div></div>' +
+        '</div>' +
+        '<div class="atlas-graph-scroll">' + graphSVGModel(data.nodes, data.edges, behavior.graph_edges) + '</div>' +
+        '<div class="atlas-legend"><span><i style="background:#64748b"></i>true edge</span><span><i style="background:#34d399"></i>predicted correctly</span><span><i style="background:#fb7185"></i>predicted wrongly</span></div>' +
+        '<div class="atlas-equation">' + math('\\hat p(c)=\\arg\\max_{v\\in V} p(v\\mid \\text{“}c\\text{ is a”})', true) + '</div>' +
+      '</div>' +
+      '<div class="atlas-grid two">' +
+        '<div class="atlas-card"><h3>Wrong predictions</h3>' +
+          '<div class="atlas-caption">Where the behavioural world model disagrees with the ontology. “ancestor” means the model predicted a valid but less specific category.</div>' +
+          '<div style="overflow:auto"><table class="atlas-table"><thead><tr><th>child</th><th>true parent</th><th>predicted</th><th>p</th><th>status</th></tr></thead><tbody>' + (wrongRows || '<tr><td colspan="5" class="muted">none</td></tr>') + '</tbody></table></div>' +
+        '</div>' +
+        '<div class="atlas-card"><h3>Confusion matrix</h3>' +
+          '<div class="atlas-caption">Rows = true parent, columns = predicted word. This is the behavioural analogue of the representation tables.</div>' +
+          '<canvas id="atlas-behavior-confusion" class="atlas-canvas heat" style="height:360px"></canvas>' +
+        '</div>' +
+      '</div>' +
+      '<div class="atlas-grid two">' +
+        '<div class="atlas-card"><h3>Concept-direction surgery</h3>' +
+          '<div class="atlas-caption">Project one concept direction out of the last-position residual stream at each layer and measure the drop in p(' + h(surgery.target) + ') for <b>' + h(surgery.prompt) + '</b>. Positive = the removed concept supported the target; negative = it suppressed it.</div>' +
+          '<canvas id="atlas-surgery-canvas" class="atlas-canvas heat" style="height:340px"></canvas>' +
+          '<div class="atlas-equation">' + math('H_l\\leftarrow H_l-\\mathrm{proj}_{h_l(v)}H_l', true) + '</div>' +
+        '</div>' +
+        '<div class="atlas-card"><h3>Decodability vs causality</h3>' +
+          '<div class="atlas-caption">Each point is a stream. x = parent-probe accuracy (information is decodable), y = causal ablation effect (information is actually used). Quadrants separate “present but unused” from “causally read out”.</div>' +
+          '<canvas id="atlas-decodability-canvas" class="atlas-canvas" style="height:340px"></canvas>' +
+        '</div>' +
+      '</div>' +
+      '<div class="atlas-card wide"><h3>Internal hierarchy · single-linkage dendrogram</h3>' +
+        '<div class="atlas-caption">A purely internal clustering of the concept vectors at the selected stream. Leaves are ontology nodes, coloured by graph depth. Compare this tree with the situs graph: a world model should recover the ontology’s branch structure from representation similarity alone.</div>' +
+        '<div class="atlas-controls"><label>stream <select id="atlas-dendro-layer">' + layerOptions + '</select></label><span class="atlas-badge" id="atlas-dendro-badge">stream: —</span></div>' +
+        '<canvas id="atlas-dendrogram-canvas" class="atlas-canvas" style="height:560px"></canvas>' +
+        '<div class="atlas-equation">' + math('d_{ij}=1-\\cos(h_l(i),h_l(j)),\\qquad \\text{single-linkage: } d(A,B)=\\min_{a\\in A,b\\in B}d_{ab}', true) + '</div>' +
+      '</div>';
+    const dendroSel = id('atlas-dendro-layer');
+    if (dendroSel) dendroSel.addEventListener('change', () => {
+      state.layer = Number(dendroSel.value);
+      updateStreamBadge();
+      drawSurgery();
+      drawDendrogram();
+      drawDecodability();
+    });
+    drawBehavior();
+    drawSurgery();
+    drawDendrogram();
+    drawDecodability();
+    bindGraphNodes(el);
+    updateStreamBadge();
+    renderMathIn(el);
+  }
+
+  function drawBehavior() {
+    const canvas = id('atlas-behavior-confusion');
+    if (!canvas || !state.data || !state.data.behavior) return;
+    const behavior = state.data.behavior;
+    drawHeatmap(canvas, behavior.confusion, {
+      height: 360, kind: 'sequential', from: '#0b1220', to: '#fbbf24',
+      rowLabels: behavior.labels, colLabels: behavior.labels,
+      rowEvery: 1, colEvery: 1, hitLabel: true
+    });
+  }
+
+  function drawSurgery() {
+    const canvas = id('atlas-surgery-canvas');
+    if (!canvas || !state.data || !state.data.surgery) return;
+    const surgery = state.data.surgery;
+    drawHeatmap(canvas, surgery.effects, {
+      height: 340, kind: 'diverging',
+      rowLabels: surgery.concepts, colLabels: surgery.layers,
+      rowEvery: 1, colEvery: 1, hitLabel: true
+    });
+  }
+
+  function drawDendrogram() {
+    const canvas = id('atlas-dendrogram-canvas');
+    if (!canvas || !state.data || !state.data.dendrogram) return;
+    const dendro = state.data.dendrogram;
+    const merges = dendro.merges[state.layer] || [];
+    const order = dendro.order[state.layer] || [];
+    const labels = dendro.labels || [];
+    const n = labels.length;
+    if (!n) return;
+    const height = Math.max(420, n * 18 + 50);
+    const { ctx, w, h } = prep(canvas, height);
+    const left = 132, right = 24, top = 20, bottom = 34;
+    const plotW = w - left - right, plotH = h - top - bottom;
+    const orderIndex = {};
+    order.forEach((leaf, index) => { orderIndex[leaf] = index; });
+    const children = {};
+    const mergeById = {};
+    merges.forEach((merge, i) => {
+      const id = n + i;
+      children[id] = [merge.left, merge.right];
+      mergeById[id] = merge;
+    });
+    const maxDistance = merges.length ? Math.max.apply(null, merges.map(m => m.distance)) : 1;
+    const xScale = value => left + (value / Math.max(1e-9, maxDistance)) * plotW;
+    const yScale = value => top + (value / Math.max(1, n - 1)) * plotH;
+    const memo = {};
+    function nodeY(node) {
+      if (node < n) return orderIndex[node] == null ? 0 : orderIndex[node];
+      if (memo[node] != null) return memo[node];
+      const [a, b] = children[node];
+      memo[node] = (nodeY(a) + nodeY(b)) / 2;
+      return memo[node];
+    }
+    function drawNode(node) {
+      if (node < n) return { x: 0, y: orderIndex[node] == null ? 0 : orderIndex[node] };
+      const [a, b] = children[node];
+      const A = drawNode(a), B = drawNode(b);
+      const x = mergeById[node].distance;
+      const y = (A.y + B.y) / 2;
+      ctx.strokeStyle = 'rgba(148,163,184,.55)';
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.moveTo(xScale(A.x), yScale(A.y));
+      ctx.lineTo(xScale(x), yScale(A.y));
+      ctx.moveTo(xScale(B.x), yScale(B.y));
+      ctx.lineTo(xScale(x), yScale(B.y));
+      ctx.moveTo(xScale(x), yScale(A.y));
+      ctx.lineTo(xScale(x), yScale(B.y));
+      ctx.stroke();
+      return { x, y };
+    }
+    const depth = {};
+    (state.data.nodes || []).forEach(node => { depth[node.id] = node.depth || 0; });
+    const maxDepth = Math.max.apply(null, Object.values(depth).concat([0]));
+    ctx.font = '9.5px ui-monospace, monospace';
+    ctx.textAlign = 'right';
+    ctx.textBaseline = 'middle';
+    order.forEach((leaf, index) => {
+      const label = labels[leaf];
+      ctx.fillStyle = depthColor(depth[label] || 0, maxDepth);
+      ctx.fillText(label, left - 8, yScale(index));
+    });
+    if (merges.length) drawNode(n + merges.length - 1);
+    ctx.strokeStyle = 'rgba(148,163,184,.25)';
+    ctx.beginPath(); ctx.moveTo(left, h - bottom); ctx.lineTo(left + plotW, h - bottom); ctx.stroke();
+    ctx.fillStyle = '#64748b'; ctx.textAlign = 'center'; ctx.textBaseline = 'top';
+    for (let i = 0; i <= 4; i++) {
+      const value = maxDistance * i / 4;
+      ctx.fillText(fmt(value, 2), left + plotW * i / 4, h - bottom + 6);
+    }
+    const badge = id('atlas-dendro-badge');
+    if (badge) badge.textContent = 'stream: ' + (state.data.meta.layers[state.layer] || '—');
+  }
+
+  function drawDecodability() {
+    const canvas = id('atlas-decodability-canvas');
+    if (!canvas || !state.data) return;
+    const metrics = state.data.metrics || [];
+    const effects = state.data.causal && state.data.causal.layer_effects ? state.data.causal.layer_effects : [];
+    const points = [];
+    metrics.forEach((metric, i) => {
+      const effect = effects[i] ? effects[i].delta : null;
+      if (metric.parent_accuracy == null || effect == null) return;
+      points.push({
+        x: metric.parent_accuracy, y: effect, color: layerColor(i, metrics.length),
+        r: 5.4, label: metric.layer,
+        html: '<b>' + h(metric.layer) + '</b><br>probe accuracy ' + fmt(metric.parent_accuracy, 3) + '<br>causal Δ ' + fmt(effect, 3)
+      });
+    });
+    const lines = [
+      { points: [{ x: 0.5, y: -1 }, { x: 0.5, y: 1 }], color: 'rgba(148,163,184,.22)', width: 1, alpha: 0.6 },
+      { points: [{ x: 0, y: 0 }, { x: 1, y: 0 }], color: 'rgba(148,163,184,.22)', width: 1, alpha: 0.6 }
+    ];
+    draw2D(canvas, { points, lines }, { height: 340, labels: true, labelSize: 10 });
+  }
+
+  function arrowHead(ctx, x, y, angle, size, color) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(angle);
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    ctx.moveTo(0, 0);
+    ctx.lineTo(-size, -size * 0.48);
+    ctx.lineTo(-size, size * 0.48);
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function curvedArrow(ctx, x1, y1, x2, y2, color, width, alpha, dash) {
+    const cx1 = x1 + (x2 - x1) * 0.38;
+    const cy1 = y1;
+    const cx2 = x1 + (x2 - x1) * 0.62;
+    const cy2 = y2;
+    ctx.save();
+    ctx.globalAlpha = alpha == null ? 0.7 : alpha;
+    ctx.strokeStyle = color;
+    ctx.lineWidth = width || 1;
+    if (dash) ctx.setLineDash(dash);
+    ctx.beginPath();
+    ctx.moveTo(x1, y1);
+    ctx.bezierCurveTo(cx1, cy1, cx2, cy2, x2, y2);
+    ctx.stroke();
+    arrowHead(ctx, x2, y2, Math.atan2(y2 - cy2, x2 - cx2), 8, color);
+    ctx.restore();
+  }
+
+  function fitToBox(points, x0, y0, x1, y1, pad) {
+    const proj = projector(points, Math.max(1, x1 - x0), Math.max(1, y1 - y0), pad == null ? 18 : pad);
+    return { x: value => x0 + proj.x(value), y: value => y0 + proj.y(value) };
+  }
+
+  function kmeans(vectors, k, iterations) {
+    const n = vectors.length;
+    if (!n || !vectors[0].length) return { centroids: [], assignments: [] };
+    const centroids = [vectors[0].slice()];
+    while (centroids.length < Math.min(k, n)) {
+      let bestIndex = 0, bestDistance = -1;
+      for (let i = 0; i < n; i++) {
+        let nearest = Infinity;
+        centroids.forEach(center => {
+          let sum = 0;
+          for (let d = 0; d < vectors[i].length; d++) { const diff = vectors[i][d] - center[d]; sum += diff * diff; }
+          nearest = Math.min(nearest, sum);
+        });
+        if (nearest > bestDistance) { bestDistance = nearest; bestIndex = i; }
+      }
+      centroids.push(vectors[bestIndex].slice());
+    }
+    const assignments = new Array(n).fill(0);
+    for (let iter = 0; iter < (iterations || 24); iter++) {
+      for (let i = 0; i < n; i++) {
+        let best = 0, bestDistance = Infinity;
+        centroids.forEach((center, c) => {
+          let sum = 0;
+          for (let d = 0; d < vectors[i].length; d++) { const diff = vectors[i][d] - center[d]; sum += diff * diff; }
+          if (sum < bestDistance) { bestDistance = sum; best = c; }
+        });
+        assignments[i] = best;
+      }
+      const sums = centroids.map(() => new Array(vectors[0].length).fill(0));
+      const counts = centroids.map(() => 0);
+      for (let i = 0; i < n; i++) {
+        const c = assignments[i];
+        counts[c] += 1;
+        for (let d = 0; d < vectors[i].length; d++) sums[c][d] += vectors[i][d];
+      }
+      for (let c = 0; c < centroids.length; c++) {
+        if (counts[c]) centroids[c] = sums[c].map(value => value / counts[c]);
+      }
+    }
+    return { centroids, assignments };
+  }
+
+  function renderArrows() {
+    const el = id('atlas-pane-arrows');
+    if (!el) return;
+    if (!state.data) { el.innerHTML = '<div class="atlas-empty">Analyze a snapshot first.</div>'; return; }
+    const data = state.data;
+    const nodes = data.nodes || [];
+    const hasOntology = nodes.length && (data.concept_pca || []).length;
+    const layers = data.meta.layers || [];
+    const layerOptions = layers.map((name, i) => '<option value="' + i + '"' + (i === state.layer ? ' selected' : '') + '>' + h(name) + '</option>').join('');
+    const conceptOptions = nodes.map(node => '<option value="' + attr(node.id) + '"' + (node.id === state.focusNode ? ' selected' : '') + '>' + h(node.id) + '</option>').join('');
+    const promptOptions = data.prompts.map((p, i) => '<option value="' + i + '"' + (i === state.prompt ? ' selected' : '') + '>' + h(p.text) + '</option>').join('');
+    el.innerHTML =
+      '<div class="atlas-kpis" id="atlas-arrow-kpis"></div>' +
+      (hasOntology ? (
+        '<div class="atlas-card wide"><h3>1 · Bipartite correspondence map</h3>' +
+          '<div class="atlas-caption">The literal picture you asked for: every real ontology node on the left, its internal concept state on the right, and an arrow between them. The right panel is the internal PCA at the selected stream. Curves are coloured by ontology depth.</div>' +
+          '<div class="atlas-controls"><label>stream <select id="atlas-arrow-layer">' + layerOptions + '</select></label><span class="atlas-badge" id="atlas-arrow-badge">stream: —</span></div>' +
+          '<canvas id="atlas-bipartite-canvas" class="atlas-canvas" style="height:560px"></canvas>' +
+          '<div class="atlas-equation">' + math('\\phi_l: v \\in V \\;\\longmapsto\\; h_l(v) \\in \\mathbb{R}^C', true) + '</div>' +
+        '</div>' +
+        '<div class="atlas-card wide"><h3>2 · Soft flow from ontology to internal clusters</h3>' +
+          '<div class="atlas-caption">Each real object sends a ribbon to each internal cluster. Ribbon width is the soft membership of the object in that cluster, computed from distances between its concept vector and the cluster centroids. This shows which real branches collapse into the same internal cluster.</div>' +
+          '<div class="atlas-controls"><label>clusters <select id="atlas-sankey-k"><option value="4"' + (state.sankeyK === 4 ? ' selected' : '') + '>4</option><option value="5"' + (state.sankeyK === 5 ? ' selected' : '') + '>5</option><option value="6"' + (state.sankeyK === 6 ? ' selected' : '') + '>6</option><option value="8"' + (state.sankeyK === 8 ? ' selected' : '') + '>8</option></select></label></div>' +
+          '<canvas id="atlas-sankey-canvas" class="atlas-canvas" style="height:620px"></canvas>' +
+          '<div class="atlas-equation">' + math('w_{i,c}=\\frac{\\exp(-\\|h_l(i)-\\mu_c\\|^2/T)}{\\sum_k \\exp(-\\|h_l(i)-\\mu_k\\|^2/T)}', true) + '</div>' +
+        '</div>' +
+        '<div class="atlas-card wide"><h3>3 · Is-a operator quiver</h3>' +
+          '<div class="atlas-caption">Every true is-a edge is an arrow from h(child) to h(parent). The dashed arrow is what the learned mean relation direction predicts, h(child)+d. The small rose segment is the residual. A good linear homomorphism makes the dashed arrow land on the parent.</div>' +
+          '<canvas id="atlas-quiver-canvas" class="atlas-canvas" style="height:560px"></canvas>' +
+          '<div id="atlas-quiver-summary" class="atlas-human" style="margin-top:8px"></div>' +
+          '<div class="atlas-legend"><span><i style="background:#94a3b8"></i>true edge</span><span><i style="background:#38bdf8"></i>learned h(child)+d</span><span><i style="background:#fb7185"></i>residual</span><span><i style="background:#fbbf24"></i>mean d</span></div>' +
+          '<div class="atlas-equation">' + math('h_l(\\mathrm{parent}) \\approx h_l(\\mathrm{child}) + d_l,\\qquad d_l=\\mathbb{E}_{(u\\to v)}[h_l(v)-h_l(u)]', true) + '</div>' +
+        '</div>' +
+        '<div class="atlas-card wide"><h3>4 · One real object, one arrow per layer</h3>' +
+          '<div class="atlas-caption">Choose an ontology object. The left anchor is its real identity; each mini-panel is the internal concept cloud at one stream. The arrow shows where that same real object lands in each layer’s internal space. This is the layer-by-layer correspondence fan.</div>' +
+          '<div class="atlas-controls"><label>object <select id="atlas-arrow-concept">' + conceptOptions + '</select></label></div>' +
+          '<canvas id="atlas-layerfan-canvas" class="atlas-canvas" style="height:470px"></canvas>' +
+          '<div class="atlas-legend"><span><i style="background:#fbbf24"></i>selected object</span><span><i style="background:#38bdf8"></i>child → parent in the layer</span></div>' +
+          '<canvas id="atlas-fan-margin-canvas" class="atlas-canvas" style="height:200px;margin-top:8px"></canvas>' +
+          '<div class="atlas-equation">' + math('v \\;\\longmapsto\\; \\{\\phi_0(v),\\phi_1(v),\\ldots,\\phi_L(v)\\}', true) + '</div>' +
+        '</div>'
+      ) : '<div class="atlas-card wide"><div class="atlas-empty">No ontology sidecar — the correspondence arrows need the data-generating graph.</div></div>') +
+      '<div class="atlas-card wide"><h3>5 · Token → concept attribution arrows</h3>' +
+        '<div class="atlas-caption">Which input tokens build the internal state at a chosen position? Attention rollout gives a composed importance for every earlier token. The arrows point from tokens into the concept state; wider and brighter means more contribution.</div>' +
+        '<div class="atlas-controls"><label>sentence <select id="atlas-attr-prompt">' + promptOptions + '</select></label><label>state at token <select id="atlas-attr-token"></select></label></div>' +
+        '<canvas id="atlas-attribution-canvas" class="atlas-canvas" style="height:430px"></canvas>' +
+        '<div id="atlas-attr-summary" class="atlas-human" style="margin-top:8px"></div>' +
+        '<div class="atlas-legend"><span><i style="background:#94a3b8"></i>low contribution</span><span><i style="background:#38bdf8"></i>medium</span><span><i style="background:#fbbf24"></i>high</span></div>' +
+        '<div class="atlas-equation">' + math('\\alpha_{t\\leftarrow s} = [\\prod_l (0.5A_l+0.5I)]_{t,s}', true) + '</div>' +
+      '</div>';
+    const layerSel = id('atlas-arrow-layer');
+    const conceptSel = id('atlas-arrow-concept');
+    const promptSel = id('atlas-attr-prompt');
+    const tokenSel = id('atlas-attr-token');
+    const sankeyK = id('atlas-sankey-k');
+    function fillTokens() {
+      if (!tokenSel) return;
+      const prompt = data.prompts[state.prompt] || data.prompts[0];
+      if (!prompt) return;
+      const maxToken = prompt.labels.length - 1;
+      if (state.writeToken < 0 || state.writeToken > maxToken) state.writeToken = maxToken;
+      tokenSel.innerHTML = prompt.labels.map((label, i) =>
+        '<option value="' + i + '"' + (i === state.writeToken ? ' selected' : '') + '>' + i + ' · ' + h(shortToken(label)) + '</option>'
+      ).join('');
+    }
+    if (layerSel) layerSel.addEventListener('change', () => {
+      state.layer = Number(layerSel.value);
+      updateStreamBadge();
+      drawBipartite();
+      drawSankey();
+      drawQuiver();
+      drawLayerFan();
+      drawAttribution();
+      renderArrowKpis();
+    });
+    if (conceptSel) conceptSel.addEventListener('change', () => { state.focusNode = conceptSel.value; drawLayerFan(); renderArrowKpis(); });
+    if (promptSel) promptSel.addEventListener('change', () => { state.prompt = Number(promptSel.value); fillTokens(); drawAttribution(); renderArrowKpis(); });
+    if (tokenSel) tokenSel.addEventListener('change', () => { state.writeToken = Number(tokenSel.value); drawAttribution(); renderArrowKpis(); });
+    if (sankeyK) sankeyK.addEventListener('change', () => { state.sankeyK = Number(sankeyK.value); drawSankey(); renderArrowKpis(); });
+    fillTokens();
+    drawBipartite();
+    drawSankey();
+    drawQuiver();
+    drawLayerFan();
+    drawAttribution();
+    renderArrowKpis();
+    updateStreamBadge();
+    renderMathIn(el);
+  }
+
+  function cosineVectors(a, b) {
+    if (!a || !b || a.length !== b.length) return 0;
+    let dot = 0, na = 0, nb = 0;
+    for (let i = 0; i < a.length; i++) { dot += a[i] * b[i]; na += a[i] * a[i]; nb += b[i] * b[i]; }
+    return dot / Math.sqrt((na || 1) * (nb || 1));
+  }
+
+  function renderArrowKpis() {
+    const el = id('atlas-arrow-kpis');
+    if (!el || !state.data) return;
+    const data = state.data;
+    const layer = state.layer;
+    const nodes = data.nodes || [];
+    const vectors = (data.concept_vectors || [])[layer] || [];
+    const wm = data.world_model;
+    const deep = data.deep;
+    const preservation = wm && wm.precision_related && wm.precision_related[layer] ? wm.precision_related[layer][2] : null;
+    let meanAlignment = null;
+    if (nodes.length && vectors.length) {
+      const index = {};
+      nodes.forEach((node, i) => { index[node.id] = i; });
+      const edges = (data.edges || []).filter(e => index[e.source] != null && index[e.target] != null);
+      if (edges.length) {
+        const mean = new Array(vectors[0].length).fill(0);
+        edges.forEach(edge => {
+          const a = vectors[index[edge.source]], b = vectors[index[edge.target]];
+          for (let d = 0; d < mean.length; d++) mean[d] += (b[d] - a[d]) / edges.length;
+        });
+        meanAlignment = edges.reduce((sum, edge) => {
+          const a = vectors[index[edge.source]], b = vectors[index[edge.target]];
+          const delta = b.map((value, d) => value - a[d]);
+          return sum + cosineVectors(delta, mean);
+        }, 0) / edges.length;
+      }
+    }
+    let purity = null;
+    if (vectors.length && nodes.length) {
+      const model = kmeans(vectors, state.sankeyK, 20);
+      const counts = model.centroids.map(() => ({}));
+      model.assignments.forEach((cluster, i) => {
+        const label = nodes[i].parent || 'root';
+        counts[cluster][label] = (counts[cluster][label] || 0) + 1;
+      });
+      let correct = 0;
+      counts.forEach(bucket => {
+        const values = Object.values(bucket);
+        if (values.length) correct += Math.max.apply(null, values);
+      });
+      purity = correct / nodes.length;
+    }
+    let parentCosine = null;
+    const selected = nodes.find(node => node.id === state.focusNode);
+    if (selected && selected.parent && vectors.length) {
+      const a = nodes.findIndex(node => node.id === selected.id);
+      const b = nodes.findIndex(node => node.id === selected.parent);
+      if (a >= 0 && b >= 0) parentCosine = cosineVectors(vectors[a], vectors[b]);
+    }
+    let topToken = '–', topWeight = null;
+    const prompt = data.prompts[state.prompt] || data.prompts[0];
+    if (prompt) {
+      const T = prompt.labels.length;
+      const tokenIndex = clamp(state.writeToken < 0 ? T - 1 : state.writeToken, 0, T - 1);
+      const rollout = attentionRollout(prompt);
+      const row = rollout[tokenIndex] || [];
+      let best = -1, bestIndex = 0;
+      row.forEach((value, i) => { if (value > best) { best = value; bestIndex = i; } });
+      if (best >= 0) { topToken = shortToken(prompt.labels[bestIndex]); topWeight = best; }
+    }
+    const graphProc = deep && deep.graph_procrustes ? deep.graph_procrustes[layer] : null;
+    const cards = [
+      ['mapping preservation', preservation == null ? '–' : (preservation * 100).toFixed(0) + '%', 'internal 3-NN within graph distance 2'],
+      ['mean is-a alignment', meanAlignment == null ? '–' : meanAlignment.toFixed(3), 'cosine to the mean relation direction'],
+      ['cluster purity', purity == null ? '–' : (purity * 100).toFixed(0) + '%', 'clusters vs ontology parent'],
+      ['selected parent cos', parentCosine == null ? '–' : parentCosine.toFixed(3), (selected ? selected.id + ' ↔ ' + (selected.parent || '—') : 'no selection')],
+      ['top token contribution', topWeight == null ? '–' : (topWeight * 100).toFixed(0) + '%', topToken],
+      ['graph Procrustes', graphProc == null ? '–' : graphProc.toFixed(3), 'selected stream vs graph spectrum']
+    ];
+    el.innerHTML = cards.map(item => '<div class="atlas-kpi"><div class="k">' + h(item[0]) + '</div><div class="v">' + h(item[1]) + '</div><div class="s">' + h(item[2]) + '</div></div>').join('');
+  }
+
+  function drawBipartite() {
+    const canvas = id('atlas-bipartite-canvas');
+    if (!canvas || !state.data || !(state.data.nodes || []).length) return;
+    const data = state.data;
+    const nodes = data.nodes;
+    const coords = (data.concept_pca || [])[state.layer] || [];
+    if (!coords.length) return;
+    const { ctx, w, h } = prep(canvas, 560);
+    const leftBox = { x0: 12, y0: 34, x1: Math.max(260, w * 0.3), y1: h - 30 };
+    const rightBox = { x0: Math.max(320, w * 0.36), y0: 34, x1: w - 14, y1: h - 30 };
+    const byDepth = {};
+    nodes.forEach(node => { const d = node.depth || 0; (byDepth[d] = byDepth[d] || []).push(node); });
+    const depths = Object.keys(byDepth).map(Number).sort((a, b) => a - b);
+    const maxDepth = Math.max.apply(null, depths.concat([0]));
+    const leftPos = {};
+    depths.forEach((d, row) => {
+      const list = byDepth[d].slice().sort((a, b) => a.id.localeCompare(b.id));
+      list.forEach((node, i) => {
+        leftPos[node.id] = {
+          x: leftBox.x0 + (leftBox.x1 - leftBox.x0) * (list.length === 1 ? 0.5 : i / (list.length - 1)),
+          y: leftBox.y0 + (leftBox.y1 - leftBox.y0) * (maxDepth === 0 ? 0.5 : row / maxDepth)
+        };
+      });
+      const band = (leftBox.y1 - leftBox.y0) / Math.max(1, maxDepth + 1);
+      const bandY = leftBox.y0 + (leftBox.y1 - leftBox.y0) * (maxDepth === 0 ? 0.5 : row / maxDepth) - band / 2;
+      ctx.save();
+      ctx.fillStyle = row % 2 === 0 ? 'rgba(56,189,248,.045)' : 'rgba(167,139,250,.035)';
+      ctx.fillRect(leftBox.x0, bandY, leftBox.x1 - leftBox.x0, band);
+      ctx.restore();
+      label(ctx, 'depth ' + d, leftBox.x0 + 4, bandY + 8, 'rgba(148,163,184,.65)', 8, 'left');
+    });
+    const internalPoints = nodes.map((node, i) => ({ id: node.id, x: coords[i][0], y: coords[i][1], depth: node.depth || 0 }));
+    const fit = fitToBox(internalPoints, rightBox.x0, rightBox.y0, rightBox.x1, rightBox.y1, 28);
+    const rightPos = {};
+    internalPoints.forEach(point => { rightPos[point.id] = { x: fit.x(point.x), y: fit.y(point.y), depth: point.depth }; });
+    const nnBySource = {};
+    ((data.world_model && data.world_model.nn_edges && data.world_model.nn_edges[state.layer]) || []).forEach(edge => {
+      (nnBySource[edge.source] = nnBySource[edge.source] || []).push(edge);
+    });
+    function preservation(nodeId) {
+      const list = nnBySource[nodeId] || [];
+      if (!list.length) return null;
+      return list.filter(edge => edge.distance >= 1 && edge.distance <= 2).length / list.length;
+    }
+    ctx.save();
+    ctx.strokeStyle = 'rgba(148,163,184,.14)';
+    ctx.strokeRect(leftBox.x0, leftBox.y0 - 10, leftBox.x1 - leftBox.x0, leftBox.y1 - leftBox.y0 + 10);
+    ctx.strokeRect(rightBox.x0, rightBox.y0 - 10, rightBox.x1 - rightBox.x0, rightBox.y1 - rightBox.y0 + 10);
+    ctx.restore();
+    const hits = [];
+    nodes.forEach(node => {
+      const a = leftPos[node.id], b = rightPos[node.id];
+      if (!a || !b) return;
+      const p = preservation(node.id);
+      const color = p == null ? '#64748b' : ramp(p, ['#fb7185', '#fbbf24', '#34d399']);
+      const selected = node.id === state.focusNode;
+      curvedArrow(ctx, a.x, a.y, b.x, b.y, color, selected ? 2.6 : 1.0, selected ? 0.98 : 0.28 + 0.4 * (p == null ? 0.3 : p), selected ? null : [3, 4]);
+    });
+    nodes.forEach(node => {
+      const a = leftPos[node.id], b = rightPos[node.id];
+      if (!a || !b) return;
+      const color = depthColor(node.depth || 0, maxDepth);
+      dot(ctx, a.x, a.y, 4.2, color, 1);
+      dot(ctx, b.x, b.y, 4.2, color, 1);
+      if (node.id === state.focusNode) {
+        ctx.save();
+        ctx.strokeStyle = '#fbbf24';
+        ctx.lineWidth = 1.5;
+        ctx.beginPath(); ctx.arc(a.x, a.y, 7, 0, Math.PI * 2); ctx.stroke();
+        ctx.beginPath(); ctx.arc(b.x, b.y, 7, 0, Math.PI * 2); ctx.stroke();
+        ctx.restore();
+      }
+      label(ctx, node.id, a.x, a.y + 12, '#cbd5e1', 8.5, 'center');
+      label(ctx, node.id, b.x + 6, b.y - 6, '#cbd5e1', 8.5, 'left');
+      const p = preservation(node.id);
+      const nearest = (nnBySource[node.id] || [])[0];
+      const html = '<b>' + esc(node.id) + '</b><br>parent: ' + esc(node.parent || '—') +
+        '<br>depth: ' + (node.depth || 0) +
+        '<br>preservation: ' + (p == null ? '—' : (p * 100).toFixed(0) + '%') +
+        (nearest ? '<br>nearest internal: <b>' + esc(nearest.target) + '</b> (cos ' + fmt(nearest.cosine, 2) + ', dist ' + nearest.distance + ')' : '');
+      hits.push({ x: a.x, y: a.y, html });
+      hits.push({ x: b.x, y: b.y, html });
+    });
+    attachHits(canvas, hits);
+    label(ctx, 'ONTOLOGY (layer-free)', (leftBox.x0 + leftBox.x1) / 2, 16, '#94a3b8', 10, 'center');
+    label(ctx, 'INTERNAL STATE · ' + (data.meta.layers[state.layer] || ''), (rightBox.x0 + rightBox.x1) / 2, 16, '#94a3b8', 10, 'center');
+    label(ctx, 'arrow colour = neighbourhood preservation', (leftBox.x1 + rightBox.x0) / 2, h - 8, '#64748b', 8.5, 'center');
+    const badge = id('atlas-arrow-badge');
+    if (badge) badge.textContent = 'stream: ' + (data.meta.layers[state.layer] || '—');
+  }
+
+  function drawSankey() {
+    const canvas = id('atlas-sankey-canvas');
+    if (!canvas || !state.data || !(state.data.nodes || []).length) return;
+    const data = state.data;
+    const nodes = data.nodes;
+    const vectors = (data.concept_vectors || [])[state.layer] || [];
+    if (!vectors.length) return;
+    const { ctx, w, h } = prep(canvas, 620);
+    const left = 160, right = w - 230, top = 24, bottom = h - 24;
+    const k = Math.min(state.sankeyK || 5, Math.max(2, nodes.length - 1));
+    const model = kmeans(vectors, k, 24);
+    const centroids = model.centroids;
+    if (!centroids.length) return;
+    const distances = vectors.map(vector => centroids.map(center => {
+      let sum = 0;
+      for (let d = 0; d < vector.length; d++) { const diff = vector[d] - center[d]; sum += diff * diff; }
+      return sum;
+    }));
+    const minDistances = distances.map(row => Math.min.apply(null, row));
+    const temperature = Math.max(1e-6, minDistances.reduce((a, b) => a + b, 0) / Math.max(1, minDistances.length));
+    const rawWeights = distances.map(row => {
+      const min = Math.min.apply(null, row);
+      const values = row.map(value => Math.exp(-(value - min) / temperature));
+      const total = values.reduce((a, b) => a + b, 0) || 1;
+      return values.map(value => value / total);
+    });
+    const totals = centroids.map((_, c) => rawWeights.reduce((sum, row) => sum + row[c], 0));
+    const clusterOrder = centroids.map((_, c) => c).sort((a, b) => totals[b] - totals[a]);
+    const orderIndex = {};
+    clusterOrder.forEach((c, i) => { orderIndex[c] = i; });
+    const order = nodes.map((node, i) => ({ node, i })).sort((a, b) => (a.node.depth - b.node.depth) || a.node.id.localeCompare(b.node.id));
+    const slot = (bottom - top) / order.length;
+    const palette = ['#38bdf8', '#a78bfa', '#34d399', '#fbbf24', '#fb7185', '#f472b6', '#22d3ee', '#c084fc'];
+    const clusterColor = clusterOrder.map((_, i) => palette[i % palette.length]);
+    const clusterHeight = clusterOrder.map(c => totals[c] * slot);
+    const clusterY = [];
+    let cursor = top;
+    clusterHeight.forEach(height => { clusterY.push(cursor); cursor += height; });
+    const rightCursor = clusterY.slice();
+    const weights = rawWeights.map(row => {
+      const reordered = clusterOrder.map(c => row[c]);
+      const total = reordered.reduce((a, b) => a + b, 0) || 1;
+      return reordered.map(value => value / total);
+    });
+    order.forEach((item, row) => {
+      const nodeTop = top + row * slot;
+      let inner = nodeTop;
+      const sourceVector = vectors[item.i];
+      weights[item.i].forEach((weight, c) => {
+        const thickness = weight * slot;
+        if (thickness <= 0.01) return;
+        const y0 = inner;
+        const y1 = inner + thickness;
+        const cy0 = rightCursor[c];
+        const cy1 = rightCursor[c] + weight * slot;
+        rightCursor[c] += weight * slot;
+        inner += thickness;
+        ctx.beginPath();
+        ctx.moveTo(left, y0);
+        ctx.bezierCurveTo(left + (right - left) * 0.42, y0, left + (right - left) * 0.58, cy0, right, cy0);
+        ctx.lineTo(right, cy1);
+        ctx.bezierCurveTo(left + (right - left) * 0.58, cy1, left + (right - left) * 0.42, y1, left, y1);
+        ctx.closePath();
+        ctx.globalAlpha = item.node.id === state.focusNode ? 0.5 : 0.22;
+        ctx.fillStyle = clusterColor[c];
+        ctx.fill();
+        ctx.globalAlpha = 1;
+      });
+      ctx.fillStyle = '#cbd5e1';
+      ctx.font = '9px ui-monospace, monospace';
+      ctx.textAlign = 'right';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(item.node.id, left - 8, nodeTop + slot / 2);
+    });
+    clusterOrder.forEach((c, ci) => {
+      const height = clusterHeight[ci];
+      const y = clusterY[ci] + height / 2;
+      let nearestIndex = 0, nearestDistance = Infinity;
+      const centroid = centroids[c];
+      vectors.forEach((vector, i) => {
+        let sum = 0;
+        for (let d = 0; d < vector.length; d++) { const diff = vector[d] - centroid[d]; sum += diff * diff; }
+        if (sum < nearestDistance) { nearestDistance = sum; nearestIndex = i; }
+      });
+      const members = nodes.map((node, i) => ({ node, weight: weights[i][ci] })).sort((a, b) => b.weight - a.weight).slice(0, 3);
+      ctx.fillStyle = clusterColor[ci];
+      ctx.beginPath();
+      ctx.arc(right + 4, y, 4, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = clusterColor[ci];
+      ctx.font = '10px ui-monospace, monospace';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('cluster ' + (ci + 1) + ' · nearest ' + nodes[nearestIndex].id, right + 14, y - 14);
+      ctx.fillStyle = '#94a3b8';
+      ctx.font = '8px ui-monospace, monospace';
+      ctx.fillText((totals[c] * 100).toFixed(0) + '% · ' + members.map(m => m.node.id).join(', '), right + 14, y + 1);
+    });
+    label(ctx, 'ONTOLOGY', left - 8, top - 8, '#94a3b8', 9, 'right');
+    label(ctx, 'INTERNAL CLUSTERS', right + 14, top - 8, '#94a3b8', 9, 'left');
+  }
+
+  function drawQuiver() {
+    const canvas = id('atlas-quiver-canvas');
+    if (!canvas || !state.data || !(state.data.nodes || []).length) return;
+    const data = state.data;
+    const nodes = data.nodes;
+    const coords = (data.concept_pca || [])[state.layer] || [];
+    const vectors = (data.concept_vectors || [])[state.layer] || [];
+    if (!coords.length || !vectors.length) return;
+    const { ctx, w, h } = prep(canvas, 560);
+    const points = coords.map((c, i) => ({ x: c[0], y: c[1], id: nodes[i].id, depth: nodes[i].depth || 0 }));
+    const fit = fitToBox(points, 30, 30, w - 30, h - 30, 36);
+    const pos = {};
+    points.forEach(point => { pos[point.id] = { x: fit.x(point.x), y: fit.y(point.y) }; });
+    const index = {};
+    nodes.forEach((node, i) => { index[node.id] = i; });
+    const edgePairs = (data.edges || []).filter(edge => index[edge.source] != null && index[edge.target] != null);
+    const meanDelta = new Array(vectors[0].length).fill(0);
+    edgePairs.forEach(edge => {
+      const a = vectors[index[edge.source]], b = vectors[index[edge.target]];
+      for (let d = 0; d < meanDelta.length; d++) meanDelta[d] += (b[d] - a[d]) / Math.max(1, edgePairs.length);
+    });
+    const alignments = [];
+    edgePairs.forEach(edge => {
+      const a = vectors[index[edge.source]], b = vectors[index[edge.target]];
+      const delta = b.map((value, d) => value - a[d]);
+      const alignment = cosineVectors(delta, meanDelta);
+      alignments.push({ edge, alignment });
+    });
+    alignments.sort((a, b) => b.alignment - a.alignment);
+    alignments.forEach(item => {
+      const edge = item.edge;
+      const A = pos[edge.source], B = pos[edge.target];
+      if (!A || !B) return;
+      const selected = edge.source === state.focusNode || edge.target === state.focusNode;
+      const color = item.alignment >= 0 ? mix('#0b1220', '#34d399', item.alignment) : mix('#0b1220', '#fb7185', -item.alignment);
+      curvedArrow(ctx, A.x, A.y, B.x, B.y, color, selected ? 2.3 : 1.15, selected ? 0.95 : 0.35 + 0.3 * Math.abs(item.alignment), [3, 4]);
+      const a = coords[index[edge.source]];
+      const pred = { x: fit.x(a[0] + meanDelta[0] * 0.85), y: fit.y(a[1] + meanDelta[1] * 0.85) };
+      curvedArrow(ctx, A.x, A.y, pred.x, pred.y, '#38bdf8', 1.0, selected ? 0.85 : 0.45, [5, 4]);
+      ctx.save();
+      ctx.globalAlpha = selected ? 0.7 : 0.35;
+      ctx.strokeStyle = '#fb7185';
+      ctx.setLineDash([2, 3]);
+      ctx.beginPath(); ctx.moveTo(pred.x, pred.y); ctx.lineTo(B.x, B.y); ctx.stroke();
+      ctx.restore();
+    });
+    const cx = points.reduce((s, p) => s + pos[p.id].x, 0) / points.length;
+    const cy = points.reduce((s, p) => s + pos[p.id].y, 0) / points.length;
+    const mean2 = [meanDelta[0], meanDelta[1]];
+    const meanNorm = Math.hypot(mean2[0], mean2[1]) || 1;
+    const scale = 170;
+    const endX = cx + mean2[0] / meanNorm * scale;
+    const endY = cy - mean2[1] / meanNorm * scale;
+    ctx.save();
+    ctx.strokeStyle = '#fbbf24';
+    ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.moveTo(cx, cy); ctx.lineTo(endX, endY); ctx.stroke();
+    arrowHead(ctx, endX, endY, Math.atan2(endY - cy, endX - cx), 11, '#fbbf24');
+    ctx.restore();
+    label(ctx, 'mean is-a direction d', endX + 8, endY - 8, '#fbbf24', 10, 'left');
+    const hits = [];
+    points.forEach(point => {
+      dot(ctx, pos[point.id].x, pos[point.id].y, point.id === state.focusNode ? 5.4 : 3.6, depthColor(point.depth, 4), 1);
+      if (point.id === state.focusNode) {
+        ctx.save();
+        ctx.strokeStyle = '#fbbf24';
+        ctx.lineWidth = 1.5;
+        ctx.beginPath(); ctx.arc(pos[point.id].x, pos[point.id].y, 9, 0, Math.PI * 2); ctx.stroke();
+        ctx.restore();
+      }
+      label(ctx, point.id, pos[point.id].x + 6, pos[point.id].y - 6, '#cbd5e1', 9, 'left');
+      hits.push({
+        x: pos[point.id].x, y: pos[point.id].y,
+        html: '<b>' + esc(point.id) + '</b><br>parent: ' + esc((nodes.find(n => n.id === point.id) || {}).parent || '—') +
+          '<br>depth: ' + point.depth
+      });
+    });
+    attachHits(canvas, hits);
+    const summary = id('atlas-quiver-summary');
+    if (summary) {
+      const meanAlignment = alignments.length ? alignments.reduce((s, item) => s + item.alignment, 0) / alignments.length : 0;
+      const strong = alignments.filter(item => item.alignment > 0.7).length;
+      const worst = alignments.slice(-3).reverse();
+      const best = alignments.slice(0, 3);
+      summary.innerHTML = '<b>mean alignment ' + fmt(meanAlignment, 3) + '</b> · ' +
+        strong + '/' + alignments.length + ' edges align &gt; 0.7 · ' +
+        '<span class="muted">best:</span> ' + best.map(item => esc(item.edge.source) + '→' + esc(item.edge.target) + ' (' + fmt(item.alignment, 2) + ')').join(', ') +
+        ' · <span class="muted">worst:</span> ' + worst.map(item => esc(item.edge.source) + '→' + esc(item.edge.target) + ' (' + fmt(item.alignment, 2) + ')').join(', ');
+    }
+  }
+
+  function drawLayerFan() {
+    const canvas = id('atlas-layerfan-canvas');
+    if (!canvas || !state.data || !(state.data.nodes || []).length) return;
+    const data = state.data;
+    const nodes = data.nodes;
+    const layers = data.meta.layers || [];
+    const nodeIndex = nodes.findIndex(node => node.id === state.focusNode);
+    const selectedIndex = nodeIndex >= 0 ? nodeIndex : 0;
+    const selected = nodes[selectedIndex];
+    if (!selected) return;
+    const parentIndex = selected.parent ? nodes.findIndex(node => node.id === selected.parent) : -1;
+    const { ctx, w, h } = prep(canvas, 470);
+    const anchor = { x: 64, y: h / 2 };
+    const panelStart = 140;
+    const panelGap = 14;
+    const panelW = (w - panelStart - 20 - panelGap * (layers.length - 1)) / Math.max(1, layers.length);
+    const maxDepth = Math.max.apply(null, nodes.map(n => n.depth || 0).concat([0]));
+    const edgeIndex = (data.edges || []).map(edge => ({ a: nodes.findIndex(n => n.id === edge.source), b: nodes.findIndex(n => n.id === edge.target) })).filter(edge => edge.a >= 0 && edge.b >= 0);
+    ctx.save();
+    ctx.strokeStyle = 'rgba(148,163,184,.25)';
+    ctx.beginPath(); ctx.moveTo(anchor.x, anchor.y); ctx.lineTo(panelStart - 18, anchor.y); ctx.stroke();
+    ctx.restore();
+    dot(ctx, anchor.x, anchor.y, 7, depthColor(selected.depth || 0, maxDepth), 1);
+    label(ctx, selected.id, anchor.x, anchor.y + 18, '#f8fafc', 11, 'center');
+    label(ctx, 'ontology', anchor.x, anchor.y - 18, '#94a3b8', 9, 'center');
+    const hits = [];
+    layers.forEach((layerName, layer) => {
+      const coords = (data.concept_pca || [])[layer] || [];
+      if (!coords.length) return;
+      const x0 = panelStart + layer * (panelW + panelGap);
+      const x1 = x0 + panelW;
+      const y0 = 34, y1 = h - 28;
+      const points = coords.map((c, i) => ({ x: c[0], y: c[1], id: nodes[i].id }));
+      const fit = fitToBox(points, x0, y0, x1, y1, 18);
+      ctx.save();
+      ctx.strokeStyle = 'rgba(148,163,184,.22)';
+      ctx.strokeRect(x0, y0, x1 - x0, y1 - y0);
+      ctx.restore();
+      edgeIndex.forEach(edge => {
+        ctx.save();
+        ctx.globalAlpha = 0.18;
+        ctx.strokeStyle = 'rgba(148,163,184,.6)';
+        ctx.lineWidth = 0.8;
+        ctx.beginPath();
+        ctx.moveTo(fit.x(points[edge.a].x), fit.y(points[edge.a].y));
+        ctx.lineTo(fit.x(points[edge.b].x), fit.y(points[edge.b].y));
+        ctx.stroke();
+        ctx.restore();
+      });
+      points.forEach((point, i) => {
+        const px = fit.x(point.x), py = fit.y(point.y);
+        dot(ctx, px, py, i === selectedIndex ? 5.2 : 1.8, i === selectedIndex ? '#fbbf24' : 'rgba(148,163,184,.55)', i === selectedIndex ? 1 : 0.55);
+      });
+      const target = coords[selectedIndex];
+      const tx = fit.x(target[0]), ty = fit.y(target[1]);
+      curvedArrow(ctx, anchor.x, anchor.y, tx, ty, layerColor(layer, layers.length), 1.8, 0.85, null);
+      if (parentIndex >= 0) {
+        const parentPoint = coords[parentIndex];
+        const px = fit.x(parentPoint[0]), py = fit.y(parentPoint[1]);
+        curvedArrow(ctx, tx, ty, px, py, '#38bdf8', 1.2, 0.65, [4, 3]);
+        dot(ctx, px, py, 3.4, '#38bdf8', 0.9);
+        label(ctx, selected.parent, px + 5, py - 5, '#7dd3fc', 8, 'left');
+      }
+      label(ctx, layerName, (x0 + x1) / 2, 16, '#93c5fd', 9, 'center');
+      label(ctx, selected.id, tx + 7, ty - 7, '#f8fafc', 9, 'left');
+      const nearest = ((data.world_model && data.world_model.nn_edges && data.world_model.nn_edges[layer]) || [])
+        .filter(edge => edge.source === selected.id)
+        .sort((a, b) => b.cosine - a.cosine)[0];
+      hits.push({
+        x: tx, y: ty,
+        html: '<b>' + esc(selected.id) + '</b> · ' + esc(layerName) +
+          '<br>parent: ' + esc(selected.parent || '—') +
+          (nearest ? '<br>nearest internal: <b>' + esc(nearest.target) + '</b> (cos ' + fmt(nearest.cosine, 2) + ')' : '')
+      });
+    });
+    attachHits(canvas, hits);
+    drawFanMargin();
+  }
+
+  function drawFanMargin() {
+    const canvas = id('atlas-fan-margin-canvas');
+    if (!canvas || !state.data) return;
+    const data = state.data;
+    const nodes = data.nodes || [];
+    const selected = nodes.find(node => node.id === state.focusNode);
+    if (!selected) return;
+    const parentIndex = selected.parent ? nodes.findIndex(node => node.id === selected.parent) : -1;
+    const selectedIndex = nodes.findIndex(node => node.id === selected.id);
+    if (selectedIndex < 0) return;
+    const layers = data.meta.layers || [];
+    const parentSeries = [];
+    const meanSeries = [];
+    layers.forEach((_, layer) => {
+      const vectors = (data.concept_vectors || [])[layer] || [];
+      if (!vectors.length) return;
+      if (parentIndex >= 0) parentSeries.push([layer, cosineVectors(vectors[selectedIndex], vectors[parentIndex])]);
+      const others = vectors.filter((_, i) => i !== selectedIndex && i !== parentIndex);
+      if (others.length) {
+        const mean = others.reduce((sum, vector) => sum + cosineVectors(vectors[selectedIndex], vector), 0) / others.length;
+        meanSeries.push([layer, mean]);
+      }
+    });
+    const series = [
+      { color: '#38bdf8', width: 2.4, points: parentSeries },
+      { color: '#64748b', width: 1.5, points: meanSeries, alpha: 0.8 }
+    ];
+    drawLineChart(canvas, series, {
+      height: 200, xMin: 0, xMax: Math.max(1, layers.length - 1), yMin: -1, yMax: 1,
+      xlabel: 'stream', ylabel: 'cosine'
+    });
+  }
+
+  function drawAttribution() {
+    const canvas = id('atlas-attribution-canvas');
+    if (!canvas || !state.data) return;
+    const data = state.data;
+    const prompt = data.prompts[state.prompt] || data.prompts[0];
+    if (!prompt) return;
+    const T = prompt.labels.length;
+    const tokenIndex = clamp(state.writeToken < 0 ? T - 1 : state.writeToken, 0, T - 1);
+    const rollout = attentionRollout(prompt);
+    if (!rollout.length) return;
+    const { ctx, w, h } = prep(canvas, 430);
+    const row = rollout[tokenIndex] || [];
+    const maxWeight = Math.max.apply(null, row.concat([1e-9]));
+    const node = { x: w / 2, y: h - 82 };
+    const radius = Math.min(w * 0.37, h * 0.64);
+    const chips = [];
+    prompt.labels.forEach((token, i) => {
+      const t = T === 1 ? 0.5 : i / (T - 1);
+      const angle = Math.PI * (0.84 - 0.68 * t);
+      chips.push({
+        x: node.x + Math.cos(angle) * radius,
+        y: node.y - Math.sin(angle) * radius,
+        token, index: i, weight: row[i] || 0
+      });
+    });
+    ctx.save();
+    ctx.strokeStyle = 'rgba(56,189,248,.18)';
+    ctx.setLineDash([3, 5]);
+    ctx.beginPath();
+    chips.forEach((chip, i) => { if (i === 0) ctx.moveTo(chip.x, chip.y); else ctx.lineTo(chip.x, chip.y); });
+    ctx.stroke();
+    ctx.restore();
+    chips.forEach(chip => {
+      const strength = chip.weight / maxWeight;
+      const color = strength > 0.66 ? '#fbbf24' : strength > 0.33 ? '#38bdf8' : 'rgba(148,163,184,.65)';
+      if (strength > 0.01) {
+        curvedArrow(ctx, chip.x, chip.y, node.x, node.y, color, 0.7 + 4.6 * strength, 0.2 + 0.65 * strength, null);
+      }
+    });
+    const gradient = ctx.createRadialGradient(node.x, node.y, 2, node.x, node.y, 42);
+    gradient.addColorStop(0, 'rgba(56,189,248,.28)');
+    gradient.addColorStop(0.6, 'rgba(11,18,32,.95)');
+    gradient.addColorStop(1, 'rgba(2,6,23,.98)');
+    ctx.save();
+    ctx.fillStyle = gradient;
+    ctx.strokeStyle = 'rgba(56,189,248,.65)';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath(); ctx.arc(node.x, node.y, 40, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+    ctx.restore();
+    label(ctx, 'state', node.x, node.y - 6, '#f8fafc', 10, 'center');
+    label(ctx, shortToken(prompt.labels[tokenIndex]), node.x, node.y + 12, '#fbbf24', 11, 'center');
+    label(ctx, 'token ' + tokenIndex + ' · ' + (data.meta.layers[state.layer] || ''), node.x, node.y + 52, '#94a3b8', 9, 'center');
+    const hits = [];
+    chips.forEach(chip => {
+      const strength = chip.weight / maxWeight;
+      const color = strength > 0.66 ? '#fbbf24' : strength > 0.33 ? '#38bdf8' : '#94a3b8';
+      ctx.save();
+      ctx.globalAlpha = 0.95;
+      ctx.fillStyle = chip.index === tokenIndex ? 'rgba(251,191,36,.2)' : 'rgba(2,6,23,.82)';
+      ctx.strokeStyle = chip.index === tokenIndex ? '#fbbf24' : 'rgba(148,163,184,.3)';
+      ctx.lineWidth = chip.index === tokenIndex ? 1.4 : 1;
+      ctx.font = '9.5px ui-monospace, monospace';
+      const chipW = Math.max(34, ctx.measureText(shortToken(chip.token)).width + 18);
+      ctx.beginPath();
+      ctx.roundRect(chip.x - chipW / 2, chip.y - 12, chipW, 24, 8);
+      ctx.fill(); ctx.stroke();
+      ctx.restore();
+      label(ctx, shortToken(chip.token), chip.x, chip.y, color, 9.5, 'center');
+      if (strength > 0.25) label(ctx, (strength * 100).toFixed(0) + '%', chip.x, chip.y - 18, color, 8, 'center');
+      hits.push({
+        x: chip.x, y: chip.y,
+        html: '<b>' + esc(shortToken(chip.token)) + '</b> · position ' + chip.index +
+          '<br>rollout weight ' + (strength * 100).toFixed(1) + '%'
+      });
+    });
+    attachHits(canvas, hits);
+    const summary = id('atlas-attr-summary');
+    if (summary) {
+      const ranked = chips.map(chip => ({ ...chip, strength: chip.weight / maxWeight }))
+        .sort((a, b) => b.strength - a.strength).slice(0, 5);
+      summary.innerHTML = '<b>Top contributors to the state of “' + esc(shortToken(prompt.labels[tokenIndex])) + '”:</b> ' +
+        ranked.map(chip => '<span class="atlas-badge">' + esc(shortToken(chip.token)) + '</span> ' + (chip.strength * 100).toFixed(0) + '%').join(' &nbsp; ');
+    }
+  }
+
+  function renderTrajectories() {
+    const el = id('atlas-pane-trajectories');
+    if (!el) return;
+    if (!state.data) { el.innerHTML = '<div class="atlas-empty">Analyze a snapshot first.</div>'; return; }
+    const data = state.data;
+    const prompts = data.prompts || [];
+    if (!prompts.length) { el.innerHTML = '<div class="atlas-empty">No analysis prompts available.</div>'; return; }
+    const promptOptions = prompts.map((p, i) => '<option value="' + i + '"' + (i === state.prompt ? ' selected' : '') + '>' + h(p.text) + '</option>').join('');
+    const maxLayer = data.meta.layers.length - 1;
+    const dims = data.meta.n_embd;
+    function dimOptions(selected) {
+      return Array.from({ length: dims }, (_, i) => '<option value="' + i + '"' + (i === selected ? ' selected' : '') + '>' + i + '</option>').join('');
+    }
+    el.innerHTML =
+      '<div class="atlas-card wide"><h3>Residual trajectories</h3>' +
+        '<div class="atlas-caption">Each line is one token. It starts at the embedding stream and is rewritten by every block. The selected stream is ringed. This is the same sentence you saw in the graph, now travelling through the model; the residual stream is a shared linear channel (Elhage et al., 2021).</div>' +
+        '<div class="atlas-controls"><label>sentence <select id="atlas-prompt">' + promptOptions + '</select></label>' +
+        '<label>stream <input id="atlas-tlayer" type="range" min="0" max="' + maxLayer + '" value="' + state.trajLayer + '"></label>' +
+        '<span class="val" id="atlas-tlayer-val">' + h(data.meta.layers[state.trajLayer]) + '</span>' +
+        '<label>view <select id="atlas-tview"><option value="2d"' + (state.trajView === '2d' ? ' selected' : '') + '>2D PCA</option><option value="3d"' + (state.trajView === '3d' ? ' selected' : '') + '>3D PCA</option></select></label>' +
+        '<label>color <select id="atlas-tcolor"><option value="layer"' + (state.trajColor === 'layer' ? ' selected' : '') + '>by stream</option><option value="token"' + (state.trajColor === 'token' ? ' selected' : '') + '>by token</option></select></label></div>' +
+        '<canvas id="atlas-traj-canvas" class="atlas-canvas" style="height:500px"></canvas>' +
+        '<div class="atlas-equation">' + math('H_0=\\mathrm{Embed}(x)+\\mathrm{Pos},\\qquad H_{l+1}=H_l+\\mathrm{Attn}_l(H_l)+\\mathrm{MLP}_l(H_l)', true) + '</div>' +
+      '</div>' +
+      '<div class="atlas-grid two">' +
+        '<div class="atlas-card"><h3>Raw residual stream</h3>' +
+          '<div class="atlas-caption">The selected stream as a matrix: rows are tokens, columns are the real coordinates. No PCA, no projection. Hover any cell for its value.</div>' +
+          '<canvas id="atlas-res-canvas" class="atlas-canvas heat" style="height:330px"></canvas>' +
+          '<div class="atlas-equation">' + math('H_l\\in\\mathbb{R}^{T\\times C}', true) + '</div>' +
+        '</div>' +
+        '<div class="atlas-card"><h3>Real dimension slice</h3>' +
+          '<div class="atlas-caption">Two or three actual coordinates of the residual stream. PCA shows the biggest variance; this shows the axes themselves.</div>' +
+          '<div class="atlas-controls"><label>x <select id="atlas-dimx">' + dimOptions(state.dimX) + '</select></label>' +
+          '<label>y <select id="atlas-dimy">' + dimOptions(state.dimY) + '</select></label>' +
+          '<label>z <select id="atlas-dimz">' + dimOptions(state.dimZ) + '</select></label>' +
+          '<label>view <select id="atlas-dimview"><option value="2d"' + (state.dimView === '2d' ? ' selected' : '') + '>2D</option><option value="3d"' + (state.dimView === '3d' ? ' selected' : '') + '>3D</option></select></label></div>' +
+          '<canvas id="atlas-dim-canvas" class="atlas-canvas" style="height:330px"></canvas>' +
+          '<div class="atlas-equation">' + math('\\pi_{ijk}(H_l)=(H_l[\\cdot,i],H_l[\\cdot,j],H_l[\\cdot,k])', true) + '</div>' +
+        '</div>' +
+      '</div>';
+    const promptSel = id('atlas-prompt');
+    const layerRange = id('atlas-tlayer');
+    const layerVal = id('atlas-tlayer-val');
+    const viewSel = id('atlas-tview');
+    const colorSel = id('atlas-tcolor');
+    function drawAll() {
+      const prompt = prompts[state.prompt];
+      state.trajLayer = Math.min(state.trajLayer, prompt.pca.length - 1);
+      drawTrajectory(prompt);
+      drawResidual(prompt);
+      drawDims(prompt);
+      if (layerVal) layerVal.textContent = data.meta.layers[state.trajLayer];
+    }
+    if (promptSel) promptSel.addEventListener('change', () => { state.prompt = Number(promptSel.value); drawAll(); });
+    if (layerRange) layerRange.addEventListener('input', () => { state.trajLayer = Number(layerRange.value); drawAll(); });
+    if (viewSel) viewSel.addEventListener('change', () => { state.trajView = viewSel.value; drawAll(); });
+    if (colorSel) colorSel.addEventListener('change', () => { state.trajColor = colorSel.value; drawAll(); });
+    ['x', 'y', 'z'].forEach((axis, i) => {
+      const sel = id('atlas-dim' + axis);
+      if (!sel) return;
+      sel.addEventListener('change', () => {
+        if (i === 0) state.dimX = Number(sel.value);
+        if (i === 1) state.dimY = Number(sel.value);
+        if (i === 2) state.dimZ = Number(sel.value);
+        drawDims(prompts[state.prompt]);
+      });
+    });
+    const dimView = id('atlas-dimview');
+    if (dimView) dimView.addEventListener('change', () => { state.dimView = dimView.value; drawDims(prompts[state.prompt]); });
+    drawAll();
+    renderMathIn(el);
+  }
+
+  function drawTrajectory(prompt) {
+    const canvas = id('atlas-traj-canvas');
+    if (!canvas) return;
+    const layers = state.data.meta.layers;
+    const points = [];
+    const lines = [];
+    const T = prompt.labels.length;
+    for (let pos = 0; pos < T; pos++) {
+      const path = [];
+      for (let l = 0; l < layers.length; l++) {
+        const c = prompt.pca[l][pos] || [0, 0, 0];
+        path.push({ x: c[0], y: c[1], z: c[2] });
+      }
+      if (state.trajColor === 'layer') {
+        for (let l = 0; l < layers.length - 1; l++) {
+          lines.push({ points: [path[l], path[l + 1]], color: layerColor(l + 1, layers.length), width: 1.15, alpha: 0.42 });
+        }
+      } else {
+        lines.push({ points: path, color: tokenColor(prompt.labels[pos]), width: 1.2, alpha: 0.48 });
+      }
+      for (let l = 0; l < layers.length; l++) {
+        const selected = l === state.trajLayer;
+        points.push({
+          x: path[l].x, y: path[l].y, z: path[l].z,
+          color: state.trajColor === 'layer' ? layerColor(l, layers.length) : tokenColor(prompt.labels[pos]),
+          r: selected ? 4.6 : 2.4,
+          alpha: selected ? 1 : 0.55,
+          ring: selected,
+          label: selected ? prompt.labels[pos] : null,
+          html: '<b>' + h(shortToken(prompt.labels[pos])) + '</b><br>position ' + pos + ' · ' + h(layers[l])
+        });
+      }
+    }
+    const opts = { height: 500, labels: true, labelSize: 9.5 };
+    if (state.trajView === '3d') draw3D(canvas, { points, lines }, opts);
+    else draw2D(canvas, { points, lines }, opts);
+  }
+
+  function drawResidual(prompt) {
+    const canvas = id('atlas-res-canvas');
+    if (!canvas) return;
+    const matrix = prompt.states[state.trajLayer] || [];
+    drawHeatmap(canvas, matrix, {
+      height: 330, kind: 'diverging',
+      rowLabels: prompt.labels, colLabels: Array.from({ length: (matrix[0] || []).length }, (_, i) => String(i)),
+      rowEvery: 1, colEvery: Math.max(1, Math.ceil((matrix[0] || []).length / 12)), hitLabel: true
+    });
+  }
+
+  function drawDims(prompt) {
+    const canvas = id('atlas-dim-canvas');
+    if (!canvas) return;
+    const matrix = prompt.states[state.trajLayer] || [];
+    const points = matrix.map((row, pos) => ({
+      x: row[state.dimX] || 0, y: row[state.dimY] || 0, z: row[state.dimZ] || 0,
+      color: tokenColor(prompt.labels[pos]), r: 4.5, label: prompt.labels[pos],
+      html: '<b>' + h(shortToken(prompt.labels[pos])) + '</b><br>(' + state.dimX + ',' + state.dimY + ',' + state.dimZ + ') = (' +
+        fmt(row[state.dimX], 3) + ', ' + fmt(row[state.dimY], 3) + ', ' + fmt(row[state.dimZ], 3) + ')'
+    }));
+    if (state.dimView === '3d') draw3D(canvas, { points, lines: [] }, { height: 330, labels: true, labelSize: 9 });
+    else draw2D(canvas, { points, lines: [] }, { height: 330, labels: true, labelSize: 9 });
+  }
+
+  function renderCircuits() {
+    const el = id('atlas-pane-circuits');
+    if (!el) return;
+    if (!state.data) { el.innerHTML = '<div class="atlas-empty">Analyze a snapshot first.</div>'; return; }
+    const data = state.data;
+    const prompts = data.prompts || [];
+    const prompt = prompts[state.prompt] || prompts[0];
+    if (!prompt) { el.innerHTML = '<div class="atlas-empty">No prompts.</div>'; return; }
+    const layers = data.meta.layers;
+    const nHead = data.meta.n_head;
+    const nBlock = data.meta.n_layer;
+    const promptOptions = prompts.map((p, i) => '<option value="' + i + '"' + (i === state.prompt ? ' selected' : '') + '>' + h(p.text) + '</option>').join('');
+    const layerOptions = layers.slice(1).map((name, i) => '<option value="' + i + '"' + (i === Math.min(state.block, nBlock - 1) ? ' selected' : '') + '>' + h(name) + '</option>').join('');
+    const headOptions = Array.from({ length: nHead }, (_, i) => '<option value="' + i + '"' + (i === Math.min(state.head, nHead - 1) ? ' selected' : '') + '>head ' + i + '</option>').join('');
+    el.innerHTML =
+      '<div class="atlas-grid two">' +
+        '<div class="atlas-card"><h3>Attention heads</h3>' +
+          '<div class="atlas-caption">Rows are query positions, columns are key positions. Each head is a learned routing matrix. Use the head selector to compare circuits.</div>' +
+          '<div class="atlas-controls"><label>sentence <select id="atlas-cprompt">' + promptOptions + '</select></label>' +
+          '<label>block <select id="atlas-clayer">' + layerOptions + '</select></label>' +
+          '<label>head <select id="atlas-chead">' + headOptions + '</select></label></div>' +
+          '<canvas id="atlas-attn-canvas" class="atlas-canvas heat" style="height:330px"></canvas>' +
+          '<h3 style="margin-top:14px">Last-query attention by head</h3><canvas id="atlas-attn-all-canvas" class="atlas-canvas heat" style="height:210px"></canvas>' +
+          '<h3 style="margin-top:14px">Head role fingerprints</h3><canvas id="atlas-head-roles-canvas" class="atlas-canvas heat" style="height:300px"></canvas>' +
+          '<div class="atlas-caption" style="margin-top:4px">Average previous-token attention, self-attention, normalized attention entropy and attention to the first content token. These four numbers give each head a readable role before you inspect its full matrix.</div>' +
+          '<div class="atlas-equation">' + math('\\mathrm{Attn}_h=\\mathrm{softmax}\\left(\\frac{Q_hK_h^\\top}{\\sqrt{d_h}}\\right),\\quad \\mathrm{head}_h=\\mathrm{Attn}_hV_h', true) + '</div>' +
+        '</div>' +
+        '<div class="atlas-card"><h3>Feed-forward network</h3>' +
+          '<div class="atlas-caption">Post-GELU hidden activations of the FFN. This is where the model can write factual associations into the residual stream. Bright cells are active features (Meng et al., 2022).</div>' +
+          '<div class="atlas-controls"><label>block <select id="atlas-flayer">' + layerOptions + '</select></label></div>' +
+          '<canvas id="atlas-ffn-canvas" class="atlas-canvas heat" style="height:300px"></canvas>' +
+          '<div id="atlas-ffn-top" class="atlas-human" style="margin-top:8px"></div>' +
+          '<h3 style="margin-top:14px">Token geometry in FFN space</h3><canvas id="atlas-ffn-pca" class="atlas-canvas" style="height:260px"></canvas>' +
+          '<div class="atlas-equation">' + math('\\mathrm{FFN}(x)=W_2\\,\\mathrm{GELU}(W_1x+b_1)+b_2', true) + '</div>' +
+        '</div>' +
+      '</div>' +
+      '<div class="atlas-grid two">' +
+        '<div class="atlas-card"><h3>Layer similarity · linear CKA</h3>' +
+          '<div class="atlas-caption">Centered kernel alignment between the token representations of every stream. High values mean the geometry is preserved; low values mean the block rewrites it (Kornblith et al., 2019).</div>' +
+          '<canvas id="atlas-cka-canvas" class="atlas-canvas heat" style="height:330px"></canvas>' +
+          '<div class="atlas-equation">' + math('\\mathrm{CKA}(X,Y)=\\frac{\\langle X_cX_c^\\top,\\,Y_cY_c^\\top\\rangle_F}{\\|X_cX_c^\\top\\|_F\\,\\|Y_cY_c^\\top\\|_F}', true) + '</div>' +
+        '</div>' +
+        '<div class="atlas-card"><h3>Logit lens</h3>' +
+          '<div class="atlas-caption">Apply the final norm and the unembedding to every stream. The table reads the residual stream as a next-token distribution, layer by layer (logit lens, nostalgebraist 2020).</div>' +
+          '<div id="atlas-lens" style="overflow:auto"></div>' +
+          '<div class="atlas-equation">' + math('p_l(\\cdot\\mid x)=\\mathrm{softmax}\\left(W_U\\,\\mathrm{LN}_f(H_l)\\right)', true) + '</div>' +
+        '</div>' +
+      '</div>' +
+      '<div class="atlas-card"><h3>Attention rollout</h3>' +
+        '<div class="atlas-caption">Attention weights mix across layers. Attention rollout composes the head-averaged attention matrices with the residual identity, so the final row estimates how much each input token still reaches the last position (Abnar &amp; Zuidema, 2020).</div>' +
+        '<canvas id="atlas-rollout-canvas" class="atlas-canvas heat" style="height:300px"></canvas>' +
+        '<div class="atlas-equation">' + math('\\tilde{A}_l=0.5A_l+0.5I,\\qquad R=\\prod_{l=1}^{L}\\tilde{A}_l', true) + '</div>' +
+      '</div>';
+    const promptSel = id('atlas-cprompt');
+    const layerSel = id('atlas-clayer');
+    const headSel = id('atlas-chead');
+    const fLayer = id('atlas-flayer');
+    function drawCircuits() {
+      const p = prompts[state.prompt] || prompts[0];
+      const layer = Math.min(state.block, nBlock - 1);
+      const head = Math.min(state.head, nHead - 1);
+      drawAttention(p, layer, head);
+      drawAttentionAll(p, layer);
+      drawHeadRoles(p);
+      drawFFN(p, layer);
+      drawCKA();
+      drawLens(p);
+      drawRollout(p);
+    }
+    if (promptSel) promptSel.addEventListener('change', () => { state.prompt = Number(promptSel.value); drawCircuits(); });
+    if (layerSel) layerSel.addEventListener('change', () => { state.block = Number(layerSel.value); if (fLayer) fLayer.value = String(state.block); drawCircuits(); });
+    if (headSel) headSel.addEventListener('change', () => { state.head = Number(headSel.value); drawCircuits(); });
+    if (fLayer) fLayer.addEventListener('change', () => { state.block = Number(fLayer.value); if (layerSel) layerSel.value = String(state.block); drawCircuits(); });
+    drawCircuits();
+    renderMathIn(el);
+  }
+
+  function drawAttention(prompt, layer, head) {
+    const canvas = id('atlas-attn-canvas');
+    if (!canvas) return;
+    const matrix = (prompt.attention[layer] || [])[head] || [];
+    drawHeatmap(canvas, matrix, {
+      height: 330, kind: 'sequential', from: '#0b1220', to: '#38bdf8',
+      rowLabels: prompt.labels, colLabels: prompt.labels, rowEvery: 1,
+      colEvery: Math.max(1, Math.ceil((prompt.labels.length) / 10)), hitLabel: true
+    });
+  }
+
+  function drawAttentionAll(prompt, layer) {
+    const canvas = id('atlas-attn-all-canvas');
+    if (!canvas) return;
+    const heads = prompt.attention[layer] || [];
+    if (!heads.length) return;
+    const last = heads.map(head => head[head.length - 1] || []);
+    const rows = last.map((_, i) => 'h' + i);
+    drawHeatmap(canvas, last, {
+      height: 210, kind: 'sequential', from: '#0b1220', to: '#a78bfa',
+      rowLabels: rows, colLabels: prompt.labels, rowEvery: 1,
+      colEvery: Math.max(1, Math.ceil((prompt.labels.length) / 10)), hitLabel: true
+    });
+  }
+
+  function drawHeadRoles(prompt) {
+    const canvas = id('atlas-head-roles-canvas');
+    if (!canvas || !prompt.attention) return;
+    const T = prompt.labels.length;
+    const words = prompt.labels.map((label, i) => ({ label, i })).filter(item =>
+      /^[a-z]+$/.test(item.label) && !['a', 'an', 'the', 'every', 'if', 'not', 'is', 'can', 'has', 'so', 'then'].includes(item.label)
+    );
+    const subjectIndex = words.length ? words[0].i : Math.min(2, T - 1);
+    const matrix = [];
+    const rows = [];
+    prompt.attention.forEach((heads, layer) => {
+      heads.forEach((att, head) => {
+        let prev = 0, self = 0, entropy = 0;
+        att.forEach((row, i) => {
+          const total = row.reduce((sum, value) => sum + (value || 0), 0) || 1;
+          if (i > 0) prev += (row[i - 1] || 0) / total;
+          self += (row[i] || 0) / total;
+          let h = 0;
+          row.forEach(value => { const p = (value || 0) / total; if (p > 1e-12) h -= p * Math.log(p); });
+          entropy += h / Math.log(Math.max(2, T));
+        });
+        const lastRow = att[T - 1] || [];
+        const subject = lastRow[subjectIndex] || 0;
+        matrix.push([prev / T, self / T, entropy / T, subject]);
+        rows.push('l' + (layer + 1) + 'h' + head);
+      });
+    });
+    drawHeatmap(canvas, matrix, {
+      height: 300, kind: 'sequential', from: '#0b1220', to: '#38bdf8',
+      rowLabels: rows, colLabels: ['prev', 'self', 'entropy', 'subject'], rowEvery: 1, colEvery: 1, hitLabel: true
+    });
+  }
+
+  function drawFFN(prompt, layer) {
+    const canvas = id('atlas-ffn-canvas');
+    if (!canvas) return;
+    const matrix = prompt.mlp[layer] || [];
+    if (!matrix.length) return;
+    drawHeatmap(canvas, matrix, {
+      height: 330, kind: 'sequential', from: '#0b1220', to: '#a78bfa',
+      rowLabels: prompt.labels, colLabels: Array.from({ length: matrix[0].length }, (_, i) => String(i)),
+      rowEvery: 1, colEvery: Math.max(1, Math.ceil(matrix[0].length / 14)), hitLabel: true
+    });
+    const top = id('atlas-ffn-top');
+    if (!top) return;
+    const last = matrix[matrix.length - 1] || [];
+    const ranked = last.map((value, unit) => ({ unit, value })).sort((a, b) => Math.abs(b.value) - Math.abs(a.value)).slice(0, 8);
+    top.innerHTML = '<b>top units at the last token</b><br>' + ranked.map(item => '<span class="atlas-badge">unit ' + item.unit + '</span> ' + fmt(item.value, 3)).join(' &nbsp; ');
+    const scatter = id('atlas-ffn-pca');
+    if (scatter) {
+      const coords = pca2Rows(matrix);
+      const points = coords.map((c, pos) => ({
+        x: c[0], y: c[1], z: 0, color: tokenColor(prompt.labels[pos]), r: 4.4,
+        label: prompt.labels[pos], html: '<b>' + h(shortToken(prompt.labels[pos])) + '</b><br>FFN ' + h(state.data.meta.layers[layer + 1])
+      }));
+      draw2D(scatter, { points, lines: [] }, { height: 260, labels: true, labelSize: 9 });
+    }
+  }
+
+  function matrixMultiply(a, b) {
+    const n = a.length, m = b[0].length, p = b.length;
+    const out = Array.from({ length: n }, () => new Array(m).fill(0));
+    for (let i = 0; i < n; i++) {
+      for (let k = 0; k < p; k++) {
+        const value = a[i][k];
+        if (!value) continue;
+        for (let j = 0; j < m; j++) out[i][j] += value * b[k][j];
+      }
+    }
+    return out;
+  }
+
+  function attentionRollout(prompt) {
+    const layers = prompt.attention || [];
+    const T = (prompt.labels || []).length;
+    if (!layers.length || !T) return [];
+    let result = Array.from({ length: T }, (_, i) => Array.from({ length: T }, (_, j) => i === j ? 1 : 0));
+    layers.forEach(heads => {
+      if (!heads.length) return;
+      const averaged = Array.from({ length: T }, () => new Array(T).fill(0));
+      heads.forEach(head => {
+        for (let i = 0; i < T; i++) {
+          for (let j = 0; j < T; j++) averaged[i][j] += (head[i][j] || 0) / heads.length;
+        }
+      });
+      for (let i = 0; i < T; i++) {
+        for (let j = 0; j < T; j++) averaged[i][j] = 0.5 * averaged[i][j] + (i === j ? 0.5 : 0);
+      }
+      result = matrixMultiply(averaged, result);
+    });
+    return result.map(row => {
+      const total = row.reduce((sum, value) => sum + value, 0) || 1;
+      return row.map(value => value / total);
+    });
+  }
+
+  function drawRollout(prompt) {
+    const canvas = id('atlas-rollout-canvas');
+    if (!canvas) return;
+    const matrix = attentionRollout(prompt);
+    drawHeatmap(canvas, matrix, {
+      height: 300, kind: 'sequential', from: '#0b1220', to: '#38bdf8',
+      rowLabels: prompt.labels, colLabels: prompt.labels, rowEvery: 1,
+      colEvery: Math.max(1, Math.ceil((prompt.labels.length) / 10)), hitLabel: true
+    });
+  }
+
+  function drawCKA() {
+    const canvas = id('atlas-cka-canvas');
+    if (!canvas || !state.data) return;
+    const cka = state.data.cka || [];
+    drawHeatmap(canvas, cka, {
+      height: 330, kind: 'sequential', from: '#0b1220', to: '#34d399',
+      rowLabels: state.data.meta.layers, colLabels: state.data.meta.layers,
+      rowEvery: 1, colEvery: 1, hitLabel: true
+    });
+  }
+
+  function drawLens(prompt) {
+    const el = id('atlas-lens');
+    if (!el) return;
+    const layers = state.data.meta.layers;
+    const lens = prompt.logit_lens || [];
+    if (!lens.length) { el.innerHTML = '<div class="atlas-empty">no lens data</div>'; return; }
+    let html = '<table class="atlas-table"><thead><tr><th>token</th>' + layers.map(name => '<th>' + h(name) + '</th>').join('') + '</tr></thead><tbody>';
+    prompt.labels.forEach((token, pos) => {
+      html += '<tr><td><code>' + h(shortToken(token)) + '</code></td>';
+      layers.forEach((_, li) => {
+        const cell = (lens[li] && lens[li][pos] && lens[li][pos][0]) || null;
+        if (!cell) { html += '<td class="muted">–</td>'; return; }
+        const alpha = clamp(Number(cell.p || 0) * 2.2, 0.04, 0.55);
+        html += '<td style="background:rgba(56,189,248,' + alpha.toFixed(3) + ')">' + h(shortToken(cell.token)) + '<br><span class="muted">' + fmt(cell.p, 2) + '</span></td>';
+      });
+      html += '</tr>';
+    });
+    html += '</tbody></table>';
+    el.innerHTML = html;
+  }
+
+  function renderEvidence() {
+    const el = id('atlas-pane-evidence');
+    if (!el) return;
+    if (!state.data) { el.innerHTML = '<div class="atlas-empty">Analyze a snapshot first.</div>'; return; }
+    const data = state.data;
+    const metrics = data.metrics || [];
+    const steer = data.steering;
+    let bestAcc = null, bestStruct = null, bestConc = null;
+    metrics.forEach(m => {
+      if (m.parent_accuracy != null && (!bestAcc || m.parent_accuracy > bestAcc.parent_accuracy)) bestAcc = m;
+      if (m.structure_correlation != null && (!bestStruct || m.structure_correlation > bestStruct.structure_correlation)) bestStruct = m;
+      if (m.relation_concentration != null && (!bestConc || m.relation_concentration > bestConc.relation_concentration)) bestConc = m;
+    });
+    const layerOptions = (data.meta.layers).map((name, i) => '<option value="' + i + '"' + (i === (state.steerLayer >= 0 ? state.steerLayer : data.meta.layers.length - 1) ? ' selected' : '') + '>' + h(name) + '</option>').join('');
+    const probeBelow = bestAcc && bestAcc.parent_accuracy != null && bestAcc.parent_baseline != null && bestAcc.parent_accuracy < bestAcc.parent_baseline;
+    const evidence =
+      '<div class="atlas-note warn">Tiny-model caveat: these are measurements on the current CPU transformer, not a proof about large models. Always compare the probe with its majority baseline and the steering effect with its sampling noise.</div>' +
+      '<div class="atlas-note">' +
+        '<b>Where does “cat is an animal” live?</b> ' +
+        'The parent probe peaks at <b>' + h(bestAcc ? bestAcc.layer : '–') + '</b> with ' +
+        (bestAcc && bestAcc.parent_accuracy != null ? (bestAcc.parent_accuracy * 100).toFixed(0) + '%' : '–') +
+        ' (baseline ' + (bestAcc && bestAcc.parent_baseline != null ? (bestAcc.parent_baseline * 100).toFixed(0) + '%' : '–') + ')' +
+        (probeBelow ? ' — still below baseline, so this checkpoint has not yet formed a clean linear parent read-out' : '') + '. ' +
+        'The strongest structural alignment is at <b>' + h(bestStruct ? bestStruct.layer : '–') + '</b> (ρ = ' + (bestStruct && bestStruct.structure_correlation != null ? bestStruct.structure_correlation.toFixed(3) : '–') + '). ' +
+        (steer ? 'Adding the mean is-a direction to the last position moves p(<b>' + h(steer.target) + '</b>) by <b>' + fmt(steer.total_effect, 3) + '</b> at the final stream.' : '') +
+      '</div>' +
+      '<div class="atlas-caption">The probe is a leave-one-out nearest-centroid classifier on concept vectors. The steering curve is causal: we add α times the mean parent−child direction at the selected stream and run the rest of the network.</div>';
+    el.innerHTML =
+      '<div class="atlas-card wide"><h3>Where is the relation stored?</h3>' + evidence +
+        '<div class="atlas-controls"><label>steering stream <select id="atlas-steer-layer">' + layerOptions + '</select></label></div>' +
+        '<canvas id="atlas-steer-canvas" class="atlas-canvas" style="height:320px"></canvas>' +
+        '<div class="atlas-legend"><span><i style="background:#38bdf8"></i>α · relation direction</span><span><i style="background:#fb7185"></i>selected stream</span></div>' +
+        '<div class="atlas-equation">' + math('H_l \\leftarrow H_l + \\alpha\\,d_{\\mathrm{is\\text{-}a}},\\qquad d=\\frac{1}{|E|}\\sum_{(u\\to v)\\in E}\\frac{h_l(v)-h_l(u)}{\\|h_l(v)-h_l(u)\\|}', true) + '</div>' +
+      '</div>' +
+      '<div class="atlas-grid two">' +
+        '<div class="atlas-card"><h3>Parent probe by stream</h3>' +
+          '<div class="atlas-caption">Accuracy of reading the parent concept from the child concept vector, versus the majority-class baseline. This is a linear read-out, not a retraining of the transformer (linear probe; Alain & Bengio, 2016).</div>' +
+          '<canvas id="atlas-probe-canvas" class="atlas-canvas" style="height:280px"></canvas>' +
+          '<div class="atlas-equation">' + math('\\hat{y}=\\arg\\min_{c}\\|h_l(u)-\\mu_l(c)\\|_2', true) + '</div>' +
+        '</div>' +
+        '<div class="atlas-card"><h3>Linearity by stream</h3>' +
+          '<div class="atlas-caption">Relation concentration and structural correlation across streams. A coherent world model should show a readable rise, not noise.</div>' +
+          '<canvas id="atlas-linearity-canvas" class="atlas-canvas" style="height:280px"></canvas>' +
+          '<div class="atlas-equation">' + math('R_l=\\left\\|\\frac{1}{|E|}\\sum_{(u\\to v)}\\frac{h_l(v)-h_l(u)}{\\|h_l(v)-h_l(u)\\|}\\right\\|_2', true) + '</div>' +
+        '</div>' +
+      '</div>' +
+      '<div class="atlas-card wide"><h3>The chain cat → mammal → animal → thing</h3>' +
+        '<div class="atlas-caption">Three next-token predictions, read out of every layer. If the model stores the taxonomy as a compositional chain, the target probability should rise as the residual stream is rewritten.</div>' +
+        '<canvas id="atlas-chain-canvas" class="atlas-canvas" style="height:280px"></canvas>' +
+        '<div id="atlas-chain-legend" class="atlas-legend"></div>' +
+        '<div class="atlas-equation">' + math('p_l(\\mathrm{parent}\\mid \\mathrm{child\\ is\\ a})=\\mathrm{softmax}(W_U\\,\\mathrm{LN}_f(H_l))[\\mathrm{parent}]', true) + '</div>' +
+      '</div>' +
+      '<div class="atlas-card wide"><h3>Direct logit attribution</h3>' +
+        '<div class="atlas-caption" id="atlas-dla-caption">Which component writes the target logit? The bar decomposition projects the embedding and every attention/MLP write onto the unembedding direction of the target minus a competitor. This is a first-order causal read-out of the relation.</div>' +
+        '<canvas id="atlas-dla-canvas" class="atlas-canvas" style="height:300px"></canvas>' +
+        '<div class="atlas-equation">' + math('\\mathrm{logit}(t)-\\mathrm{logit}(c)\\approx\\sum_j w_j\\cdot(E_t-E_c),\\quad w_j\\in\\{\\mathrm{embed},\\mathrm{attn}_l,\\mathrm{mlp}_l\\}', true) + '</div>' +
+      '</div>' +
+      '<div class="atlas-card wide"><h3>Tuned lens vs logit lens</h3>' +
+        '<div class="atlas-caption">The logit lens applies the final unembedding directly; the tuned lens first fits a layer-specific affine translator to the final hidden state on the analysed sentences. Divergence shows where the direct read-out is brittle (Belrose et al., 2023).</div>' +
+        '<div class="atlas-controls"><label>chain link <select id="atlas-tuned-link"></select></label></div>' +
+        '<canvas id="atlas-tuned-canvas" class="atlas-canvas" style="height:280px"></canvas>' +
+        '<div class="atlas-legend"><span><i style="background:#fbbf24"></i>logit lens</span><span><i style="background:#34d399"></i>tuned lens</span></div>' +
+      '</div>';
+    const steerSel = id('atlas-steer-layer');
+    if (steerSel) steerSel.addEventListener('change', () => { state.steerLayer = Number(steerSel.value); drawSteering(); });
+    drawSteering();
+    drawProbe();
+    drawLinearity();
+    drawChain();
+    drawDla();
+    drawTuned();
+    renderMathIn(el);
+  }
+
+  function drawDla() {
+    const canvas = id('atlas-dla-canvas');
+    if (!canvas || !state.data || !state.data.dla) return;
+    const dla = state.data.dla;
+    const labels = ['embedding'];
+    const values = [dla.embedding];
+    const colors = ['#fbbf24'];
+    (dla.components || []).forEach(item => {
+      labels.push(item.layer + ' attn');
+      values.push(item.attention);
+      colors.push('#38bdf8');
+      labels.push(item.layer + ' MLP');
+      values.push(item.mlp);
+      colors.push('#a78bfa');
+    });
+    drawSignedBars(canvas, labels, values, { height: 300, colors: colors });
+    const caption = id('atlas-dla-caption');
+    if (caption) {
+      caption.innerHTML = 'Prompt <b>' + h(dla.prompt) + '</b>. Target <b>' + h(dla.target) +
+        '</b>, competitor <b>' + h(dla.competitor) + '</b>. Measured logit difference <b>' +
+        fmt(dla.actual_logit_difference, 3) + '</b>; first-order projection <b>' + fmt(dla.total, 3) +
+        '</b>. Positive values push the target over the competitor.';
+    }
+  }
+
+  function drawTuned() {
+    const canvas = id('atlas-tuned-canvas');
+    if (!canvas || !state.data || !state.data.tuned_lens) return;
+    const tuned = state.data.tuned_lens;
+    const chain = tuned.chain || [];
+    const select = id('atlas-tuned-link');
+    if (!chain.length) return;
+    if (select && select.options.length !== chain.length) {
+      select.innerHTML = chain.map((link, i) => '<option value="' + i + '">' + h(link.child) + ' → ' + h(link.parent) + '</option>').join('');
+      select.value = '0';
+      select.addEventListener('change', drawTuned);
+    }
+    const linkIndex = select ? Number(select.value) : 0;
+    const link = chain[Math.min(linkIndex, chain.length - 1)];
+    const series = [
+      { color: '#fbbf24', width: 2.0, alpha: 0.9, points: (link.logit || []).map((value, i) => [i, value == null ? 0 : value]) },
+      { color: '#34d399', width: 2.4, points: (link.tuned || []).map((value, i) => [i, value == null ? 0 : value]) }
+    ];
+    drawLineChart(canvas, series, { height: 280, xMin: 0, xMax: Math.max(1, (link.logit || []).length - 1), yMin: 0, yMax: 1, xlabel: 'stream index', ylabel: 'p(target)' });
+  }
+
+  function drawChain() {
+    const canvas = id('atlas-chain-canvas');
+    if (!canvas || !state.data) return;
+    const chain = state.data.chain || [];
+    const layers = state.data.meta.layers || [];
+    const legend = id('atlas-chain-legend');
+    if (!chain.length) {
+      if (legend) legend.innerHTML = '<span class="muted">No chain available for this ontology.</span>';
+      return;
+    }
+    const palette = ['#38bdf8', '#a78bfa', '#f472b6', '#fbbf24', '#34d399'];
+    const series = chain.map((link, i) => ({
+      color: palette[i % palette.length],
+      width: 2.2,
+      points: link.probs.map((value, l) => [l, value == null ? 0 : value])
+    }));
+    drawLineChart(canvas, series, {
+      height: 280, xMin: 0, xMax: Math.max(1, layers.length - 1), yMin: 0, yMax: 1,
+      xlabel: 'stream', ylabel: 'p(target)'
+    });
+    if (legend) {
+      legend.innerHTML = chain.map((link, i) =>
+        '<span><i style="background:' + palette[i % palette.length] + '"></i>' +
+        h(link.child) + ' → ' + h(link.parent) + ' <span class="muted">(' + h(link.prompt) + ')</span></span>'
+      ).join('');
+    }
+  }
+
+  function drawSteering() {
+    const canvas = id('atlas-steer-canvas');
+    if (!canvas || !state.data || !state.data.steering) return;
+    const steer = state.data.steering;
+    const selected = state.steerLayer >= 0 ? state.steerLayer : state.data.meta.layers.length - 1;
+    const series = steer.curves.map((curve, layer) => ({
+      color: layer === selected ? '#fb7185' : '#38bdf8',
+      width: layer === selected ? 2.8 : 1.1,
+      alpha: layer === selected ? 1 : 0.34,
+      points: curve.map((value, i) => [steer.alphas[i], value])
+    }));
+    drawLineChart(canvas, series, { height: 320, xMin: -2, xMax: 2, yMin: 0, yMax: null, xlabel: 'α · is-a direction', ylabel: 'p(target)' });
+  }
+
+  function drawProbe() {
+    const canvas = id('atlas-probe-canvas');
+    if (!canvas || !state.data) return;
+    const metrics = state.data.metrics || [];
+    drawGroupedBars(canvas, metrics.map(m => m.layer), [
+      { color: '#38bdf8', values: metrics.map(m => m.parent_accuracy) },
+      { color: '#64748b', values: metrics.map(m => m.parent_baseline) }
+    ], { height: 280, max: 1 });
+  }
+
+  function drawLinearity() {
+    const canvas = id('atlas-linearity-canvas');
+    if (!canvas || !state.data) return;
+    const metrics = state.data.metrics || [];
+    const series = [
+      { color: '#34d399', width: 2.1, points: metrics.map((m, i) => [i, m.relation_concentration == null ? 0 : m.relation_concentration]) },
+      { color: '#a78bfa', width: 2.1, points: metrics.map((m, i) => [i, m.structure_correlation == null ? 0 : m.structure_correlation]) }
+    ];
+    drawLineChart(canvas, series, { height: 280, xMin: 0, xMax: Math.max(1, metrics.length - 1), yMin: 0, yMax: 1, xlabel: 'stream', ylabel: 'score' });
+  }
+
+  function renderRaw() {
+    const el = id('atlas-pane-raw');
+    if (!el) return;
+    if (!state.data) { el.innerHTML = '<div class="atlas-empty">Analyze a snapshot first.</div>'; return; }
+    const data = state.data;
+    const serialized = JSON.stringify(data, null, 2);
+    const summary = [
+      ['snapshot step', data.meta.step],
+      ['sentences', data.prompts.length],
+      ['concepts', (data.nodes || []).length],
+      ['streams', data.meta.layers.length],
+      ['residual dim', data.meta.n_embd],
+      ['FFN hidden dim', data.meta.mlp_hidden],
+      ['heads per block', data.meta.n_head],
+      ['JSON bytes', serialized.length]
+    ].map(item => '<div class="atlas-metric"><div class="k">' + h(item[0]) + '</div><div class="v">' + h(item[1]) + '</div></div>').join('');
+    el.innerHTML =
+      '<div class="atlas-card"><h3>Complete data access</h3>' +
+        '<div class="atlas-caption">Every plot above is drawn from this single JSON object: raw residual streams, concept vectors, attention tensors, FFN activations, logit-lens rows, probes, CKA and steering curves. Download it and recompute anything yourself.</div>' +
+        '<div class="atlas-metrics">' + summary + '</div>' +
+        '<div class="atlas-controls"><button id="atlas-download-2" class="primary small">Download JSON</button><button id="atlas-copy-json" class="ghost">Copy JSON</button></div>' +
+        '<details open style="margin-top:10px"><summary class="atlas-human" style="cursor:pointer">preview first 6000 characters</summary><div class="atlas-code" id="atlas-raw-preview"></div></details>' +
+        '<h3 style="margin-top:18px">Methods &amp; sources</h3>' +
+        '<div class="atlas-human"><ul style="margin:0;padding-left:18px;line-height:1.8">' +
+          (data.citations || []).map(item => '<li><a href="' + h(item.url) + '" target="_blank" rel="noopener" style="color:#7dd3fc">' + h(item.label) + '</a></li>').join('') +
+        '</ul></div>' +
+      '</div>';
+    const preview = id('atlas-raw-preview');
+    if (preview) preview.textContent = serialized.slice(0, 6000);
+    const d2 = id('atlas-download-2');
+    if (d2) d2.addEventListener('click', downloadJSON);
+    const copy = id('atlas-copy-json');
+    if (copy) copy.addEventListener('click', () => {
+      if (navigator.clipboard) navigator.clipboard.writeText(serialized).then(() => { copy.textContent = 'Copied'; setTimeout(() => copy.textContent = 'Copy JSON', 1200); });
+    });
+    renderMathIn(el);
+  }
+
+  function renderTracePane() {
+    const el = id('atlas-pane-live');
+    if (!el) return;
+    el.innerHTML =
+      '<div class="atlas-card"><h3>Live residual stream monitor</h3>' +
+        '<div class="atlas-caption">Type a prompt, run the model, and watch the last-position residual stream for every generated token. This is the same forward pass that produces the prediction — nothing is post-hoc.</div>' +
+        '<div class="atlas-controls"><input id="atlas-trace-prompt" type="text" value="a cat is a" placeholder="prompt" autocomplete="off" style="min-width:240px">' +
+        '<label>max words <input id="atlas-trace-max" type="number" min="1" max="40" value="8" style="width:64px"></label>' +
+        '<label>temperature <input id="atlas-trace-temp" type="number" min="0" max="2" step="0.1" value="0.7" style="width:64px"></label>' +
+        '<button id="atlas-trace-run" class="primary small"' + (STATIC_SNAPSHOT ? ' disabled' : '') + '>Run &amp; trace</button></div>' +
+        '<div id="atlas-trace-out"><div class="atlas-empty">' + (STATIC_SNAPSHOT ? 'This is the static report. Open the live dashboard to trace new predictions.' : 'No prediction traced yet.') + '</div></div>' +
+      '</div>';
+    const run = id('atlas-trace-run');
+    if (run && !STATIC_SNAPSHOT) run.addEventListener('click', runLiveTrace);
+    const input = id('atlas-trace-prompt');
+    if (input) input.addEventListener('keydown', event => { if (event.key === 'Enter') runLiveTrace(); });
+  }
+
+  async function runLiveTrace() {
+    const promptEl = id('atlas-trace-prompt');
+    const out = id('atlas-trace-out');
+    const status = id('atlas-status');
+    if (!promptEl || !out) return;
+    const prompt = promptEl.value.trim();
+    if (!prompt) { out.innerHTML = '<div class="atlas-empty">enter a prompt</div>'; return; }
+    out.innerHTML = '<div class="atlas-loading"><span class="atlas-spinner"></span> running forward pass and capturing every layer …</div>';
+    try {
+      const query = new URLSearchParams({
+        prompt: prompt,
+        max_words: (id('atlas-trace-max') || {}).value || '8',
+        temperature: (id('atlas-trace-temp') || {}).value || '0.7',
+        trace: '1'
+      });
+      const res = await fetch('/predict?' + query.toString(), { cache: 'no-store' });
+      const data = await res.json();
+      if (data.error) throw new Error(data.error);
+      const header = '<div class="atlas-note"><b>' + h(data.prompt) + '</b> → <b>' + h(data.continuation) + '</b> · ' +
+        data.words + ' words · ' + (data.correct ? 'ontology check passed' : 'ontology check failed') + '</div>';
+      out.innerHTML = header + '<div class="atlas-trace-host"></div>';
+      renderTrace(data.trace, out.querySelector('.atlas-trace-host'), false);
+      if (status) status.textContent = 'Traced prediction at ' + new Date().toLocaleTimeString();
+    } catch (err) {
+      out.innerHTML = '<div class="atlas-empty">trace failed: ' + h(String(err.message || err)) + '</div>';
+    }
+  }
+
+  function renderTrace(trace, host, compact) {
+    if (!host) return;
+    if (!trace || !trace.steps || !trace.steps.length) {
+      host.innerHTML = '<div class="atlas-empty">No generated tokens to trace (the model stopped immediately).</div>';
+      return;
+    }
+    const layers = trace.layers || [];
+    const steps = trace.steps;
+    const height = compact ? 260 : 340;
+    host.innerHTML =
+      '<div class="atlas-trace-grid">' +
+        '<div class="atlas-trace-card"><h4>residual paths across layers</h4>' +
+          '<div class="atlas-controls"><label>view <select class="trace-view"><option value="2d">2D PCA</option><option value="3d">3D PCA</option></select></label></div>' +
+          '<canvas class="atlas-canvas trace-traj" style="height:' + height + 'px"></canvas>' +
+          (compact ? '' : '<div class="atlas-equation">' + math('H_l^{(t)}=\\mathrm{LN}_f(\\text{stream at generated token }t,\\text{ layer }l)', false) + '</div>') +
+        '</div>' +
+        '<div class="atlas-trace-card"><h4>logit lens · top token</h4><div class="trace-lens" style="overflow:auto"></div></div>' +
+      '</div>' +
+      '<div class="atlas-trace-grid">' +
+        '<div class="atlas-trace-card"><h4>residual norm by layer</h4><canvas class="atlas-canvas heat trace-heat" style="height:' + (compact ? 210 : 260) + 'px"></canvas></div>' +
+        '<div class="atlas-trace-card"><h4>attention of final token</h4><canvas class="atlas-canvas heat trace-attn" style="height:' + (compact ? 210 : 260) + 'px"></canvas></div>' +
+      '</div>' +
+      '<div class="atlas-trace-card" style="margin-top:14px"><h4>FFN top units · final token</h4><div class="trace-ffn atlas-human"></div></div>';
+    const viewSel = host.querySelector('.trace-view');
+    const canvas = host.querySelector('.trace-traj');
+    let view = '2d';
+    function drawPaths() {
+      if (!canvas) return;
+      const points = [];
+      const lines = [];
+      const count = steps.length;
+      steps.forEach((step, s) => {
+        const pca = trace.pca[s] || [];
+        const color = ramp(count <= 1 ? 0 : s / (count - 1), ['#38bdf8', '#a78bfa', '#f472b6', '#fbbf24']);
+        const path = pca.map(c => ({ x: c[0], y: c[1], z: c[2] }));
+        lines.push({ points: path, color: color, width: 1.5, alpha: 0.55 });
+        path.forEach((p, l) => {
+          points.push({
+            x: p.x, y: p.y, z: p.z, color: color, r: l === path.length - 1 ? 4.4 : 2.6,
+            alpha: 0.85, label: l === path.length - 1 ? step.token : null,
+            html: '<b>' + h(shortToken(step.token)) + '</b><br>' + h(layers[l] || ('layer ' + l)) + '<br>step ' + step.step
+          });
+        });
+      });
+      const opts = { height: height, labels: true, labelSize: 9 };
+      if (view === '3d') draw3D(canvas, { points, lines }, opts);
+      else draw2D(canvas, { points, lines }, opts);
+    }
+    if (viewSel) viewSel.addEventListener('change', () => { view = viewSel.value; drawPaths(); });
+    drawPaths();
+    // logit lens
+    const lensEl = host.querySelector('.trace-lens');
+    if (lensEl) {
+      let html = '<table class="atlas-table"><thead><tr><th>token</th>' + layers.map(l => '<th>' + h(l) + '</th>').join('') + '</tr></thead><tbody>';
+      steps.forEach(step => {
+        html += '<tr><td><code>' + h(shortToken(step.token)) + '</code></td>';
+        layers.forEach((_, l) => {
+          const cell = (step.logit_lens[l] || [])[0];
+          if (!cell) { html += '<td>–</td>'; return; }
+          const alpha = clamp(Number(cell.p || 0) * 2.0, 0.03, 0.5);
+          html += '<td style="background:rgba(56,189,248,' + alpha.toFixed(3) + ')">' + h(shortToken(cell.token)) + '<br><span class="muted">' + fmt(cell.p, 2) + '</span></td>';
+        });
+        html += '</tr>';
+      });
+      html += '</tbody></table>';
+      lensEl.innerHTML = html;
+    }
+    // residual norm
+    const heat = host.querySelector('.trace-heat');
+    if (heat) {
+      const matrix = steps.map(step => (step.states || []).map(state => Math.sqrt((state || []).reduce((s, v) => s + v * v, 0))));
+      drawHeatmap(heat, matrix, {
+        height: compact ? 210 : 260, kind: 'sequential', from: '#0b1220', to: '#38bdf8',
+        rowLabels: steps.map(step => step.token), colLabels: layers, rowEvery: 1, colEvery: 1, hitLabel: true
+      });
+    }
+    // final attention
+    const attn = host.querySelector('.trace-attn');
+    if (attn) {
+      const last = steps[steps.length - 1];
+      const heads = last.attention || [];
+      if (heads.length) {
+        const rows = [];
+        const labels = [];
+        heads.forEach((layerHeads, l) => {
+          (layerHeads || []).forEach((row, head) => {
+            rows.push(row);
+            labels.push('l' + (l + 1) + 'h' + head);
+          });
+        });
+        drawHeatmap(attn, rows, {
+          height: compact ? 210 : 260, kind: 'sequential', from: '#0b1220', to: '#a78bfa',
+          rowLabels: labels, colLabels: last.context || [], rowEvery: 1,
+          colEvery: Math.max(1, Math.ceil(((last.context || []).length) / 10)), hitLabel: true
+        });
+      }
+    }
+    // FFN top units
+    const ffn = host.querySelector('.trace-ffn');
+    if (ffn) {
+      const last = steps[steps.length - 1];
+      const top = last.mlp_top || [];
+      ffn.innerHTML = top.map((units, layer) =>
+        '<b>' + h(layers[layer + 1] || ('block ' + (layer + 1))) + '</b>: ' +
+        units.map(item => '<span class="atlas-badge">u' + item.unit + '</span> ' + fmt(item.value, 2)).join(' ')
+      ).join('<br>');
+    }
+    renderMathIn(host);
+  }
+
+  function renderPane(name) {
+    if (name === 'geometry') renderGeometry();
+    else if (name === 'objects') renderObjects();
+    else if (name === 'world') renderWorldModel();
+    else if (name === 'interventions') renderInterventions();
+    else if (name === 'arrows') renderArrows();
+    else if (name === 'trajectories') renderTrajectories();
+    else if (name === 'circuits') renderCircuits();
+    else if (name === 'evidence') renderEvidence();
+    else if (name === 'raw') renderRaw();
+    else if (name === 'live') renderTracePane();
+  }
+  function renderAll() {
+    const kpis = id('atlas-kpis');
+    if (kpis) kpis.innerHTML = kpiHTML();
+    updateStreamBadge();
+    renderPane(state.tab);
+  }
+  function activateTab(name) {
+    state.tab = name;
+    document.querySelectorAll('.atlas-subtab').forEach(btn => btn.classList.toggle('active', btn.dataset.atlasTab === name));
+    document.querySelectorAll('.atlas-pane').forEach(pane => pane.classList.toggle('active', pane.id === 'atlas-pane-' + name));
+    if (state.data || name === 'live') renderPane(name);
+  }
+  function setupMathMenu() {
+    const menu = id('atlas-menu');
+    const texEl = id('atlas-menu-tex');
+    const copyBtn = id('atlas-menu-copy');
+    let currentTex = '';
+    function hide() { if (menu) menu.style.display = 'none'; }
+    document.addEventListener('contextmenu', event => {
+      const node = event.target.closest ? event.target.closest('.math') : null;
+      if (!node) return;
+      event.preventDefault();
+      currentTex = node.getAttribute('data-tex') || '';
+      if (texEl) texEl.textContent = currentTex;
+      if (!menu) return;
+      menu.style.display = 'block';
+      const width = menu.offsetWidth || 260;
+      const height = menu.offsetHeight || 140;
+      menu.style.left = Math.max(8, Math.min(window.innerWidth - width - 8, event.clientX)) + 'px';
+      menu.style.top = Math.max(8, Math.min(window.innerHeight - height - 8, event.clientY)) + 'px';
+    });
+    document.addEventListener('click', event => { if (menu && !menu.contains(event.target)) hide(); });
+    document.addEventListener('keydown', event => { if (event.key === 'Escape') hide(); });
+    window.addEventListener('scroll', hide, true);
+    if (copyBtn) copyBtn.addEventListener('click', () => {
+      if (navigator.clipboard) navigator.clipboard.writeText(currentTex);
+      copyBtn.textContent = 'Copied';
+      setTimeout(() => { copyBtn.textContent = 'Copy LaTeX'; }, 1000);
+    });
+  }
+  function setup() {
+    setupMathMenu();
+    const loadBtn = id('atlas-load');
+    if (loadBtn) loadBtn.addEventListener('click', () => load(true));
+    const dl = id('atlas-download');
+    if (dl) dl.addEventListener('click', downloadJSON);
+    document.querySelectorAll('.atlas-subtab').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const name = btn.dataset.atlasTab;
+        activateTab(name);
+        if (!state.data && name !== 'live') load(false);
+      });
+    });
+    document.querySelectorAll('[data-tab="atlas"]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        if (!state.data) load(false);
+        else { renderAll(); renderMathIn(document); }
+      });
+    });
+    window.addEventListener('load', () => {
+      document.querySelectorAll('.math').forEach(renderOneMath);
+    });
+    window.addEventListener('resize', () => {
+      if (!state.data) return;
+      if (state.tab === 'geometry') { drawConcept(); drawStructure(); }
+      if (state.tab === 'trajectories') { const p = state.data.prompts[state.prompt]; if (p) { drawTrajectory(p); drawResidual(p); drawDims(p); } }
+      if (state.tab === 'circuits') { const p = state.data.prompts[state.prompt]; if (p) { drawAttention(p, Math.min(state.block, state.data.meta.n_layer - 1), Math.min(state.head, state.data.meta.n_head - 1)); drawAttentionAll(p, Math.min(state.block, state.data.meta.n_layer - 1)); drawHeadRoles(p); drawFFN(p, Math.min(state.block, state.data.meta.n_layer - 1)); drawCKA(); drawLens(p); drawRollout(p); } }
+      if (state.tab === 'objects') { drawIdentity(); drawObjectMap(); drawObjectRows(); }
+      if (state.tab === 'world') { drawNeighborGraph(); drawRelationMatrix(); drawPrecision(); drawMargins(); drawCausalLayer(); drawCausalHeads(); drawRank(); drawIntrinsic(); drawRsa(); drawProcrustes(); drawWrites(); }
+      if (state.tab === 'interventions') { drawBehavior(); drawSurgery(); drawDendrogram(); drawDecodability(); }
+      if (state.tab === 'arrows') { drawBipartite(); drawSankey(); drawQuiver(); drawLayerFan(); drawAttribution(); }
+      if (state.tab === 'evidence') { drawSteering(); drawProbe(); drawLinearity(); drawChain(); drawDla(); drawTuned(); }
+    });
+    if (window.__ATLAS_DATA__) {
+      state.data = window.__ATLAS_DATA__;
+      const lastStream = state.data.meta.layers.length - 1;
+      state.layer = lastStream;
+      state.block = Math.max(0, state.data.meta.n_layer - 1);
+      state.trajLayer = lastStream;
+      state.steerLayer = lastStream;
+      state.focusNode = (state.data.nodes || []).some(node => node.id === 'cat') ? 'cat' : ((state.data.nodes || [])[0] || {}).id || null;
+      setStatus('Embedded snapshot step ' + state.data.meta.step + ' · ' + state.data.prompts.length + ' sentences · ' + state.data.nodes.length + ' concepts.');
+      const dl2 = id('atlas-download');
+      if (dl2) dl2.disabled = false;
+      if (loadBtn) { loadBtn.disabled = true; loadBtn.textContent = 'Embedded snapshot'; }
+      renderAll();
+    } else {
+      renderTracePane();
+    }
+  }
+  setup();
+  return {
+    load: load,
+    renderTrace: renderTrace,
+    renderTracePane: renderTracePane,
+    state: state,
+    drawLineChart: drawLineChart,
+    drawHeatmap: drawHeatmap,
+    drawGroupedBars: drawGroupedBars,
+    drawSignedBars: drawSignedBars,
+    draw2D: draw2D,
+    draw3D: draw3D,
+    prep: prep
+  };
+})();
+window.Atlas = Atlas;
+
+"""
+
+
+EXTRA_CSS = r"""
+/* ------------------------------------------------------------------ */
+/* Control + milestones                                                */
+/* ------------------------------------------------------------------ */
+.control-grid { display:grid; gap:10px; margin:14px 0; max-width:720px; }
+.control-row { display:grid; grid-template-columns:110px minmax(0,1fr) 110px; align-items:center; gap:12px; }
+.control-row label { font-family:var(--mono); font-size:9px; letter-spacing:.1em; text-transform:uppercase; color:var(--muted); }
+.control-row input[type=range] { width:100%; }
+.control-actions { display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin:14px 0 6px; }
+.milestone-list { display:flex; flex-wrap:wrap; gap:8px; margin-top:12px; }
+.milestone-chip { cursor:pointer; border:1px solid var(--line); border-radius:11px; padding:9px 11px; background:rgba(2,6,23,.55); min-width:180px; max-width:280px; transition:.18s ease; }
+.milestone-chip:hover { border-color:rgba(56,189,248,.38); background:rgba(56,189,248,.06); transform:translateY(-1px); }
+.ms-name { font-size:11.5px; font-weight:700; color:#f8fafc; }
+.ms-meta { margin-top:3px; font-family:var(--mono); font-size:8.5px; color:var(--dim); line-height:1.5; }
+.milestone-narrative { margin:14px 0; padding:14px 16px; border:1px solid var(--line); border-radius:14px; background:linear-gradient(180deg,rgba(15,23,42,.75),rgba(8,14,26,.6)); }
+.narr-sentence { margin:0 0 10px; line-height:1.95; color:#cbd5e1; font-size:13px; }
+.narr-sentence:last-child { margin-bottom:0; }
+.narr-word { cursor:pointer; border-radius:4px; padding:1px 2px; transition:background .15s ease,color .15s ease; }
+.narr-word:hover { background:rgba(56,189,248,.18); color:#f8fafc; }
+.milestone-drawer { position:fixed; right:18px; bottom:18px; z-index:9999; width:min(430px,calc(100vw - 36px)); max-height:62vh; overflow:auto; padding:16px; border:1px solid #334155; border-radius:16px; background:#0b1220; box-shadow:0 24px 70px rgba(0,0,0,.6); display:none; }
+.milestone-drawer.open { display:block; }
+.milestone-drawer .lbl { margin-bottom:8px; font-family:var(--mono); font-size:9px; letter-spacing:.14em; text-transform:uppercase; color:#94a3b8; }
+.milestone-evidence-tools { display:flex; flex-wrap:wrap; gap:6px; margin:12px 0; }
+.milestone-evidence-tools .ghost { font-size:10px; padding:5px 9px; }
+
+"""
+
+CONTROL_HTML = r"""
+<div class="panel" style="margin-bottom:16px">
+  <h2>training control</h2>
+  <div id="control-status" class="atlas-human">loading control state …</div>
+  <div class="control-grid">
+    <div class="control-row">
+      <label>max CPU</label>
+      <input id="control-cpu" type="range" min="10" max="100" step="5" value="100">
+      <span id="control-cpu-val" class="val">100%</span>
+    </div>
+    <div class="control-row">
+      <label>max memory</label>
+      <input id="control-mem" type="range" min="30" max="100" step="5" value="100">
+      <span id="control-mem-val" class="val">100%</span>
+    </div>
+    <div class="control-row">
+      <label>max GPU</label>
+      <input id="control-gpu" type="range" min="0" max="100" step="5" value="100" disabled>
+      <span id="control-gpu-val" class="val">unavailable</span>
+    </div>
+  </div>
+  <div class="control-actions">
+    <button id="control-pause" class="primary small">Pause training</button>
+    <input id="control-milestone-name" type="text" placeholder="milestone name (optional)" style="min-width:220px">
+    <button id="control-milestone" class="ghost">Save milestone now</button>
+    <span id="control-message" class="muted"></span>
+  </div>
+  <div id="control-resources" class="atlas-human" style="margin-top:10px"></div>
+</div>
+<div class="panel">
+  <h2>stored milestones</h2>
+  <div id="control-milestones" class="atlas-human">no milestones yet</div>
+</div>
+
+"""
+
+CONTROL_JS = r"""
+let controlState = null;
+async function controlFetch() {
+  try {
+    const res = await fetch('/control', { cache: 'no-store' });
+    const data = await res.json();
+    controlState = data;
+    renderControl(data);
+  } catch (err) {
+    const status = document.getElementById('control-status');
+    if (status) status.textContent = 'control unavailable (static report or server stopped)';
+  }
+}
+function renderControl(data) {
+  const status = document.getElementById('control-status');
+  const res = data.resources || {};
+  if (status) {
+    status.innerHTML = 'state <b>' + (data.paused ? 'PAUSED' : 'running') + '</b> · ' +
+      (res.cores_active != null ? res.cores_active + '/' + res.cores_total + ' CPUs active' : '') +
+      (res.memory_rss && res.memory_total ? ' · RSS ' + (res.memory_rss / 1024 / 1024 / 1024).toFixed(2) + ' GB / ' + (res.memory_total / 1024 / 1024 / 1024).toFixed(1) + ' GB' : '') +
+      (res.gpu_available ? ' · GPU detected' : ' · no GPU');
+  }
+  const pause = document.getElementById('control-pause');
+  if (pause) pause.textContent = data.paused ? 'Resume training' : 'Pause training';
+  const topPause = document.getElementById('pause-button');
+  if (topPause) topPause.textContent = data.paused ? 'Resume' : 'Pause';
+  const cpu = document.getElementById('control-cpu');
+  const mem = document.getElementById('control-mem');
+  const gpu = document.getElementById('control-gpu');
+  if (cpu && document.activeElement !== cpu) { cpu.value = data.cpu_percent || 100; }
+  if (mem && document.activeElement !== mem) { mem.value = data.mem_percent || 100; }
+  const cpuVal = document.getElementById('control-cpu-val');
+  const memVal = document.getElementById('control-mem-val');
+  const gpuVal = document.getElementById('control-gpu-val');
+  if (cpuVal) cpuVal.textContent = (data.cpu_percent || 100) + '%';
+  if (memVal) memVal.textContent = (data.mem_percent || 100) + '%';
+  if (gpu && res.gpu_available) { gpu.disabled = false; gpuVal.textContent = 'available'; }
+  else if (gpuVal) gpuVal.textContent = 'unavailable (CPU backend)';
+  const resources = document.getElementById('control-resources');
+  if (resources) {
+    resources.innerHTML = '<b>resources</b> · backend ' + escapeControl(res.backend || 'CPU') +
+      ' · CPUs ' + (res.cores_active || '?') + '/' + (res.cores_total || '?') +
+      (res.memory_rss ? ' · RSS ' + (res.memory_rss / 1024 / 1024 / 1024).toFixed(2) + ' GB' : '') +
+      (res.gpu && res.gpu.length ? '<br>GPU: ' + res.gpu.map(g => escapeControl(g.name) + ' (' + g.memory_used_mb + '/' + g.memory_total_mb + ' MB, ' + g.utilization + '%)').join(' · ') : '');
+  }
+  const list = document.getElementById('control-milestones');
+  if (list) {
+    const items = data.milestones || [];
+    if (!items.length) list.innerHTML = 'no milestones yet';
+    else list.innerHTML = items.map(item =>
+      '<div class="milestone-chip" data-name="' + escapeControl(item.name) + '">' +
+      '<b>' + escapeControl(item.label || item.name) + '</b> · step ' + item.step +
+      ' · ' + ((item.metrics && item.metrics.semantic_accuracy != null) ? (item.metrics.semantic_accuracy * 100).toFixed(0) + '% sem' : '') +
+      ' · β1 ' + (item.max_betti1 || 0) +
+      '</div>'
+    ).join('');
+  }
+}
+function escapeControl(value) {
+  return String(value == null ? '' : value).replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
+}
+async function postControl(payload) {
+  const res = await fetch('/control', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
+  });
+  const data = await res.json();
+  if (data.error) {
+    const status = document.getElementById('control-message');
+    if (status) status.textContent = data.error;
+  } else {
+    controlState = data;
+    renderControl(data);
+    const status = document.getElementById('control-message');
+    if (status) status.textContent = 'updated ' + new Date().toLocaleTimeString();
+  }
+  return data;
+}
+const controlPause = document.getElementById('control-pause');
+if (controlPause) controlPause.addEventListener('click', () => {
+  postControl({ action: controlState && controlState.paused ? 'resume' : 'pause' });
+});
+const controlCpu = document.getElementById('control-cpu');
+if (controlCpu) controlCpu.addEventListener('change', () => postControl({ cpu_percent: Number(controlCpu.value) }));
+const controlMem = document.getElementById('control-mem');
+if (controlMem) controlMem.addEventListener('change', () => postControl({ mem_percent: Number(controlMem.value) }));
+const controlGpu = document.getElementById('control-gpu');
+if (controlGpu) controlGpu.addEventListener('change', () => postControl({ gpu_percent: Number(controlGpu.value) }));
+const controlMilestone = document.getElementById('control-milestone');
+if (controlMilestone) controlMilestone.addEventListener('click', () => {
+  const nameEl = document.getElementById('control-milestone-name');
+  postControl({ action: 'save_milestone', name: nameEl ? nameEl.value : null });
+});
+const topPauseButton = document.getElementById('pause-button');
+if (topPauseButton) topPauseButton.addEventListener('click', () => {
+  postControl({ action: controlState && controlState.paused ? 'resume' : 'pause' });
+});
+const topMilestoneButton = document.getElementById('save-milestone-button');
+if (topMilestoneButton) topMilestoneButton.addEventListener('click', () => {
+  postControl({ action: 'save_milestone', name: null });
+});
+controlFetch();
+setInterval(controlFetch, 2000);
+
+"""
+
+MILESTONES_HTML = r"""
+<div class="panel" style="margin-bottom:16px">
+  <h2>big picture</h2>
+  <div class="atlas-controls">
+    <label>metric <select id="milestone-metric">
+      <option value="val_loss">validation loss</option>
+      <option value="semantic_accuracy">semantic accuracy</option>
+      <option value="space_rate">word spacing</option>
+      <option value="max_betti1">max β1</option>
+      <option value="effective_rank">effective rank</option>
+      <option value="correct_count">correct sentences</option>
+    </select></label>
+    <span id="milestone-count" class="muted">loading milestones …</span>
+  </div>
+  <canvas id="milestone-bigplot" class="atlas-canvas" style="height:300px"></canvas>
+  <div id="milestone-list" class="milestone-list"></div>
+</div>
+<div class="panel">
+  <h2>compare milestones</h2>
+  <div class="atlas-controls">
+    <label>earlier <select id="milestone-a"></select></label>
+    <label>later <select id="milestone-b"></select></label>
+    <button id="milestone-compare" class="primary small">Compare</button>
+    <span id="milestone-compare-status" class="muted"></span>
+  </div>
+  <div id="milestone-narrative" class="milestone-narrative">
+    <div class="muted">Save or wait for automatic milestones, then compare two snapshots.</div>
+  </div>
+  <div id="milestone-metrics"></div>
+  <div class="atlas-card wide" style="margin-top:16px"><h3>Milestone concept geometry</h3>
+    <div class="atlas-caption">Compare the concept clouds of A and B in one coordinate system. PCA modes use a <b>joint PCA</b> of both milestones, so the axes are shared; raw mode uses real selected dimensions. Gold segments connect the same concept across milestones, showing where it moved.</div>
+    <div class="atlas-controls">
+      <label>mode <select id="milestone-geo-mode"><option value="pca2d">joint PCA 2D</option><option value="pca3d">joint PCA 3D</option><option value="raw">raw dimensions 2D</option><option value="raw3d">raw dimensions 3D</option></select></label>
+      <label>stream <select id="milestone-geo-layer"></select></label>
+      <label>x <select id="milestone-geo-x"></select></label>
+      <label>y <select id="milestone-geo-y"></select></label>
+      <label>z <select id="milestone-geo-z"></select></label>
+      <span id="milestone-geo-explained" class="muted"></span>
+    </div>
+    <canvas id="milestone-geometry" class="atlas-canvas" style="height:460px"></canvas>
+    <div class="atlas-legend"><span><i style="background:#38bdf8"></i>A · earlier</span><span><i style="background:#a78bfa"></i>B · later</span><span><i style="background:#fbbf24"></i>same concept, A → B</span></div>
+  </div>
+  <div class="atlas-grid two" style="margin-top:16px">
+    <div class="atlas-card"><h3>Topology · Betti curves by stream</h3>
+      <div class="atlas-caption">Maximum β0/β1 per stream for the selected milestones. β1 counts loops in the Rips complex of the concept vectors.</div>
+      <canvas id="milestone-topology" class="atlas-canvas" style="height:280px"></canvas>
+      <div class="atlas-legend"><span><i style="background:#38bdf8"></i>A β1</span><span><i style="background:#a78bfa"></i>B β1</span><span><i style="background:#64748b"></i>β0 (dashed)</span></div>
+    </div>
+    <div class="atlas-card"><h3>Distribution comparison</h3>
+      <div class="atlas-caption">Choose a weight tensor or an activation group and compare the stored histograms. The bands below the chart are the fraction of absolute values inside ±0.01, ±0.05, ±0.1, … .</div>
+      <div class="atlas-controls"><label>tensor <select id="milestone-dist-key"></select></label></div>
+      <canvas id="milestone-dist" class="atlas-canvas" style="height:280px"></canvas>
+      <div id="milestone-bands" class="atlas-human"></div>
+    </div>
+  </div>
+  <div class="atlas-card" style="margin-top:16px"><h3>Test a prompt on a milestone</h3>
+    <div class="atlas-controls">
+      <label>milestone <select id="milestone-test-which"><option value="b">later</option><option value="a">earlier</option></select></label>
+      <input id="milestone-test-prompt" type="text" value="a cat is a" placeholder="prompt" style="min-width:260px">
+      <button id="milestone-test-run" class="ghost">Predict</button>
+    </div>
+    <div id="milestone-test-out" class="atlas-human"></div>
+  </div>
+</div>
+<div id="milestone-evidence" class="milestone-drawer">
+  <div class="lbl">evidence</div>
+  <div id="milestone-evidence-text" class="atlas-human"></div>
+  <div id="milestone-evidence-tools" class="milestone-evidence-tools"></div>
+  <button id="milestone-evidence-close" class="ghost">Close</button>
+</div>
+
+"""
+
+MILESTONES_JS = r"""
+let milestoneList = [];
+let milestoneComparison = null;
+
+function escMilestone(value) {
+  return String(value == null ? '' : value).replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
+}
+function fmtMilestone(value, digits) {
+  return value == null || Number.isNaN(Number(value)) ? '–' : Number(value).toFixed(digits == null ? 3 : digits);
+}
+function milestoneMetric(meta, metric) {
+  const metrics = meta.metrics || {};
+  if (metric === 'val_loss') return metrics.val_loss != null ? metrics.val_loss : metrics.best_val;
+  if (metric === 'semantic_accuracy') return metrics.semantic_accuracy;
+  if (metric === 'space_rate') return metrics.space_rate != null ? metrics.space_rate : meta.space_rate;
+  if (metric === 'max_betti1') return meta.max_betti1;
+  if (metric === 'effective_rank') return meta.effective_rank;
+  if (metric === 'correct_count') return metrics.correct_count;
+  return null;
+}
+function drawMilestoneBigPlot() {
+  const canvas = document.getElementById('milestone-bigplot');
+  if (!canvas || !window.Atlas || !window.Atlas.drawLineChart) return;
+  const metric = (document.getElementById('milestone-metric') || {}).value || 'val_loss';
+  const points = milestoneList
+    .map(item => [item.step, milestoneMetric(item, metric)])
+    .filter(pair => pair[1] != null && Number.isFinite(Number(pair[1])));
+  const series = [{ color: '#38bdf8', width: 2.4, points }];
+  const label = document.getElementById('milestone-count');
+  if (label) label.textContent = milestoneList.length + ' milestones stored';
+  window.Atlas.drawLineChart(canvas, series, {
+    height: 300, xMin: 0, xMax: Math.max(1, ...milestoneList.map(m => m.step)),
+    yMin: metric === 'val_loss' ? null : 0,
+    xlabel: 'step', ylabel: metric.replace(/_/g, ' ')
+  });
+}
+async function loadMilestones() {
+  try {
+    const res = await fetch('/milestones', { cache: 'no-store' });
+    const data = await res.json();
+    milestoneList = data.milestones || [];
+    const a = document.getElementById('milestone-a');
+    const b = document.getElementById('milestone-b');
+    const options = milestoneList.map(item =>
+      '<option value="' + escMilestone(item.name) + '">' + escMilestone(item.label || item.name) + ' · step ' + item.step + '</option>'
+    ).join('');
+    if (a && document.activeElement !== a) a.innerHTML = options;
+    if (b && document.activeElement !== b) b.innerHTML = options;
+    if (a && b && milestoneList.length) {
+      const names = milestoneList.map(item => item.name);
+      if (!a.value || names.indexOf(a.value) === -1) a.value = names[0];
+      if (!b.value || names.indexOf(b.value) === -1 || b.value === a.value) b.value = names[names.length - 1];
+    }
+    const list = document.getElementById('milestone-list');
+    if (list) {
+      list.innerHTML = milestoneList.length ? milestoneList.map(item =>
+        '<div class="milestone-chip" data-name="' + escMilestone(item.name) + '">' +
+        '<div class="ms-name">' + escMilestone(item.label || item.name) + '</div>' +
+        '<div class="ms-meta">step ' + item.step + ' · sem ' + (item.metrics && item.metrics.semantic_accuracy != null ? (item.metrics.semantic_accuracy * 100).toFixed(0) + '%' : '–') +
+        ' · spacing ' + (item.metrics && item.metrics.space_rate != null ? (item.metrics.space_rate * 100).toFixed(0) + '%' : '–') +
+        ' · β1 ' + (item.max_betti1 || 0) + ' · rank ' + fmtMilestone(item.effective_rank, 2) + '</div></div>'
+      ).join('') : '<div class="muted">No milestones yet. Use “Save milestone now” in Control or wait for an automatic milestone.</div>';
+    }
+    drawMilestoneBigPlot();
+  } catch (err) {
+    const label = document.getElementById('milestone-count');
+    if (label) label.textContent = 'milestones unavailable (static report or server stopped)';
+  }
+}
+function milestoneTool(name, label) {
+  return '<button class="ghost small" data-atlas-tool="' + escMilestone(name) + '">' + escMilestone(label) + '</button>';
+}
+function showMilestoneEvidence(claim) {
+  const drawer = document.getElementById('milestone-evidence');
+  const text = document.getElementById('milestone-evidence-text');
+  const tools = document.getElementById('milestone-evidence-tools');
+  if (!drawer || !text || !tools) return;
+  text.innerHTML = '<b>claim</b><br>' + escMilestone(claim.text) +
+    '<br><br><b>why this claim exists</b><br>The claim was computed from the stored milestone analyses. Open the supporting tools to inspect the raw arrays, metrics and charts.';
+  const evidence = claim.evidence || [];
+  tools.innerHTML = evidence.map(name => {
+    const labels = {
+      metrics: 'objects & internals', objects: 'objects & internals', world: 'world-model lab',
+      arrows: 'arrows', topology: 'world-model lab', semantic: 'semantic checks',
+      examples: 'examples', milestones: 'milestones', stats: 'distribution stats'
+    };
+    return milestoneTool(name, labels[name] || name);
+  }).join('');
+  drawer.classList.add('open');
+  tools.querySelectorAll('[data-atlas-tool]').forEach(btn => {
+    btn.addEventListener('click', () => openAtlasTool(btn.dataset.atlasTool));
+  });
+}
+function renderMilestoneNarrative(claims) {
+  const el = document.getElementById('milestone-narrative');
+  if (!el) return;
+  el.innerHTML = claims.map((claim, i) => {
+    const words = String(claim.text).split(/(\s+)/).map(part => {
+      if (!part.trim()) return part;
+      return '<span class="narr-word" data-claim="' + i + '">' + escMilestone(part) + '</span>';
+    }).join('');
+    return '<p class="narr-sentence">' + words + '</p>';
+  }).join('');
+  el.querySelectorAll('.narr-word').forEach(span => {
+    span.addEventListener('click', () => showMilestoneEvidence(claims[Number(span.dataset.claim)]));
+  });
+}
+function openAtlasTool(name) {
+  const atlasTab = document.querySelector('[data-tab="atlas"]');
+  if (atlasTab) atlasTab.click();
+  setTimeout(() => {
+    const sub = document.querySelector('[data-atlas-tab="' + name + '"]');
+    if (sub) sub.click();
+  }, 120);
+}
+function milestoneMetricRows() {
+  if (!milestoneComparison) return '';
+  const a = milestoneComparison.a, b = milestoneComparison.b;
+  const aBest = (a.metrics || []).reduce((best, item) => item.parent_accuracy != null && (!best || item.parent_accuracy > best.parent_accuracy) ? item : best, null);
+  const bBest = (b.metrics || []).reduce((best, item) => item.parent_accuracy != null && (!best || item.parent_accuracy > best.parent_accuracy) ? item : best, null);
+  const aTop = ((a.topology || {}).layers || []).reduce((best, layer) => Math.max(best, layer.max_betti1 || 0), 0);
+  const bTop = ((b.topology || {}).layers || []).reduce((best, layer) => Math.max(best, layer.max_betti1 || 0), 0);
+  const rows = [
+    ['step', a.meta.step, b.meta.step, b.meta.step - a.meta.step],
+    ['semantic accuracy', fmtMilestone((a.meta.metrics || {}).semantic_accuracy, 3), fmtMilestone((b.meta.metrics || {}).semantic_accuracy, 3), fmtMilestone(((b.meta.metrics || {}).semantic_accuracy || 0) - ((a.meta.metrics || {}).semantic_accuracy || 0), 3)],
+    ['word spacing', fmtMilestone((a.meta.metrics || {}).space_rate, 3), fmtMilestone((b.meta.metrics || {}).space_rate, 3), fmtMilestone(((b.meta.metrics || {}).space_rate || 0) - ((a.meta.metrics || {}).space_rate || 0), 3)],
+    ['val loss', fmtMilestone((a.meta.metrics || {}).val_loss, 3), fmtMilestone((b.meta.metrics || {}).val_loss, 3), fmtMilestone(((b.meta.metrics || {}).val_loss || 0) - ((a.meta.metrics || {}).val_loss || 0), 3)],
+    ['best parent probe', aBest ? (aBest.parent_accuracy * 100).toFixed(0) + '% @ ' + aBest.layer : '–', bBest ? (bBest.parent_accuracy * 100).toFixed(0) + '% @ ' + bBest.layer : '–', ''],
+    ['max β1', aTop, bTop, bTop - aTop],
+    ['graph Procrustes', fmtMilestone(((a.deep || {}).graph_procrustes || []).slice(-1)[0], 3), fmtMilestone(((b.deep || {}).graph_procrustes || []).slice(-1)[0], 3), ''],
+    ['effective rank', fmtMilestone(((a.world_model || {}).effective_rank || []).slice(-1)[0], 2), fmtMilestone(((b.world_model || {}).effective_rank || []).slice(-1)[0], 2), '']
+  ];
+  return '<div style="overflow:auto"><table class="atlas-table"><thead><tr><th>metric</th><th>A</th><th>B</th><th>delta</th></tr></thead><tbody>' +
+    rows.map(row => '<tr><td>' + escMilestone(row[0]) + '</td><td class="num">' + escMilestone(row[1]) + '</td><td class="num">' + escMilestone(row[2]) + '</td><td class="num">' + escMilestone(row[3]) + '</td></tr>').join('') +
+    '</tbody></table></div>';
+}
+let milestoneGeoState = { mode: 'pca2d', layer: 0, x: 0, y: 1, z: 2 };
+
+function refreshMilestoneGeometryControls() {
+  const geometry = milestoneComparison && milestoneComparison.geometry;
+  if (!geometry) return;
+  const layerSelect = document.getElementById('milestone-geo-layer');
+  const xSelect = document.getElementById('milestone-geo-x');
+  const ySelect = document.getElementById('milestone-geo-y');
+  const zSelect = document.getElementById('milestone-geo-z');
+  if (layerSelect) {
+    layerSelect.innerHTML = (geometry.layers || []).map((name, i) =>
+      '<option value="' + i + '">' + escMilestone(name) + '</option>'
+    ).join('');
+  }
+  const dims = geometry.raw && geometry.raw.a && geometry.raw.a[0] && geometry.raw.a[0][0]
+    ? geometry.raw.a[0][0].length : 0;
+  const dimOptions = Array.from({ length: dims }, (_, i) => '<option value="' + i + '">dim ' + i + '</option>').join('');
+  if (xSelect) xSelect.innerHTML = dimOptions;
+  if (ySelect) ySelect.innerHTML = dimOptions;
+  if (zSelect) zSelect.innerHTML = dimOptions;
+  if (xSelect) xSelect.value = String(Math.min(milestoneGeoState.x, Math.max(0, dims - 1)));
+  if (ySelect) ySelect.value = String(Math.min(milestoneGeoState.y, Math.max(0, dims - 1)));
+  if (zSelect) zSelect.value = String(Math.min(milestoneGeoState.z, Math.max(0, dims - 1)));
+  drawMilestoneGeometry();
+}
+
+function milestoneGeoVectors(which, layer, mode) {
+  const geometry = milestoneComparison && milestoneComparison.geometry;
+  if (!geometry) return null;
+  if (mode === 'raw' || mode === 'raw3d') return (geometry.raw[which] || [])[layer] || null;
+  return (geometry.pca[which] || [])[layer] || null;
+}
+
+function drawMilestoneGeometry() {
+  const canvas = document.getElementById('milestone-geometry');
+  if (!canvas || !milestoneComparison || !milestoneComparison.geometry || !window.Atlas) return;
+  const geometry = milestoneComparison.geometry;
+  const modeSelect = document.getElementById('milestone-geo-mode');
+  const layerSelect = document.getElementById('milestone-geo-layer');
+  const xSelect = document.getElementById('milestone-geo-x');
+  const ySelect = document.getElementById('milestone-geo-y');
+  const zSelect = document.getElementById('milestone-geo-z');
+  const mode = modeSelect ? modeSelect.value : 'pca2d';
+  const layer = layerSelect ? Number(layerSelect.value) : 0;
+  const dx = xSelect ? Number(xSelect.value) : 0;
+  const dy = ySelect ? Number(ySelect.value) : 1;
+  const dz = zSelect ? Number(zSelect.value) : 2;
+  const aVectors = milestoneGeoVectors('a', layer, mode);
+  const bVectors = milestoneGeoVectors('b', layer, mode);
+  if (!aVectors || !bVectors) return;
+  const nodes = geometry.nodes || [];
+  const use3d = mode === 'pca3d' || mode === 'raw3d';
+  function coord(vector, axis) {
+    if (mode === 'raw' || mode === 'raw3d') return vector[axis] || 0;
+    return vector[axis] || 0;
+  }
+  const points = [];
+  const lines = [];
+  nodes.forEach((node, i) => {
+    const a = aVectors[i], b = bVectors[i];
+    if (!a || !b) return;
+    const ax = coord(a, mode === 'raw' || mode === 'raw3d' ? dx : 0);
+    const ay = coord(a, mode === 'raw' || mode === 'raw3d' ? dy : 1);
+    const az = coord(a, mode === 'raw' || mode === 'raw3d' ? dz : 2);
+    const bx = coord(b, mode === 'raw' || mode === 'raw3d' ? dx : 0);
+    const by = coord(b, mode === 'raw' || mode === 'raw3d' ? dy : 1);
+    const bz = coord(b, mode === 'raw' || mode === 'raw3d' ? dz : 2);
+    const move = Math.sqrt((bx - ax) ** 2 + (by - ay) ** 2 + (bz - az) ** 2);
+    lines.push({ points: [{ x: ax, y: ay, z: az }, { x: bx, y: by, z: bz }], color: '#fbbf24', width: 1, alpha: 0.35, dash: [3, 4] });
+    points.push({ x: ax, y: ay, z: az, color: '#38bdf8', r: 3.4, alpha: 0.75, label: null, html: '<b>' + escMilestone(node.id) + '</b><br>milestone A' });
+    points.push({
+      x: bx, y: by, z: bz, color: '#a78bfa', r: 4.2, alpha: 0.95, label: node.id,
+      html: '<b>' + escMilestone(node.id) + '</b><br>milestone B<br>moved ' + move.toFixed(3)
+    });
+  });
+  const state = { height: 460, labels: true, labelSize: 9 };
+  if (use3d) window.Atlas.draw3D(canvas, { points, lines }, state);
+  else window.Atlas.draw2D(canvas, { points, lines }, state);
+  const explained = document.getElementById('milestone-geo-explained');
+  if (explained && geometry.explained && geometry.explained[layer]) {
+    explained.textContent = 'joint PCA variance: ' + geometry.explained[layer].map(value => (value * 100).toFixed(1) + '%').join(' / ');
+  }
+}
+
+function drawMilestoneTopology() {
+  const canvas = document.getElementById('milestone-topology');
+  if (!canvas || !milestoneComparison || !window.Atlas) return;
+  const a = milestoneComparison.a.topology || {};
+  const b = milestoneComparison.b.topology || {};
+  const aLayers = a.layers || [];
+  const bLayers = b.layers || [];
+  const series = [
+    { color: '#38bdf8', width: 2.4, points: aLayers.map(layer => [layer.layer, layer.max_betti1 || 0]) },
+    { color: '#a78bfa', width: 2.4, points: bLayers.map(layer => [layer.layer, layer.max_betti1 || 0]) },
+    { color: '#64748b', width: 1.2, alpha: 0.6, points: aLayers.map(layer => [layer.layer, layer.max_betti0 || 0]) }
+  ];
+  window.Atlas.drawLineChart(canvas, series, { height: 280, xMin: 0, xMax: Math.max(1, aLayers.length - 1, bLayers.length - 1), yMin: 0, xlabel: 'stream', ylabel: 'Betti number' });
+}
+function milestoneDistributionEntries(data) {
+  const entries = [];
+  const params = data.parameters || {};
+  Object.keys(params).sort().forEach(name => {
+    if (params[name] && params[name].hist) entries.push({ key: 'param:' + name, label: 'weight · ' + name });
+  });
+  const activations = (data.activations || {}).layers || [];
+  activations.forEach(layer => {
+    ['residual', 'attention_write', 'mlp_write', 'mlp_activation'].forEach(label => {
+      if (layer[label] && layer[label].hist) entries.push({ key: 'act:' + layer.layer + ':' + label, label: 'layer ' + layer.layer + ' · ' + label });
+    });
+  });
+  return entries;
+}
+function getMilestoneDistribution(data, key) {
+  if (!key) return null;
+  if (key.startsWith('param:')) return (data.parameters || {})[key.slice(6)] || null;
+  const parts = key.split(':');
+  if (parts[0] !== 'act') return null;
+  const layer = (data.activations || {}).layers ? (data.activations.layers.find(item => String(item.layer) === parts[1])) : null;
+  return layer ? layer[parts[2]] || null : null;
+}
+function refreshMilestoneDistOptions() {
+  if (!milestoneComparison) return;
+  const select = document.getElementById('milestone-dist-key');
+  if (!select) return;
+  const entries = milestoneDistributionEntries(milestoneComparison.a);
+  const previous = select.value;
+  select.innerHTML = entries.map(entry => '<option value="' + escMilestone(entry.key) + '">' + escMilestone(entry.label) + '</option>').join('');
+  if (entries.some(entry => entry.key === previous)) select.value = previous;
+  drawMilestoneDistribution();
+}
+function drawMilestoneDistribution() {
+  const canvas = document.getElementById('milestone-dist');
+  const bands = document.getElementById('milestone-bands');
+  if (!canvas || !milestoneComparison || !window.Atlas) return;
+  const key = (document.getElementById('milestone-dist-key') || {}).value;
+  const a = getMilestoneDistribution(milestoneComparison.a, key);
+  const b = getMilestoneDistribution(milestoneComparison.b, key);
+  function centers(stats) {
+    const edges = stats.hist.edges;
+    return stats.hist.counts.map((count, i) => [(edges[i] + edges[i + 1]) / 2, count]);
+  }
+  const series = [
+    { color: '#38bdf8', width: 2.2, points: a ? centers(a) : [] },
+    { color: '#a78bfa', width: 2.2, points: b ? centers(b) : [] }
+  ];
+  window.Atlas.drawLineChart(canvas, series, { height: 280, xlabel: 'value', ylabel: 'count' });
+  if (bands) {
+    function bandText(stats) {
+      if (!stats) return '–';
+      return Object.keys(stats.abs_bands || {}).map(band => band + ': ' + (stats.abs_bands[band] * 100).toFixed(1) + '%').join(' · ');
+    }
+    bands.innerHTML = '<b>A</b> ' + bandText(a) + '<br><b>B</b> ' + bandText(b);
+  }
+}
+async function compareMilestones() {
+  const a = (document.getElementById('milestone-a') || {}).value;
+  const b = (document.getElementById('milestone-b') || {}).value;
+  const status = document.getElementById('milestone-compare-status');
+  if (!a || !b) { if (status) status.textContent = 'choose two milestones'; return; }
+  if (status) status.textContent = 'loading comparison …';
+  try {
+    const res = await fetch('/milestone_compare?a=' + encodeURIComponent(a) + '&b=' + encodeURIComponent(b), { cache: 'no-store' });
+    const data = await res.json();
+    if (data.error) throw new Error(data.error);
+    milestoneComparison = data;
+    renderMilestoneNarrative(data.narrative || []);
+    document.getElementById('milestone-metrics').innerHTML = milestoneMetricRows();
+    drawMilestoneTopology();
+    refreshMilestoneDistOptions();
+    refreshMilestoneGeometryControls();
+    if (status) status.textContent = 'loaded';
+  } catch (err) {
+    if (status) status.textContent = 'comparison failed: ' + err.message;
+  }
+}
+async function testMilestone() {
+  const which = (document.getElementById('milestone-test-which') || {}).value || 'b';
+  const prompt = (document.getElementById('milestone-test-prompt') || {}).value || '';
+  const out = document.getElementById('milestone-test-out');
+  if (!milestoneComparison || !out) return;
+  const name = which === 'a' ? milestoneComparison.a.meta.name : milestoneComparison.b.meta.name;
+  out.textContent = 'generating from ' + name + ' …';
+  try {
+    const res = await fetch('/milestone_predict?name=' + encodeURIComponent(name) + '&prompt=' + encodeURIComponent(prompt), { cache: 'no-store' });
+    const data = await res.json();
+    if (data.error) throw new Error(data.error);
+    out.innerHTML = '<b>' + escMilestone(data.prompt) + '</b> → <b>' + escMilestone(data.continuation) + '</b><br>' +
+      (data.correct ? '<span class="badge ok">correct</span>' : '<span class="badge bad">wrong</span>') +
+      ' <span class="muted">' + escMilestone(data.summary) + '</span>';
+  } catch (err) {
+    out.textContent = 'prediction failed: ' + err.message;
+  }
+}
+const milestoneMetricSelect = document.getElementById('milestone-metric');
+if (milestoneMetricSelect) milestoneMetricSelect.addEventListener('change', drawMilestoneBigPlot);
+const milestoneCompareBtn = document.getElementById('milestone-compare');
+if (milestoneCompareBtn) milestoneCompareBtn.addEventListener('click', compareMilestones);
+const milestoneDistSelect = document.getElementById('milestone-dist-key');
+if (milestoneDistSelect) milestoneDistSelect.addEventListener('change', drawMilestoneDistribution);
+['milestone-geo-mode','milestone-geo-layer','milestone-geo-x','milestone-geo-y','milestone-geo-z'].forEach(idValue => {
+  const el = document.getElementById(idValue);
+  if (el) el.addEventListener('change', drawMilestoneGeometry);
+});
+const milestoneTestBtn = document.getElementById('milestone-test-run');
+if (milestoneTestBtn) milestoneTestBtn.addEventListener('click', testMilestone);
+const milestoneEvidenceClose = document.getElementById('milestone-evidence-close');
+if (milestoneEvidenceClose) milestoneEvidenceClose.addEventListener('click', () => document.getElementById('milestone-evidence').classList.remove('open'));
+loadMilestones();
+setInterval(loadMilestones, 4000);
+
+"""
+
+
+def _web_page(sections: Dict[str, str], live: bool, static: bool = False, atlas_data: Optional[Dict[str, Any]] = None) -> str:
+    def sec(section_id: str) -> str:
+        return sections.get(section_id, "")
+
+    def tab(tab_id: str, label: str, active: bool = False) -> str:
+        cls = "tab-button active" if active else "tab-button"
+        return f'<button class="{cls}" data-tab="{tab_id}">{label}</button>'
+
+    monitor = tab("overview", "Overview", True)
+    if not static:
+        monitor += tab("playground", "Playground") + tab("control", "Control")
+    model_group = tab("model", "Model") + tab("plots", "Plots") + tab("config", "Config")
+    data_group = tab("semantic", "Semantic") + tab("examples", "Examples") + tab("saved", "Saved")
+    interpret_group = tab("atlas", "Latent Atlas")
+    if not static:
+        interpret_group += tab("milestones", "Milestones")
+
+    nav = (
+        '<nav class="nav">'
+        '<div class="nav-group"><div class="nav-label">Monitor</div>' + monitor + '</div>'
+        '<div class="nav-group"><div class="nav-label">Model</div>' + model_group + '</div>'
+        '<div class="nav-group"><div class="nav-label">Interpret</div>' + interpret_group + '</div>'
+        '<div class="nav-group"><div class="nav-label">Data</div>' + data_group + '</div>'
+        '</nav>'
+    )
+
+    refresh_controls = (
+        '' if static else
+        '<div class="topbar-actions"><button id="refresh-button" class="primary small">Update now</button>'
+        '<button id="pause-button" class="ghost small">Pause</button>'
+        '<button id="save-milestone-button" class="ghost small">Save milestone</button>'
+        '<span id="refresh-status" class="muted"></span></div>'
+    )
+
+    sidebar = (
+        '<aside class="sidebar">'
+        '<div class="brand"><div class="logo-mark">w</div>'
+        '<div><div class="logo">worldllm</div>'
+        '<div class="brand-sub">live world model</div></div></div>'
+        f'<div class="sidebar-plot"><div id="mini_plot">{sec("mini_plot")}</div></div>'
+        + nav
+        + '<div class="sidebar-footer"><div class="muted">'
+        'Updates live without reload. Use Update now for fresh examples and semantic checks.'
+        '</div></div>'
+        '</aside>'
+    )
+
+    topbar = (
+        '<header class="topbar">'
+        f'<div id="header" class="topline">{sec("header")}</div>'
+        f'<div id="topstats">{sec("topstats")}</div>'
+        + refresh_controls
+        + '</header>'
+    )
+
+    panes = (
+        '<main class="content">'
+        '<section class="tab-pane active" id="pane-overview">'
+        '<div class="page-head"><h1>Overview</h1><p>The current state of the world model at a glance.</p></div>'
+        '<div class="overview-grid">'
+        f'<div class="panel panel-health"><div id="health">{sec("health")}</div></div>'
+        f'<div class="panel panel-ring"><div id="quality">{sec("quality")}</div></div>'
+        f'<div class="panel panel-metrics"><h2>metrics</h2><div id="cards">{sec("cards")}</div></div>'
+        '</div>'
+        '</section>'
+        + ('' if static else (
+            '<section class="tab-pane" id="pane-control">'
+            '<div class="page-head"><h1>Training control</h1><p>Pause training, save milestones, and cap CPU / memory. GPU caps are disabled because this backend is CPU-only.</p></div>'
+            + CONTROL_HTML +
+            '</section>'
+        )) +
+        '<section class="tab-pane" id="pane-model">'
+        '<div class="page-head"><h1>Model</h1><p>Architecture, parameter counts and every layer setting.</p></div>'
+        f'<div class="panel"><h2>model summary</h2><div id="model_summary">{sec("model_summary")}</div></div>'
+        '</section>'
+        '<section class="tab-pane" id="pane-plots">'
+        '<div class="page-head"><h1>Plots</h1><p>Loss, learning rate and semantic accuracy over time.</p></div>'
+        '<div class="plot-grid">'
+        f'<div class="panel"><h2>loss</h2><div id="loss_plot">{sec("loss_plot")}</div></div>'
+        f'<div class="panel"><h2>learning rate</h2><div id="lr_plot">{sec("lr_plot")}</div></div>'
+        '</div>'
+        f'<div class="panel"><h2>semantic accuracy</h2><div id="semantic_plot">{sec("semantic_plot")}</div></div>'
+        '</section>'
+        '<section class="tab-pane" id="pane-semantic">'
+        '<div class="page-head"><h1>Semantic checks</h1><p>Every test prompt, prediction and result.</p></div>'
+        f'<div class="panel"><div id="semantic">{sec("semantic")}</div></div>'
+        '</section>'
+        '<section class="tab-pane" id="pane-examples">'
+        '<div class="page-head"><h1>Examples</h1><p>Live generated examples with clause-by-clause checks.</p></div>'
+        f'<div class="panel"><div id="examples">{sec("examples")}</div></div>'
+        '</section>'
+        '<section class="tab-pane" id="pane-saved">'
+        '<div class="page-head"><h1>Saved results</h1><p>Named predictions saved from the Playground.</p></div>'
+        f'<div class="panel"><div id="saved">{sec("saved")}</div></div>'
+        '</section>'
+        + ('' if static else (
+            '<section class="tab-pane" id="pane-milestones">'
+            '<div class="page-head"><h1>Milestones</h1><p>Automatic and manual snapshots: big picture, topology, weight/activation distributions, homomorphism evidence and milestone testing.</p></div>'
+            + MILESTONES_HTML +
+            '</section>'
+        )) +
+        '<section class="tab-pane" id="pane-config">'
+        '<div class="page-head"><h1>Configuration</h1><p>Full model and training hyperparameters.</p></div>'
+        f'<div class="panel"><div id="config">{sec("config")}</div></div>'
+        '</section>'
+        '<section class="tab-pane" id="pane-atlas">'
+        '<div class="page-head"><h1>Latent Atlas</h1><p>How the generated ontology is written into the residual stream — measured, drawn, and downloadable.</p></div>'
+        + ATLAS_HTML +
+        '</section>'
+        + ('' if static else f'<section class="tab-pane" id="pane-playground"><div class="page-head"><h1>Playground</h1><p>Try your own prompt against the live model snapshot.</p></div>{PLAYGROUND_HTML}</section>')
+        + '</main>'
+    )
+
+    scripts = f"<script>{TABS_JS}</script>"
+    if not static:
+        scripts += f"<script>{WEB_JS}</script>"
+    if atlas_data is not None:
+        scripts += "<script>window.__ATLAS_DATA__ = " + json.dumps(atlas_data, ensure_ascii=True) + ";</script>"
+    scripts += f"<script>{ATLAS_JS}</script>"
+    if not static:
+        scripts += f"<script>{PLAYGROUND_JS}</script>"
+        scripts += f"<script>{CONTROL_JS}</script>"
+        scripts += f"<script>{MILESTONES_JS}</script>"
+    return (
+        "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
+        "<meta name='viewport' content='width=device-width, initial-scale=1'>"
+        "<link rel='stylesheet' href='https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.css'>"
+        "<script defer src='https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.js'></script>"
+        f"<title>{'worldllm report' if static else 'worldllm live'}</title>"
+        f"<style>{WEB_CSS}{ATLAS_CSS}{EXTRA_CSS}</style></head><body>"
+        '<div class="app">'
+        + sidebar
+        + '<div class="main">'
+        + topbar
+        + panes
+        + '</div></div>'
+        + scripts
+        + "</body></html>"
+    )
+
+class LiveWebDashboard:
+    def __init__(
+        self,
+        run_id: str,
+        run_dir: pathlib.Path,
+        data_path: pathlib.Path,
+        model_config: ModelConfig,
+        train_config: TrainConfig,
+        tokenizer: WordTokenizer,
+        params: Dict[str, np.ndarray],
+    ):
+        self.run_id = run_id
+        self.run_dir = run_dir
+        self.data_path = data_path
+        self.model_config = model_config
+        self.train_config = train_config
+        self.tokenizer = tokenizer
+        self.params = params
+        self.params_snapshot = {key: value.copy() for key, value in params.items()}
+        self.semantic_context = build_semantic_context(data_path)
+        self._state: Dict[str, Any] = {}
+        self._manual_examples = None
+        self._manual_examples_step = None
+        self._manual_semantic = None
+        self._manual_semantic_step = None
+        self._atlas_cache: Optional[Dict[str, Any]] = None
+        self._atlas_step: Optional[int] = None
+        self.training_thread_id = threading.get_native_id()
+        self.control: Dict[str, Any] = {
+            "paused": False,
+            "cpu_percent": 100,
+            "mem_percent": 100,
+            "gpu_percent": None,
+            "resources": resource_status(),
+        }
+        self.saved_path = run_dir / "saved_predictions.jsonl"
+        self.saved_predictions = self._load_saved_predictions()
+        self._lock = threading.RLock()
+        self._sections: Dict[str, str] = {}
+        self._live = True
+        self._updated = now()
+        self.server: Optional[ThreadingHTTPServer] = None
+        self.port: Optional[int] = None
+        self.url: Optional[str] = None
+
+    def update(self, **state: Any) -> None:
+        full = {
+            "run_id": self.run_id,
+            "data": self.data_path.name,
+            "tokenizer": self.tokenizer.mode,
+            "model_config": self.model_config,
+            "train_config": self.train_config,
+            "params": self.params,
+            "updated": now(),
+            **state,
+        }
+        incoming_examples_step = full.get("examples_step")
+        if self._manual_examples is not None and self._manual_examples_step is not None:
+            if incoming_examples_step is None or self._manual_examples_step >= incoming_examples_step:
+                full["examples"] = self._manual_examples
+                full["examples_step"] = self._manual_examples_step
+            else:
+                self._manual_examples = None
+                self._manual_examples_step = None
+        incoming_semantic_step = full.get("semantic_step")
+        if self._manual_semantic is not None and self._manual_semantic_step is not None:
+            if incoming_semantic_step is None or self._manual_semantic_step >= incoming_semantic_step:
+                full["semantic_results"] = self._manual_semantic
+                full["semantic_step"] = self._manual_semantic_step
+                correct = sum(1 for *_, ok in self._manual_semantic if ok)
+                total = len(self._manual_semantic)
+                accuracy = correct / total if total else 0.0
+                full["semantic_accuracy"] = accuracy
+                hist = list(full.get("semantic_hist", []))
+                entry = (self._manual_semantic_step, accuracy, correct, total)
+                hist = [item for item in hist if item[0] != self._manual_semantic_step] + [entry]
+                hist.sort()
+                full["semantic_hist"] = hist
+            else:
+                self._manual_semantic = None
+                self._manual_semantic_step = None
+        full["saved_predictions"] = list(self.saved_predictions)
+        sections = _web_sections(full)
+        with self._lock:
+            self._sections = sections
+            self._state = full
+            self._live = bool(full.get("live", True))
+            self._updated = full["updated"]
+            self.params_snapshot = {key: value.copy() for key, value in self.params.items()}
+            self._persist_state(full)
+
+    def _persist_state(self, state: Dict[str, Any]) -> None:
+        try:
+            payload = {
+                "updated": state.get("updated", now()),
+                "step": state.get("step"),
+                "best_val": state.get("best_val"),
+                "best_step": state.get("best_step"),
+                "train_hist": list(state.get("train_hist", []) or []),
+                "val_hist": list(state.get("val_hist", []) or []),
+                "lr_hist": list(state.get("lr_hist", []) or []),
+                "semantic_hist": list(state.get("semantic_hist", []) or []),
+                "semantic_accuracy": state.get("semantic_accuracy"),
+                "semantic_step": state.get("semantic_step"),
+                "examples_step": state.get("examples_step"),
+                "examples": list(state.get("examples", []) or []),
+                "semantic_results": list(state.get("semantic_results", []) or []),
+                "metrics": {
+                    "latest_train": state.get("latest_train"),
+                    "latest_val": state.get("latest_val"),
+                    "latest_lr": state.get("latest_lr"),
+                    "latest_grad": state.get("latest_grad"),
+                    "latest_tok_s": state.get("latest_tok_s"),
+                },
+            }
+            path = self.run_dir / "dashboard_state.json"
+            tmp = path.with_suffix(path.suffix + ".tmp")
+            tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            tmp.replace(path)
+        except Exception:
+            pass
+
+    def snapshot(self) -> Dict[str, Any]:
+        with self._lock:
+            return {
+                "sections": dict(self._sections),
+                "live": self._live,
+                "updated": self._updated,
+            }
+
+    def page_html(self) -> str:
+        with self._lock:
+            sections = dict(self._sections)
+            live = self._live
+        return _web_page(sections, live=live, static=False)
+
+    def static_html(self) -> str:
+        with self._lock:
+            self.params_snapshot = {key: value.copy() for key, value in self.params.items()}
+            self._atlas_cache = None
+            self._atlas_step = None
+            sections = dict(self._sections)
+        try:
+            atlas_data = self.atlas()
+        except Exception:
+            atlas_data = None
+        return _web_page(sections, live=False, static=True, atlas_data=atlas_data)
+
+    def _load_saved_predictions(self) -> List[Dict[str, Any]]:
+        if not self.saved_path.exists():
+            return []
+        items: List[Dict[str, Any]] = []
+        try:
+            for line in self.saved_path.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    items.append(json.loads(line))
+                except json.JSONDecodeError:
+                    continue
+        except Exception:
+            return []
+        return items
+
+    def save_prediction(self, name: str, result: Dict[str, Any]) -> Dict[str, Any]:
+        name = str(name).strip()[:80] or "unnamed"
+        with self._lock:
+            state = dict(self._state)
+            step = state.get("step", 0)
+        record = {
+            "name": name,
+            "saved_at": now(),
+            "step": step,
+            "prompt": str(result.get("prompt", "")),
+            "continuation": str(result.get("continuation", "")),
+            "words": int(result.get("words", 0)),
+            "correct": bool(result.get("correct", False)),
+            "summary": str(result.get("summary", "")),
+            "clauses": result.get("clauses", []),
+        }
+        with self._lock:
+            self.saved_path.parent.mkdir(parents=True, exist_ok=True)
+            with self.saved_path.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(record, ensure_ascii=True) + "\n")
+            self.saved_predictions.append(record)
+            state = dict(self._state)
+            state["saved_predictions"] = list(self.saved_predictions)
+            self._state = state
+            self._sections = _web_sections(state)
+            self._updated = now()
+            self._persist_state(state)
+            self.save_latest_snapshot()
+            return self.snapshot()
+
+    def refresh_current(self) -> Dict[str, Any]:
+        with self._lock:
+            state = dict(self._state)
+            params = {key: value.copy() for key, value in self.params_snapshot.items()}
+            config = self.model_config
+            tokenizer = self.tokenizer
+            context = self.semantic_context
+            step = state.get("step", 0)
+        if not state:
+            return self.snapshot()
+        seed = int(time.time() * 1000) & 0x7FFFFFFF
+        prompts = DEFAULT_PROMPTS[: max(1, self.train_config.sample_count)]
+        examples = generate_examples(
+            params,
+            config,
+            tokenizer,
+            prompts,
+            self.train_config.sample_max_words,
+            self.train_config.sample_temperature,
+            self.train_config.sample_top_k,
+            seed,
+            context=context,
+        )
+        if context is not None:
+            semantic_results, semantic_accuracy = run_semantic_check(
+                params, config, tokenizer, context, seed=seed
+            )
+        else:
+            semantic_results, semantic_accuracy = [], 0.0
+        with self._lock:
+            self._manual_examples = examples
+            self._manual_examples_step = step
+            self._manual_semantic = semantic_results
+            self._manual_semantic_step = step
+            state["examples"] = examples
+            state["examples_step"] = step
+            state["semantic_results"] = semantic_results
+            state["semantic_accuracy"] = semantic_accuracy
+            state["semantic_step"] = step
+            correct = sum(1 for *_, ok in semantic_results if ok)
+            total = len(semantic_results)
+            entry = (step, semantic_accuracy, correct, total)
+            hist = list(state.get("semantic_hist", []))
+            hist = [item for item in hist if item[0] != step] + [entry]
+            hist.sort()
+            state["semantic_hist"] = hist
+            state["saved_predictions"] = list(self.saved_predictions)
+            self._state = state
+            self._sections = _web_sections(state)
+            self._updated = now()
+        self._persist_state(state)
+        self.save_latest_snapshot()
+        return self.snapshot()
+
+    def set_control(self, **payload: Any) -> Dict[str, Any]:
+        with self._lock:
+            if payload.get("paused") is not None:
+                self.control["paused"] = bool(payload["paused"])
+            if "cpu_percent" in payload and payload["cpu_percent"] is not None:
+                percent = float(payload["cpu_percent"])
+                result = apply_cpu_limit(percent, pid=self.training_thread_id)
+                self.control["cpu_percent"] = percent
+                self.control["cpu_result"] = result
+            if "mem_percent" in payload and payload["mem_percent"] is not None:
+                percent = float(payload["mem_percent"])
+                result = apply_memory_limit(percent)
+                self.control["mem_percent"] = percent
+                self.control["mem_result"] = result
+            if "gpu_percent" in payload:
+                self.control["gpu_percent"] = payload["gpu_percent"]
+            self.control["resources"] = resource_status(self.training_thread_id)
+            return dict(self.control)
+
+    def save_manual_milestone(self, name: Optional[str] = None) -> Dict[str, Any]:
+        with self._lock:
+            state = dict(self._state)
+            params = {key: value.copy() for key, value in self.params_snapshot.items()}
+            model_config = self.model_config
+            train_config = self.train_config
+            tokenizer = self.tokenizer
+            step = int(state.get("step", 0))
+            examples = list(state.get("examples", []) or [])
+            semantic_results = list(state.get("semantic_results", []) or [])
+            metrics = {
+                "step": step,
+                "train_loss": state.get("latest_train"),
+                "val_loss": state.get("latest_val"),
+                "best_val": state.get("best_val"),
+                "semantic_accuracy": state.get("semantic_accuracy"),
+                "lr": state.get("latest_lr"),
+                "grad_norm": state.get("latest_grad"),
+                "tok_s": state.get("latest_tok_s"),
+            }
+        if not params:
+            raise UserError("The model is not ready yet.")
+        atlas_data = self.atlas()
+        label = name or f"manual at step {step}"
+        key = "manual_" + _safe_slug(name or now())
+        return save_milestone(
+            self.run_dir,
+            key=key,
+            label=label,
+            step=step,
+            params=params,
+            model_config=model_config,
+            tokenizer=tokenizer,
+            train_config=train_config,
+            atlas_data=atlas_data,
+            examples=examples,
+            semantic_results=semantic_results,
+            metrics=metrics,
+            extra={"kind": "manual"},
+        )
+
+    def save_latest_snapshot(self) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            state = dict(self._state)
+            params = {key: value.copy() for key, value in self.params_snapshot.items()}
+            config = self.model_config
+            tokenizer = self.tokenizer
+            context = self.semantic_context
+            step = int(state.get("step", 0))
+        if not params:
+            return None
+        try:
+            atlas = _build_atlas(
+                params, config, tokenizer, context, step, self.run_id, self.data_path.name
+            )
+            stats = atlas_analysis.summarize(atlas, params)
+            payload = {
+                "step": step,
+                "updated": now(),
+                "atlas": atlas,
+                "stats": stats,
+                "examples": list(state.get("examples", []) or []),
+                "semantic_results": list(state.get("semantic_results", []) or []),
+                "metrics": {
+                    "latest_train": state.get("latest_train"),
+                    "latest_val": state.get("latest_val"),
+                    "latest_lr": state.get("latest_lr"),
+                    "latest_grad": state.get("latest_grad"),
+                    "latest_tok_s": state.get("latest_tok_s"),
+                    "semantic_accuracy": state.get("semantic_accuracy"),
+                },
+            }
+            (self.run_dir / "latest_snapshot.json").write_text(
+                json.dumps(payload), encoding="utf-8"
+            )
+            return {"step": step, "bytes": len(json.dumps(payload))}
+        except Exception:
+            return None
+
+    def milestones(self) -> List[Dict[str, Any]]:
+        return list_milestones(self.run_dir)
+
+    def milestone_predict(
+        self,
+        name: str,
+        prompt: str,
+        max_words: int = 30,
+        temperature: float = 0.7,
+        top_k: int = 50,
+    ) -> Dict[str, Any]:
+        loaded = load_milestone(self.run_dir, name)
+        if loaded is None:
+            return {"error": "milestone not found"}
+        params_path = pathlib.Path(loaded["folder"]) / "params.pkl"
+        if not params_path.exists():
+            return {"error": "milestone parameters are missing"}
+        try:
+            with params_path.open("rb") as handle:
+                payload = pickle.load(handle)
+        except Exception as exc:
+            return {"error": f"could not load milestone: {exc}"}
+        params = payload["params"]
+        model_config = ModelConfig(**_filter_dataclass(ModelConfig, payload["model_config"]))
+        tokenizer = WordTokenizer.from_dict(payload["tokenizer"])
+        context = self.semantic_context or build_semantic_context(self.data_path)
+        rng = np.random.default_rng()
+        continuation, words = generate_for_prompt(
+            params, model_config, tokenizer, prompt, max_words, temperature, top_k, rng
+        )
+        if context is not None:
+            overall, summary, clauses = evaluate_text(prompt, continuation, context)
+        else:
+            overall, summary, clauses = False, "no ontology context", []
+        return {
+            "prompt": prompt,
+            "continuation": continuation,
+            "words": words,
+            "correct": bool(overall),
+            "summary": summary,
+            "clauses": [
+                {"clause": clause, "correct": bool(ok), "rule": rule}
+                for clause, ok, rule in clauses
+            ],
+            "milestone": name,
+        }
+
+    def atlas(self) -> Dict[str, Any]:
+        with self._lock:
+            step = int(self._state.get("step", 0))
+            if self._atlas_cache is not None and self._atlas_step == step:
+                return self._atlas_cache
+            params = {key: value.copy() for key, value in self.params_snapshot.items()}
+            config = self.model_config
+            tokenizer = self.tokenizer
+            context = self.semantic_context
+            run_id = self.run_id
+            data_label = self.data_path.name
+        if not params:
+            return {"error": "model is not ready yet"}
+        atlas = _build_atlas(params, config, tokenizer, context, step, run_id, data_label)
+        with self._lock:
+            self._atlas_cache = atlas
+            self._atlas_step = step
+        return atlas
+
+    def predict(
+        self,
+        prompt: str,
+        max_words: int = 30,
+        temperature: float = 0.7,
+        top_k: int = 50,
+        with_trace: bool = False,
+    ) -> Dict[str, Any]:
+        prompt = prompt.strip()
+        if not prompt:
+            return {"error": "empty prompt"}
+        with self._lock:
+            params = self.params_snapshot
+            config = self.model_config
+            tokenizer = self.tokenizer
+            context = self.semantic_context
+        if not params:
+            return {"error": "model is not ready yet"}
+        max_words = max(1, min(64, int(max_words)))
+        temperature = max(0.0, min(2.0, float(temperature)))
+        rng = np.random.default_rng()
+        trace = None
+        if with_trace:
+            trace = _trace_prediction(
+                params, config, tokenizer, prompt, max_words, temperature, top_k, rng
+            )
+            continuation = trace["continuation"]
+            words = sum(1 for token in trace["tokens"] if tokenizer.is_word_token(token))
+        else:
+            continuation, words = generate_for_prompt(
+                params,
+                config,
+                tokenizer,
+                prompt,
+                max_words,
+                temperature,
+                top_k,
+                rng,
+            )
+        if context is not None:
+            overall, summary, clauses = evaluate_text(prompt, continuation, context)
+        else:
+            overall, summary, clauses = False, "no ontology context", []
+        result = {
+            "prompt": prompt,
+            "continuation": continuation,
+            "words": words,
+            "correct": bool(overall),
+            "summary": summary,
+            "clauses": [
+                {"clause": clause, "correct": bool(ok), "rule": rule}
+                for clause, ok, rule in clauses
+            ],
+        }
+        if trace is not None:
+            result["trace"] = trace
+        return result
+
+    def start(self, port: int = 8765) -> str:
+        dashboard = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                parsed = urlparse(self.path)
+                if parsed.path in ("/", "/index.html"):
+                    body = dashboard.page_html()
+                    ctype = "text/html"
+                elif parsed.path == "/state":
+                    body = json.dumps(dashboard.snapshot(), ensure_ascii=True)
+                    ctype = "application/json"
+                elif parsed.path == "/refresh":
+                    try:
+                        result = dashboard.refresh_current()
+                    except Exception as exc:
+                        result = {"error": f"refresh failed: {exc}"}
+                    body = json.dumps(result, ensure_ascii=True)
+                    ctype = "application/json"
+                elif parsed.path == "/atlas":
+                    try:
+                        result = dashboard.atlas()
+                    except Exception as exc:
+                        result = {"error": f"atlas failed: {exc}"}
+                    body = json.dumps(result, ensure_ascii=True)
+                    ctype = "application/json"
+                elif parsed.path == "/control":
+                    with dashboard._lock:
+                        control = dict(dashboard.control)
+                    control["milestones"] = dashboard.milestones()
+                    control["resources"] = resource_status(dashboard.training_thread_id)
+                    body = json.dumps(control, ensure_ascii=True)
+                    ctype = "application/json"
+                elif parsed.path == "/milestones":
+                    body = json.dumps({"milestones": dashboard.milestones()}, ensure_ascii=True)
+                    ctype = "application/json"
+                elif parsed.path == "/milestone":
+                    query = parse_qs(parsed.query)
+                    name = query.get("name", [""])[0]
+                    try:
+                        result = load_milestone(dashboard.run_dir, name)
+                    except Exception as exc:
+                        result = {"error": f"milestone load failed: {exc}"}
+                    if result is None:
+                        result = {"error": "milestone not found"}
+                    body = json.dumps(result, ensure_ascii=True)
+                    ctype = "application/json"
+                elif parsed.path == "/milestone_compare":
+                    query = parse_qs(parsed.query)
+                    a = query.get("a", [""])[0]
+                    b = query.get("b", [""])[0]
+                    try:
+                        result = milestone_compare(dashboard.run_dir, a, b)
+                    except Exception as exc:
+                        result = {"error": f"milestone comparison failed: {exc}"}
+                    body = json.dumps(result, ensure_ascii=True)
+                    ctype = "application/json"
+                elif parsed.path == "/milestone_predict":
+                    query = parse_qs(parsed.query)
+                    name = query.get("name", [""])[0]
+                    prompt = query.get("prompt", [""])[0]
+                    try:
+                        max_words = int(query.get("max_words", ["30"])[0])
+                    except ValueError:
+                        max_words = 30
+                    try:
+                        temperature = float(query.get("temperature", ["0.7"])[0])
+                    except ValueError:
+                        temperature = 0.7
+                    try:
+                        top_k = int(query.get("top_k", ["50"])[0])
+                    except ValueError:
+                        top_k = 50
+                    try:
+                        result = dashboard.milestone_predict(
+                            name, prompt, max_words, temperature, top_k
+                        )
+                    except Exception as exc:
+                        result = {"error": f"milestone prediction failed: {exc}"}
+                    body = json.dumps(result, ensure_ascii=True)
+                    ctype = "application/json"
+                elif parsed.path == "/predict":
+                    query = parse_qs(parsed.query)
+                    prompt = query.get("prompt", [""])[0]
+                    try:
+                        max_words = int(query.get("max_words", ["30"])[0])
+                    except ValueError:
+                        max_words = 30
+                    try:
+                        temperature = float(query.get("temperature", ["0.7"])[0])
+                    except ValueError:
+                        temperature = 0.7
+                    try:
+                        top_k = int(query.get("top_k", ["50"])[0])
+                    except ValueError:
+                        top_k = 50
+                    trace = query.get("trace", ["0"])[0] in ("1", "true", "yes")
+                    try:
+                        result = dashboard.predict(
+                            prompt, max_words, temperature, top_k, with_trace=trace
+                        )
+                    except Exception as exc:
+                        result = {"error": f"prediction failed: {exc}"}
+                    body = json.dumps(result, ensure_ascii=True)
+                    ctype = "application/json"
+                else:
+                    self.send_error(404)
+                    return
+                payload = body.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", f"{ctype}; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def do_POST(self) -> None:
+                parsed = urlparse(self.path)
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                    raw = self.rfile.read(length) if length else b"{}"
+                    payload = json.loads(raw.decode("utf-8") or "{}")
+                except Exception as exc:
+                    payload = {}
+                if parsed.path == "/control":
+                    try:
+                        action = payload.get("action")
+                        if action == "save_milestone":
+                            response = dashboard.save_manual_milestone(payload.get("name"))
+                        else:
+                            if action == "pause":
+                                payload["paused"] = True
+                            elif action == "resume":
+                                payload["paused"] = False
+                            response = dashboard.set_control(
+                                paused=payload.get("paused"),
+                                cpu_percent=payload.get("cpu_percent"),
+                                mem_percent=payload.get("mem_percent"),
+                                gpu_percent=payload.get("gpu_percent"),
+                            )
+                    except Exception as exc:
+                        response = {"error": f"control failed: {exc}"}
+                elif parsed.path == "/save_prediction":
+                    try:
+                        name = payload.get("name", "unnamed")
+                        result = payload.get("result", payload)
+                        response = dashboard.save_prediction(name, result)
+                    except Exception as exc:
+                        response = {"error": f"save failed: {exc}"}
+                elif parsed.path == "/save_milestone":
+                    try:
+                        response = dashboard.save_manual_milestone(payload.get("name"))
+                    except Exception as exc:
+                        response = {"error": f"milestone save failed: {exc}"}
+                else:
+                    self.send_error(404)
+                    return
+                body = json.dumps(response, ensure_ascii=True).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, fmt: str, *args: Any) -> None:
+                return
+
+        selected = port
+        try:
+            server = ThreadingHTTPServer(("127.0.0.1", selected), Handler)
+        except OSError:
+            server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        server.daemon_threads = True
+        server.dashboard = dashboard  # type: ignore[attr-defined]
+        self.server = server
+        self.port = int(server.server_address[1])
+        self.url = f"http://127.0.0.1:{self.port}/"
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        return self.url
+
+
+_ACTIVE_WEB: Optional["LiveWebDashboard"] = None
+
+
+_ORIGINAL_CPU_AFFINITY = None
+try:
+    _ORIGINAL_CPU_AFFINITY = sorted(os.sched_getaffinity(0))
+except Exception:
+    _ORIGINAL_CPU_AFFINITY = list(range(os.cpu_count() or 1))
+
+
+def _memory_total_bytes() -> Optional[int]:
+    try:
+        for line in pathlib.Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+            if line.startswith("MemTotal:"):
+                value = int(line.split()[1])
+                return value * 1024
+    except Exception:
+        pass
+    return None
+
+
+def _memory_rss_bytes() -> Optional[int]:
+    try:
+        for line in pathlib.Path("/proc/self/status").read_text(encoding="utf-8").splitlines():
+            if line.startswith("VmRSS:"):
+                value = int(line.split()[1])
+                return value * 1024
+    except Exception:
+        pass
+    return None
+
+
+def apply_cpu_limit(percent: float, pid: Optional[int] = None) -> Dict[str, Any]:
+    percent = max(1.0, min(100.0, float(percent)))
+    original = list(_ORIGINAL_CPU_AFFINITY or [])
+    if not original:
+        return {"ok": False, "error": "CPU affinity is unavailable on this platform."}
+    wanted = max(1, int(round(len(original) * percent / 100.0)))
+    chosen = original[:wanted]
+    targets = {0}
+    if pid is not None:
+        targets.add(int(pid))
+    errors = []
+    for target in targets:
+        try:
+            os.sched_setaffinity(target, set(chosen))
+        except Exception as exc:
+            errors.append(str(exc))
+    if len(errors) == len(targets):
+        return {"ok": False, "error": f"Could not set CPU affinity: {errors[0]}"}
+    return {"ok": True, "cores": len(chosen), "total": len(original), "percent": percent}
+
+
+def apply_memory_limit(percent: float) -> Dict[str, Any]:
+    percent = max(10.0, min(100.0, float(percent)))
+    total = _memory_total_bytes()
+    rss = _memory_rss_bytes()
+    if total is None:
+        return {"ok": False, "error": "Could not read total memory from /proc/meminfo."}
+    try:
+        soft, hard = resource.getrlimit(resource.RLIMIT_AS)
+    except Exception as exc:
+        return {"ok": False, "error": f"RLIMIT_AS unavailable: {exc}"}
+    if percent >= 99.9:
+        try:
+            resource.setrlimit(resource.RLIMIT_AS, (hard, hard))
+        except Exception:
+            pass
+        return {"ok": True, "limit": None, "percent": percent, "reset": True}
+    limit = int(total * percent / 100.0)
+    floor = int((rss or 0) * 1.6) + 512 * 1024 * 1024
+    limit = max(limit, floor)
+    if hard != resource.RLIM_INFINITY:
+        limit = min(limit, hard)
+    try:
+        resource.setrlimit(resource.RLIMIT_AS, (limit, hard))
+    except Exception as exc:
+        return {"ok": False, "error": f"Could not set memory limit: {exc}"}
+    return {"ok": True, "limit": limit, "percent": percent, "total": total, "rss": rss}
+
+
+def resource_status(pid: Optional[int] = None) -> Dict[str, Any]:
+    total = _memory_total_bytes()
+    rss = _memory_rss_bytes()
+    gpu_available = shutil.which("nvidia-smi") is not None
+    gpu_info = []
+    if gpu_available:
+        try:
+            result = subprocess.run(
+                [
+                    "nvidia-smi",
+                    "--query-gpu=name,memory.total,memory.used,utilization.gpu",
+                    "--format=csv,noheader,nounits",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=2,
+            )
+            for line in result.stdout.splitlines():
+                parts = [part.strip() for part in line.split(",")]
+                if len(parts) >= 4:
+                    gpu_info.append(
+                        {
+                            "name": parts[0],
+                            "memory_total_mb": parts[1],
+                            "memory_used_mb": parts[2],
+                            "utilization": parts[3],
+                        }
+                    )
+        except Exception:
+            pass
+    try:
+        affinity = sorted(os.sched_getaffinity(int(pid) if pid is not None else 0))
+    except Exception:
+        try:
+            affinity = sorted(os.sched_getaffinity(0))
+        except Exception:
+            affinity = []
+    return {
+        "cores_total": len(_ORIGINAL_CPU_AFFINITY or []),
+        "cores_active": len(affinity),
+        "cores": affinity,
+        "memory_total": total,
+        "memory_rss": rss,
+        "gpu_available": gpu_available,
+        "gpu": gpu_info,
+        "backend": "autograd+numpy (CPU)",
+    }
+
+
+_SIZE_RE = re.compile(r"^([0-9]+(?:\.[0-9]+)?)\s*([kmgt]?b?)$", re.IGNORECASE)
+_SIZE_UNITS = {
+    "": 1,
+    "b": 1,
+    "k": 1024,
+    "kb": 1024,
+    "m": 1024**2,
+    "mb": 1024**2,
+    "g": 1024**3,
+    "gb": 1024**3,
+    "t": 1024**4,
+    "tb": 1024**4,
+}
+
+
+def parse_human_size(text: str) -> int:
+    match = _SIZE_RE.fullmatch(str(text).strip().replace(" ", ""))
+    if not match:
+        raise UserError(
+            f"Could not parse size: {text!r}",
+            "Use for example 500kb, 5mb or a byte count like 5000000.",
+        )
+    value = float(match.group(1)) * _SIZE_UNITS[match.group(2).lower()]
+    if value < 1024:
+        raise UserError("Requested data size is too small (minimum 1 KB).")
+    return int(value)
+
+
+def choose_ontology_generator(data_path: pathlib.Path, explicit: Optional[str] = None) -> pathlib.Path:
+    if explicit:
+        path = pathlib.Path(explicit).expanduser()
+        if not path.is_absolute():
+            path = pathlib.Path(__file__).resolve().parent / path
+        return path
+    stem = data_path.name.lower()
+    root = pathlib.Path(__file__).resolve().parent
+    if "50" in stem:
+        return root / "generate_ontology_50.py"
+    if "small" in stem:
+        return root / "generate_ontology_small.py"
+    return root / "generate_ontology_world.py"
+
+
+def maybe_recreate_ontology(
+    args: argparse.Namespace,
+    data_path: pathlib.Path,
+) -> None:
+    spec = getattr(args, "recreate_ontology_file", None)
+    if not spec:
+        return
+    target = parse_human_size(spec)
+    existing = data_path.stat().st_size if data_path.exists() else 0
+    sidecar = data_path.with_suffix(".ontology.json")
+    tolerance = max(4096, int(target * 0.05))
+    if existing and sidecar.exists() and abs(existing - target) <= tolerance:
+        console.print(
+            f"[dim]Ontology file already ≈ {target / 1024 / 1024:.2f} MB "
+            f"({existing / 1024 / 1024:.2f} MB); not regenerating: {data_path}[/]"
+        )
+        return
+    generator = choose_ontology_generator(data_path, getattr(args, "ontology_generator", None))
+    if not generator.exists():
+        raise UserError(
+            f"Ontology generator not found: {generator}",
+            "Pass --ontology-generator PATH, or create the data file manually.",
+        )
+    console.print(
+        f"[cyan]Regenerating ontology file[/] {data_path} "
+        f"from {existing / 1024 / 1024:.2f} MB to ≈ {target / 1024 / 1024:.2f} MB ..."
+    )
+    command = [sys.executable, str(generator)]
+    if generator.name == "generate_ontology_50.py":
+        command += ["--target-bytes", str(target)]
+    else:
+        console.print(
+            "[yellow]This generator does not support an exact target size; "
+            "it will regenerate at its built-in size.[/]"
+        )
+    command += ["--out", str(data_path)]
+    try:
+        subprocess.run(command, check=True)
+    except subprocess.CalledProcessError as exc:
+        raise UserError(
+            f"Ontology regeneration failed with exit code {exc.returncode}.",
+            "Check the generator output above; the old data file was left untouched.",
+        ) from exc
+    size = data_path.stat().st_size if data_path.exists() else 0
+    console.print(
+        f"[green]Ontology regenerated:[/] {size / 1024 / 1024:.2f} MB at {data_path}"
+    )
+
+
+def make_train_config(args: argparse.Namespace, dtype_name: str) -> TrainConfig:
+    return TrainConfig(
+        batch_size=args.batch_size,
+        grad_accum=args.grad_accum,
+        steps=args.steps,
+        epochs=args.epochs,
+        steps_per_epoch=0,
+        lr=args.lr,
+        min_lr=args.min_lr,
+        warmup=args.warmup,
+        lr_schedule=args.lr_schedule,
+        lr_step_size=args.lr_step_size,
+        lr_gamma=args.lr_gamma,
+        plateau_patience=args.plateau_patience,
+        plateau_factor=args.plateau_factor,
+        weight_decay=args.weight_decay,
+        l1_lambda=args.l1_lambda,
+        l2_lambda=args.l2_lambda,
+        beta1=args.beta1,
+        beta2=args.beta2,
+        grad_clip=args.grad_clip,
+        eval_interval=args.eval_interval,
+        eval_batches=args.eval_batches,
+        sample_interval=args.sample_interval,
+        sample_count=args.sample_count,
+        sample_max_words=args.sample_max_words,
+        sample_temperature=args.sample_temperature,
+        sample_top_k=args.sample_top_k,
+        log_interval=args.log_interval,
+        save_interval=args.save_interval,
+        seed=args.seed,
+        device="cpu",
+        dtype=dtype_name,
+        no_plot=args.no_plot,
+        train_forever=args.train_forever,
+        early_stop_patience=args.early_stop_patience,
+        no_continue_prompt=args.no_continue_prompt,
+    )
+
+
+def run_training(args: argparse.Namespace) -> None:
+    global _ACTIVE_WEB
+    dtype = np.float64 if args.dtype == "float64" else np.float32
+    dtype_name = "float64" if dtype is np.float64 else "float32"
+    out_dir = pathlib.Path(args.out).expanduser().resolve()
+    if getattr(args, "recreate_ontology_file", None):
+        target_data = pathlib.Path(args.data).expanduser().resolve()
+        if args.data == str(DEFAULT_DATA):
+            target_data = pathlib.Path("ontology_world_50.txt").expanduser().resolve()
+            console.print(
+                f"[dim]No --data given; regenerating the default ontology file: {target_data}[/]"
+            )
+        maybe_recreate_ontology(args, target_data)
+        args.data = str(target_data)
+    if args.train_forever and args.early_stop_patience == 0:
+        args.early_stop_patience = 50
+    if args.resume and (args.init_from or args.init_run):
+        raise UserError(
+            "Use either --resume or --init-from/--init-run, not both.",
+            "--resume continues the same run and optimizer state; "
+            "--init-from/--init-run starts a new run with fresh optimizer state.",
+        )
+    if args.init_from and args.init_run:
+        raise UserError(
+            "Use either --init-from or --init-run, not both.",
+            "Pass a checkpoint path with --init-from, or a run id with --init-run.",
+        )
+    if args.init_run and not VALID_RUN_RE.fullmatch(args.init_run):
+        raise UserError(
+            f"Invalid --init-run id: {args.init_run!r}",
+            "Use only letters, digits, dot, dash and underscore. Example: --init-run 001",
+        )
+
+    resume_payload: Optional[Dict[str, Any]] = None
+    warm_payload: Optional[Dict[str, Any]] = None
+    init_path: Optional[pathlib.Path] = None
+    init_config_path: Optional[pathlib.Path] = None
+
+    if args.resume:
+        if args.run == "auto":
+            latest = latest_run_id(out_dir)
+            if latest is None:
+                raise UserError(
+                    f"Cannot resume: no runs with model_last.pkl found in {out_dir}.",
+                    "Start a run first, or pass --run <id> explicitly.",
+                )
+            args.run = latest
+            console.print(f"[cyan]Auto-selected latest run for resume: {args.run}[/]")
+        resume_dir = out_dir / f"run_{args.run}"
+        if not resume_dir.exists():
+            raise UserError(
+                f"Cannot resume: run folder does not exist: {resume_dir}",
+                "Start a new run by omitting --resume, or pass the correct --run id.",
+            )
+        resume_payload = load_checkpoint(resume_dir / "model_last.pkl")
+        apply_checkpoint_arch_to_args(args, resume_payload)
+    elif args.init_from or args.init_run:
+        if args.init_run:
+            init_path, init_config_path = resolve_init_checkpoint(
+                out_dir, str(out_dir / f"run_{args.init_run}"), args.init_checkpoint
+            )
+        else:
+            init_path, init_config_path = resolve_init_checkpoint(
+                out_dir, args.init_from, args.init_checkpoint
+            )
+        warm_payload = load_checkpoint(init_path)
+        apply_checkpoint_arch_to_args(
+            args, warm_payload, allow_block_override=cli_flag_present("--block-size")
+        )
+        console.print(
+            f"[cyan]Warm start:[/] {init_path} (step {warm_payload.get('step', 0)})"
+        )
+
+    if args.run == "auto":
+        args.run = next_run_id(out_dir)
+        console.print(f"[cyan]Auto-selected run id: {args.run}[/]")
+    validate_train_args(args)
+    run_dir = out_dir / f"run_{args.run}"
+    data_path = pathlib.Path(args.data).expanduser().resolve()
+    if args.resume:
+        model_config = ModelConfig(**_filter_dataclass(ModelConfig, resume_payload["model_config"]))
+        train_config = TrainConfig(**_filter_dataclass(TrainConfig, resume_payload["train_config"]))
+        train_config.no_continue_prompt = args.no_continue_prompt
+        if args.train_forever:
+            train_config.train_forever = True
+        if args.early_stop_patience > 0:
+            train_config.early_stop_patience = args.early_stop_patience
+        tokenizer = WordTokenizer.from_dict(resume_payload["tokenizer"])
+        config_path = run_dir / "config.json"
+        if args.data == str(DEFAULT_DATA) and config_path.exists():
+            try:
+                saved_data = safe_json_load(config_path).get("data")
+                if saved_data:
+                    data_path = pathlib.Path(saved_data).expanduser().resolve()
+                    console.print(f"[dim]Using data path from run config: {data_path}[/]")
+            except UserError:
+                pass
+        console.print(f"[cyan]Resuming run {args.run} from step {resume_payload['step']}.[/]")
+        console.print("[dim]Architecture and optimizer settings are loaded from the checkpoint.[/]")
+        console.print("[dim]Data is re-read below; --epochs or --steps can extend the run.[/]")
+    elif warm_payload is not None:
+        if run_dir.exists():
+            raise UserError(
+                f"Run folder already exists: {run_dir}",
+                "Choose another --run id (for example --run 002) or pass --resume to continue it.",
+            )
+        if args.data == str(DEFAULT_DATA) and init_config_path is not None:
+            try:
+                saved_data = safe_json_load(init_config_path).get("data")
+                if saved_data:
+                    data_path = pathlib.Path(saved_data).expanduser().resolve()
+                    console.print(f"[dim]Using data path from source run config: {data_path}[/]")
+            except UserError:
+                pass
+        text = read_data_text(data_path)
+        tokenizer = WordTokenizer.from_text(text, mode=args.tokenizer)
+        model_config = ModelConfig(**_filter_dataclass(ModelConfig, warm_payload["model_config"]))
+        model_config.vocab_size = len(tokenizer)
+        model_config.block_size = args.block_size
+        train_config = make_train_config(args, dtype_name)
+        console.print(
+            f"[cyan]Warm-starting a new run from step {warm_payload.get('step', 0)}.[/]"
+        )
+        console.print(
+            "[dim]Transformer weights are copied, embeddings are remapped by token, "
+            "and optimizer state is reset.[/]"
+        )
+        console.print(
+            "[dim]Architecture and dropout come from the checkpoint; "
+            "--epochs/--steps/--lr/--batch-size control the new run. "
+            "Warm starts often work well with a smaller --lr (e.g. 3e-5 .. 1e-4).[/]"
+        )
+    else:
+        if run_dir.exists():
+            raise UserError(
+                f"Run folder already exists: {run_dir}",
+                "Choose another --run id (for example --run 002) or pass --resume to continue it.",
+            )
+        text = read_data_text(data_path)
+        tokenizer = WordTokenizer.from_text(text, mode=args.tokenizer)
+        model_config = ModelConfig(
+            vocab_size=len(tokenizer),
+            block_size=args.block_size,
+            n_layer=args.layers,
+            n_head=args.heads,
+            n_embd=args.embd,
+            mlp_mult=args.mlp_mult,
+            mlp_size=args.mlp_size,
+            dropout=args.dropout,
+            bias=not args.no_bias,
+            tie_weights=not args.no_tie_weights,
+        )
+        train_config = make_train_config(args, dtype_name)
+
+    train_config.device = "cpu"
+    train_config.dtype = dtype_name
+    train_config.no_plot = args.no_plot
+
+    text = read_data_text(data_path)
+    train_data, val_data = encode_and_split(text, tokenizer)
+    if len(train_data) <= model_config.block_size + 1:
+        raise UserError(
+            f"Training split has only {len(train_data)} tokens but block size is {model_config.block_size}.",
+            "Lower --block-size or use a larger data file.",
+        )
+    if len(val_data) <= model_config.block_size + 1:
+        raise UserError(
+            f"Validation split has only {len(val_data)} tokens but block size is {model_config.block_size}.",
+            "Lower --block-size or use a larger data file.",
+        )
+
+    semantic_context = build_semantic_context(data_path)
+    if semantic_context is None:
+        console.print("[dim]Semantic check: no ontology sidecar for this data file.[/]")
+
+    tokens_per_step = train_config.batch_size * model_config.block_size * train_config.grad_accum
+    steps_per_epoch = max(1, len(train_data) // max(1, tokens_per_step))
+    train_config.steps_per_epoch = steps_per_epoch
+
+    approx_start = int(resume_payload["step"]) + 1 if resume_payload is not None else 0
+    if train_config.train_forever:
+        train_config.epochs = 0
+        horizon_epochs = max(100, train_config.early_stop_patience * 2)
+        train_config.steps = approx_start + steps_per_epoch * horizon_epochs
+        console.print(
+            f"[cyan]Train-forever enabled:[/] early stop after "
+            f"{train_config.early_stop_patience} epochs without improvement."
+        )
+    elif resume_payload is not None:
+        if args.epochs > 0:
+            train_config.epochs = args.epochs
+            train_config.steps = int(math.ceil(args.epochs * steps_per_epoch))
+        elif args.steps > 0:
+            train_config.steps = args.steps
+        elif train_config.steps <= 0:
+            train_config.steps = 500
+    else:
+        if train_config.epochs > 0:
+            train_config.steps = int(math.ceil(train_config.epochs * steps_per_epoch))
+        elif train_config.steps <= 0:
+            train_config.steps = max(500, min(5000, steps_per_epoch // 2))
+            console.print(
+                f"[dim]No --steps/--epochs given: using {train_config.steps} steps "
+                f"(≈ {train_config.steps / max(1, steps_per_epoch):.2f} epoch(s); "
+                "pass --epochs or --steps to override).[/]"
+            )
+
+    if train_config.warmup > train_config.steps:
+        raise UserError(
+            f"--warmup ({train_config.warmup}) exceeds the total number of steps ({train_config.steps}).",
+            "Lower --warmup, increase --epochs/--steps, or lower --batch-size/--block-size.",
+        )
+
+    rng = np.random.default_rng(train_config.seed)
+    random.seed(train_config.seed)
+
+    start_step = 0
+    best_val: Optional[float] = None
+    history: Dict[str, List[Tuple[int, float]]] = {"train": [], "val": []}
+
+    warm_stats: Optional[Dict[str, Any]] = None
+    if resume_payload is not None:
+        params = resume_payload["params"]
+        optimizer = AdamW(params, train_config.beta1, train_config.beta2)
+        optimizer.load_state_dict(resume_payload["optimizer"])
+        start_step = int(resume_payload["step"]) + 1
+        best_val = resume_payload.get("best_val")
+        loaded_history = resume_payload.get("history") or {}
+        history["train"] = [tuple(x) for x in loaded_history.get("train", [])]
+        history["val"] = [tuple(x) for x in loaded_history.get("val", [])]
+    elif warm_payload is not None:
+        params, warm_stats = warm_start_params(
+            warm_payload, model_config, tokenizer, rng, dtype
+        )
+        optimizer = AdamW(params, train_config.beta1, train_config.beta2)
+        run_dir.mkdir(parents=True, exist_ok=False)
+        console.print(
+            f"[green]Warm start:[/] copied {warm_stats['copied_params']} tensors · "
+            f"mapped {warm_stats['mapped_tokens']} tokens · "
+            f"{warm_stats['new_tokens']} new tokens · "
+            f"context {warm_stats['old_context']} -> {warm_stats['new_context']} · "
+            f"vocab {warm_stats['old_vocab']} -> {warm_stats['new_vocab']}"
+        )
+        if warm_stats["skipped_params"]:
+            console.print(
+                f"[yellow]Skipped tensors:[/] {', '.join(warm_stats['skipped_params'])}"
+            )
+    else:
+        params = init_params(model_config, rng, dtype)
+        optimizer = AdamW(params, train_config.beta1, train_config.beta2)
+        run_dir.mkdir(parents=True, exist_ok=False)
+
+    extra_config: Optional[Dict[str, Any]] = None
+    if warm_stats is not None:
+        extra_config = {
+            "warm_start": True,
+            "init_from": str(init_path) if init_path is not None else None,
+            "init_step": warm_stats["old_step"],
+            "init_best_val": warm_stats["old_best_val"],
+            "init_stats": warm_stats,
+        }
+    ensure_run_artifacts(
+        run_dir,
+        args.run,
+        data_path,
+        model_config,
+        train_config,
+        tokenizer,
+        extra=extra_config,
+    )
+
+    if start_step >= train_config.steps:
+        raise UserError(
+            f"Training is already at step {start_step - 1}, but --steps is {train_config.steps}.",
+            "Increase --steps to continue training, or use `sample --run ...` / `play --run ...`.",
+        )
+
+    print_model_summary(params, model_config, train_config, tokenizer)
+    console.print(
+        f"[bold cyan]Run:[/] {run_dir}\n"
+        f"[bold cyan]Data:[/] {data_path} ({human_int(len(train_data) + len(val_data))} tokens)\n"
+        f"[bold cyan]Backend:[/] autograd + numpy (CPU)   [bold cyan]Dtype:[/] {dtype_name}   "
+        f"[bold cyan]Tokenizer:[/] {tokenizer.mode}\n"
+        f"[bold cyan]Epochs:[/] {train_config.epochs}   "
+        f"[bold cyan]Steps/epoch:[/] {train_config.steps_per_epoch}   "
+        f"[bold cyan]Total steps:[/] {train_config.steps}   [bold cyan]Start:[/] {start_step}"
+    )
+
+    metrics_path = run_dir / "metrics.jsonl"
+    samples_path = run_dir / "samples.txt"
+    last_path = run_dir / "model_last.pkl"
+    best_path = run_dir / "model_best.pkl"
+
+    def do_eval(step: int) -> Optional[float]:
+        eval_rng = np.random.default_rng(train_config.seed + 12345)
+        total = 0.0
+        count = 0
+        for _ in range(train_config.eval_batches):
+            x, y = get_batch(val_data, model_config.block_size, train_config.batch_size, eval_rng)
+            loss_fn = loss_fn_for_batch(model_config, x, y, train=False, rng=None)
+            loss = loss_fn(pack_params(params))
+            total += float(loss)
+            count += 1
+        return total / count if count else None
+
+    def do_sample(step: int) -> List[Tuple[str, str, int, bool, str]]:
+        prompts = DEFAULT_PROMPTS[: max(1, train_config.sample_count)]
+        results = generate_examples(
+            params,
+            model_config,
+            tokenizer,
+            prompts,
+            train_config.sample_max_words,
+            train_config.sample_temperature,
+            train_config.sample_top_k,
+            train_config.seed + step,
+            context=semantic_context,
+        )
+        samples_path.parent.mkdir(parents=True, exist_ok=True)
+        with samples_path.open("a", encoding="utf-8") as handle:
+            handle.write(f"\n[step {step}] {now()}\n")
+            for prompt, continuation, words, correct, rule in results:
+                status = "correct" if correct else "wrong"
+                handle.write(f"prompt: {prompt}\n")
+                handle.write(f"continuation: {continuation} ({words} words)\n")
+                handle.write(f"check: {status} | {rule}\n")
+        return results
+
+    def do_semantic_check(step: int):
+        if semantic_context is None:
+            return [], 0.0
+        return run_semantic_check(
+            params,
+            model_config,
+            tokenizer,
+            semantic_context,
+            seed=train_config.seed + step,
+        )
+
+    dashboard = Dashboard(
+        run_label=args.run,
+        model_config=model_config,
+        train_config=train_config,
+        dtype_name=dtype_name,
+        total_params=param_count(params),
+        prompts=DEFAULT_PROMPTS,
+        params=params,
+        data_label=data_path.name,
+        tokenizer_mode=tokenizer.mode,
+    )
+    dashboard.train_hist = list(history["train"])
+    dashboard.val_hist = list(history["val"])
+    dashboard.best_val = best_val
+    if history["val"]:
+        best_entry = min(history["val"], key=lambda item: item[1])
+        dashboard.best_step = best_entry[0]
+    dashboard.started = time.time()
+
+    report_path = run_dir / "report.html"
+    if _ACTIVE_WEB is not None and _ACTIVE_WEB.run_dir == run_dir:
+        web = _ACTIVE_WEB
+        web.model_config = model_config
+        web.train_config = train_config
+        web.tokenizer = tokenizer
+        web.params = params
+    else:
+        web = LiveWebDashboard(
+            run_id=args.run,
+            run_dir=run_dir,
+            data_path=data_path,
+            model_config=model_config,
+            train_config=train_config,
+            tokenizer=tokenizer,
+            params=params,
+        )
+        if not args.no_web:
+            web.start(args.web_port)
+        _ACTIVE_WEB = web
+    dashboard.web_url = web.url
+    if web.url:
+        console.print(
+            Panel(
+                Text(
+                    f"Live browser dashboard:\n{web.url}\n\n"
+                    "Open this URL in your browser. It updates live without reload.\n"
+                    f"Static report: {report_path}",
+                    style="cyan",
+                ),
+                title="[bold cyan]browser dashboard[/]",
+                border_style="cyan",
+                box=box.ROUNDED,
+            )
+        )
+    else:
+        console.print(
+            Panel(
+                Text(
+                    "Browser dashboard disabled (--no-web).\n"
+                    f"Static report will be written to: {report_path}",
+                    style="yellow",
+                ),
+                title="[bold yellow]browser dashboard[/]",
+                border_style="yellow",
+                box=box.ROUNDED,
+            )
+        )
+
+    last_web_update = 0.0
+
+    def update_web(live_state: bool, force: bool = False) -> None:
+        nonlocal last_web_update
+        now_ts = time.time()
+        if not force and now_ts - last_web_update < 0.75:
+            return
+        last_web_update = now_ts
+        web.update(
+            train_hist=dashboard.train_hist,
+            val_hist=dashboard.val_hist,
+            lr_hist=dashboard.lr_hist,
+            examples=dashboard.examples,
+            examples_step=dashboard.examples_step,
+            semantic_results=dashboard.semantic_results,
+            semantic_accuracy=dashboard.semantic_accuracy,
+            semantic_step=dashboard.semantic_step,
+            semantic_hist=dashboard.semantic_hist,
+            best_val=dashboard.best_val,
+            best_step=dashboard.best_step,
+            step=dashboard.step,
+            latest_train=dashboard.latest_train,
+            latest_val=dashboard.latest_val,
+            latest_lr=dashboard.latest_lr,
+            latest_grad=dashboard.latest_grad,
+            latest_tok_s=dashboard.latest_tok_s,
+            elapsed=time.time() - dashboard.started,
+            live=live_state,
+            warm_start=warm_stats,
+        )
+        report_path.parent.mkdir(parents=True, exist_ok=True)
+        if live_state and web.url:
+            report_path.write_text(
+                "<!doctype html><html><head><meta charset='utf-8'>"
+                f"<meta http-equiv='refresh' content='0; url={web.url}'>"
+                "<title>worldllm live</title></head>"
+                "<body style='background:#020617;color:#e2e8f0;font-family:sans-serif;padding:40px'>"
+                f"<p>Redirecting to the live dashboard: <a style='color:#4ade80' href='{web.url}'>{web.url}</a></p>"
+                "</body></html>",
+                encoding="utf-8",
+            )
+        else:
+            report_path.write_text(web.static_html(), encoding="utf-8")
+
+    update_web(True, force=True)
+
+    milestones_path = run_dir / "milestones.json"
+    reached_milestones: set = set()
+    if milestones_path.exists():
+        try:
+            reached_milestones = set(safe_json_load(milestones_path).get("reached", []))
+        except UserError:
+            reached_milestones = set()
+
+    def _space_rate(examples) -> Optional[float]:
+        if not examples:
+            return None
+        hits = 0
+        for _prompt, continuation, _words, _correct, _rule in examples:
+            if re.search(r"[a-z]+ [a-z]+", continuation or ""):
+                hits += 1
+        return hits / len(examples)
+
+    def _milestone_metrics(step: int) -> Dict[str, Any]:
+        examples = dashboard.examples or []
+        correct_count = sum(1 for *_, ok in examples if ok)
+        return {
+            "step": step,
+            "train_loss": dashboard.latest_train,
+            "val_loss": dashboard.latest_val,
+            "best_val": dashboard.best_val,
+            "semantic_accuracy": dashboard.semantic_accuracy,
+            "correct_count": correct_count,
+            "sample_count": len(examples),
+            "space_rate": _space_rate(examples),
+            "lr": dashboard.latest_lr,
+            "grad_norm": dashboard.latest_grad,
+            "tok_s": dashboard.latest_tok_s,
+        }
+
+    def _milestone_candidates(step: int):
+        metrics = _milestone_metrics(step)
+        examples = dashboard.examples or []
+        candidates = []
+        if examples and "start" not in reached_milestones:
+            candidates.append(("start", "first observation", {}))
+        space = metrics.get("space_rate")
+        if space is not None:
+            for key, threshold, label in (
+                ("space_50", 0.5, "keeps spaces between words ≥ 50%"),
+                ("space_80", 0.8, "keeps spaces between words ≥ 80%"),
+                ("space_95", 0.95, "keeps spaces between words ≥ 95%"),
+            ):
+                if key not in reached_milestones and space >= threshold:
+                    candidates.append((key, label, {"space_rate": space}))
+        correct = metrics.get("correct_count") or 0
+        total = metrics.get("sample_count") or 0
+        for key, threshold in (
+            ("samples_8", 8), ("samples_15", 15), ("samples_22", 22), ("samples_27", 27)
+        ):
+            if key not in reached_milestones and correct >= threshold:
+                candidates.append(
+                    (key, f"{threshold}/{max(total, threshold)} sentences correct", {"correct_count": correct, "sample_count": total})
+                )
+        val_loss = metrics.get("val_loss")
+        if val_loss is not None:
+            for key, threshold in (
+                ("loss_3_5", 3.5), ("loss_3_0", 3.0), ("loss_2_5", 2.5), ("loss_2_0", 2.0)
+            ):
+                if key not in reached_milestones and val_loss <= threshold:
+                    candidates.append((key, f"validation loss ≤ {threshold:.1f}", {"val_loss": val_loss}))
+        return candidates, metrics
+
+    def maybe_save_milestones(step: int) -> None:
+        nonlocal reached_milestones
+        candidates, metrics = _milestone_candidates(step)
+        if not candidates:
+            return
+        if len(candidates) > 1:
+            keys = [item[0] for item in candidates]
+            labels = [item[1] for item in candidates]
+            extras: Dict[str, Any] = {"keys": keys, "labels": labels}
+            for _key, _label, extra in candidates:
+                extras.update(extra)
+            candidates = [
+                (f"milestones_step_{step}", " · ".join(labels), extras)
+            ]
+        dashboard.status = "saving milestone"
+        update_web(True, force=True)
+        try:
+            atlas_data = _build_atlas(
+                params, model_config, tokenizer, semantic_context,
+                step, args.run, data_path.name,
+            )
+            for key, label, extra in candidates:
+                meta = save_milestone(
+                    run_dir,
+                    key=key,
+                    label=label,
+                    step=step,
+                    params=params,
+                    model_config=model_config,
+                    tokenizer=tokenizer,
+                    train_config=train_config,
+                    atlas_data=atlas_data,
+                    examples=dashboard.examples or [],
+                    semantic_results=dashboard.semantic_results or [],
+                    metrics=metrics,
+                    extra={**extra, "kind": "auto"},
+                )
+                reached_milestones.add(key)
+                for original_key in (extra.get("keys") or []):
+                    reached_milestones.add(original_key)
+                console.print(
+                    f"[magenta]milestone[/] {meta['label']} · step {step} · {meta['name']}"
+                )
+            milestones_path.write_text(
+                json.dumps({"reached": sorted(reached_milestones)}, indent=2),
+                encoding="utf-8",
+            )
+        except Exception as exc:
+            console.print(f"[yellow]Milestone save failed:[/] {exc}")
+        finally:
+            dashboard.status = "training"
+            update_web(True, force=True)
+
+    tokens_per_step = train_config.batch_size * model_config.block_size * train_config.grad_accum
+    smooth_tok_s = 0.0
+    smooth_grad = 0.0
+    lr_multiplier = float(resume_payload.get("lr_multiplier", 1.0)) if resume_payload else 1.0
+    plateau_bad = 0
+
+    try:
+        with Live(
+            dashboard.render(),
+            console=console,
+            refresh_per_second=4,
+            screen=False,
+            vertical_overflow="crop",
+            transient=True,
+        ) as live:
+            save_checkpoint(
+                last_path, params, optimizer, max(0, start_step - 1), best_val,
+                history, model_config, train_config, tokenizer, lr_multiplier,
+            )
+
+            step = start_step
+            last_completed_step = start_step - 1
+            best_step = start_step - 1
+            early_stop_info = None
+            while step < train_config.steps:
+                if web.control.get("paused"):
+                    dashboard.status = "paused"
+                    live.update(dashboard.render())
+                    update_web(True, force=True)
+                    while web.control.get("paused"):
+                        time.sleep(0.2)
+                    dashboard.status = "training"
+                    live.update(dashboard.render())
+                dashboard.status = "training"
+                step_start = time.time()
+                collected_grads = None
+                last_loss_value = None
+
+                for micro in range(train_config.grad_accum):
+                    x, y = get_batch(train_data, model_config.block_size, train_config.batch_size, rng)
+                    loss_fn = loss_fn_for_batch(
+                        model_config,
+                        x,
+                        y,
+                        train=True,
+                        rng=rng,
+                        l1_lambda=train_config.l1_lambda,
+                        l2_lambda=train_config.l2_lambda,
+                    )
+                    flat = pack_params(params)
+                    loss = loss_fn(flat)
+                    grads_flat = grad(loss_fn)(flat)
+                    grads = {name: g for name, g in zip(PARAM_NAMES, grads_flat)}
+                    if collected_grads is None:
+                        collected_grads = {k: v / train_config.grad_accum for k, v in grads.items()}
+                    else:
+                        for key in collected_grads:
+                            collected_grads[key] += grads[key] / train_config.grad_accum
+                    last_loss_value = float(loss)
+
+                if collected_grads is None:
+                    raise UserError("No gradients were produced.")
+
+                grad_norm = clip_grads(collected_grads, train_config.grad_clip)
+                lr_now = train_config.lr * lr_scale(step, train_config) * lr_multiplier
+                optimizer.step(params, collected_grads, lr_now, train_config.weight_decay)
+                last_completed_step = step
+
+                step_time = max(1e-9, time.time() - step_start)
+                tok_s = tokens_per_step / step_time
+                smooth_tok_s = tok_s if smooth_tok_s == 0 else 0.9 * smooth_tok_s + 0.1 * tok_s
+                smooth_grad = grad_norm if smooth_grad == 0 else 0.9 * smooth_grad + 0.1 * grad_norm
+                train_loss = last_loss_value if last_loss_value is not None else float("nan")
+
+                if math.isnan(train_loss) or math.isinf(train_loss):
+                    raise UserError(
+                        f"Training loss became {train_loss} at step {step}.",
+                        "Lower --lr, increase --warmup, or check that world.txt is clean.",
+                    )
+
+                dashboard.add_train(step, train_loss, lr_now, smooth_tok_s, smooth_grad)
+                history["train"].append((step, train_loss))
+
+                should_log = step % train_config.log_interval == 0 or step == train_config.steps - 1
+                should_eval = step % train_config.eval_interval == 0 or step == train_config.steps - 1
+                should_sample = (
+                    train_config.sample_interval > 0
+                    and (step % train_config.sample_interval == 0 or step == train_config.steps - 1)
+                )
+                should_save = step % train_config.save_interval == 0 or step == train_config.steps - 1
+
+                if should_log and not should_eval and not should_sample:
+                    live.update(dashboard.render())
+
+                if should_eval:
+                    dashboard.status = "evaluating"
+                    live.update(dashboard.render())
+                    val_loss = do_eval(step)
+                    if val_loss is not None:
+                        if math.isnan(val_loss) or math.isinf(val_loss):
+                            raise UserError(
+                                f"Validation loss became {val_loss} at step {step}.",
+                                "Lower --lr, increase --warmup, or check the data.",
+                            )
+                        dashboard.add_val(step, val_loss)
+                        history["val"].append((step, val_loss))
+                        append_jsonl(
+                            metrics_path,
+                            {
+                                "time": now(),
+                                "step": step,
+                                "train_loss": train_loss,
+                                "val_loss": val_loss,
+                                "lr": lr_now,
+                                "tok_s": smooth_tok_s,
+                                "grad_norm": smooth_grad,
+                            },
+                        )
+                        improved = best_val is None or val_loss < best_val
+                        if improved:
+                            best_val = val_loss
+                            best_step = step
+                            plateau_bad = 0
+                            save_checkpoint(
+                                best_path, params, optimizer, step, best_val,
+                                history, model_config, train_config, tokenizer, lr_multiplier,
+                            )
+                        else:
+                            plateau_bad += 1
+                            if (
+                                train_config.lr_schedule == "plateau"
+                                and train_config.plateau_patience > 0
+                                and plateau_bad >= train_config.plateau_patience
+                            ):
+                                floor = train_config.min_lr / train_config.lr if train_config.lr > 0 else 0.0
+                                new_multiplier = max(floor, lr_multiplier * train_config.plateau_factor)
+                                if new_multiplier < lr_multiplier:
+                                    lr_multiplier = new_multiplier
+                                    plateau_bad = 0
+                                    dashboard.status = (
+                                        f"plateau lr -> {train_config.lr * lr_multiplier:.2e}"
+                                    )
+                                    live.update(dashboard.render())
+                        if train_config.early_stop_patience > 0:
+                            patience_steps = train_config.early_stop_patience * steps_per_epoch
+                            if step - best_step >= patience_steps:
+                                early_stop_info = (step, best_step, best_val)
+                                dashboard.status = "early stop"
+                                live.update(dashboard.render())
+                                break
+
+                if should_sample:
+                    dashboard.status = "sampling examples"
+                    live.update(dashboard.render())
+                    results = do_sample(step)
+                    dashboard.set_examples(results)
+                    semantic_results, semantic_accuracy = do_semantic_check(step)
+                    dashboard.set_semantic(semantic_results, semantic_accuracy)
+                    dashboard.status = "training"
+                    live.update(dashboard.render())
+                    maybe_save_milestones(step)
+
+                if should_eval and (dashboard.examples or dashboard.semantic_results):
+                    maybe_save_milestones(step)
+
+                if should_save:
+                    save_checkpoint(
+                        last_path, params, optimizer, step, best_val,
+                        history, model_config, train_config, tokenizer, lr_multiplier,
+                    )
+
+                if should_eval or should_sample or should_save or should_log:
+                    live.update(dashboard.render())
+                update_web(True)
+                if should_eval or should_sample or should_save:
+                    update_web(True, force=True)
+
+                step += 1
+                if train_config.train_forever and step >= train_config.steps:
+                    train_config.steps += max(1, steps_per_epoch) * 100
+                    live.update(dashboard.render())
+
+            final_step = last_completed_step if last_completed_step >= 0 else 0
+            save_checkpoint(
+                last_path, params, optimizer, final_step, best_val,
+                history, model_config, train_config, tokenizer, lr_multiplier,
+            )
+            dashboard.status = "done"
+            live.update(dashboard.render())
+
+        console.print()
+        if early_stop_info is not None:
+            stop_step, best_step_value, best_val_value = early_stop_info
+            stop_epoch = stop_step / steps_per_epoch if steps_per_epoch else 0.0
+            best_epoch = best_step_value / steps_per_epoch if steps_per_epoch else 0.0
+            console.print(
+                Panel(
+                    Text(
+                        f"Early stopping at step {stop_step} (epoch {stop_epoch:.2f}).\n"
+                        f"No validation improvement for {train_config.early_stop_patience} epochs.\n"
+                        f"Best val loss {best_val_value:.6f} at step {best_step_value} "
+                        f"(epoch {best_epoch:.2f}).",
+                        style="yellow",
+                    ),
+                    title="[bold yellow]early stop[/]",
+                    border_style="yellow",
+                )
+            )
+        final_plot_width = max(40, console.width - 4)
+        if not train_config.no_plot:
+            console.print(
+                Panel(
+                    Text.from_ansi(
+                        make_loss_plot(
+                            dashboard.train_hist,
+                            dashboard.val_hist,
+                            width=final_plot_width,
+                            height=14,
+                            current_step=dashboard.step,
+                            steps_per_epoch=train_config.steps_per_epoch,
+                            current_lr=None,
+                        )
+                    ),
+                    title="final loss",
+                    border_style="green",
+                    box=box.ROUNDED,
+                )
+            )
+            console.print()
+        if not dashboard.examples:
+            final_examples = do_sample(dashboard.step)
+            dashboard.set_examples(final_examples)
+        final_semantic_results, final_semantic_accuracy = do_semantic_check(dashboard.step)
+        dashboard.set_semantic(final_semantic_results, final_semantic_accuracy)
+        update_web(False, force=True)
+        final_epoch = (
+            dashboard.step / train_config.steps_per_epoch
+            if train_config.steps_per_epoch > 0
+            else 0.0
+        )
+        semantic_correct = sum(1 for *_, ok in final_semantic_results if ok)
+        semantic_total = len(final_semantic_results)
+        summary = Table.grid(padding=(0, 2))
+        summary.add_column(style="cyan", no_wrap=True)
+        summary.add_column(style="green")
+        summary_rows = [
+            ("step", str(dashboard.step)),
+            ("epoch", f"{final_epoch:.2f}"),
+            ("best val loss", f"{best_val:.6f}" if best_val is not None else "n/a"),
+            (
+                "semantic",
+                f"{semantic_correct}/{semantic_total} correct "
+                f"({final_semantic_accuracy * 100:.1f}%)",
+            ),
+            ("last checkpoint", str(last_path)),
+            ("best checkpoint", str(best_path) if best_path.exists() else "(no validation yet)"),
+            ("metrics", str(metrics_path)),
+            ("samples", str(samples_path)),
+            ("live report", web.url if web.url else "off (--no-web)"),
+            ("static report", str(report_path)),
+        ]
+        for key, value in summary_rows:
+            summary.add_row(key, str(value))
+        console.print(
+            Panel(
+                summary,
+                title="[bold green]training complete[/]",
+                border_style="green",
+                box=box.ROUNDED,
+            )
+        )
+        if console.is_terminal and not train_config.no_continue_prompt:
+            while True:
+                try:
+                    answer = console.input(
+                        "[bold cyan]Continue training?[/] Enter extra epochs (e.g. 5), "
+                        "or press Enter to finish: "
+                    ).strip()
+                except (EOFError, KeyboardInterrupt):
+                    console.print("\n[dim]finished[/]")
+                    return
+                if not answer or answer.lower() in ("q", "quit", "done"):
+                    return
+                try:
+                    extra_epochs = int(answer)
+                except ValueError:
+                    console.print(
+                        "[red]Enter an integer number of epochs, or press Enter to finish.[/]"
+                    )
+                    continue
+                if extra_epochs <= 0:
+                    return
+                current_step = dashboard.step
+                new_target = current_step + 1 + extra_epochs * max(1, steps_per_epoch)
+                new_args = argparse.Namespace(**vars(args))
+                new_args.resume = True
+                new_args.run = args.run
+                new_args.data = str(data_path)
+                new_args.steps = new_target
+                new_args.epochs = 0
+                new_args.train_forever = False
+                new_args.early_stop_patience = train_config.early_stop_patience
+                new_args.no_continue_prompt = train_config.no_continue_prompt
+                console.print(
+                    f"[cyan]Continuing run {args.run}:[/] {extra_epochs} more epochs "
+                    f"(target {new_target} steps)."
+                )
+                run_training(new_args)
+                return
+    except KeyboardInterrupt:
+        console.print("\n[yellow]Interrupted. Saving the current checkpoint ...[/]")
+        try:
+            save_checkpoint(
+                last_path, params, optimizer, dashboard.step, best_val,
+                history, model_config, train_config, tokenizer, lr_multiplier,
+            )
+            console.print(f"[green]Saved: {last_path}[/]")
+        except Exception as exc:
+            console.print(f"[red]Could not save checkpoint: {exc}[/]")
+        raise SystemExit(130)
+    except MemoryError:
+        die(
+            "Out of memory while building the computation graph.",
+            "Reduce --batch-size, --block-size, --embd or --layers.\n"
+            "You can also use --grad-accum to keep the effective batch size smaller.",
+            title="out of memory",
+        )
+    except UserError:
+        raise
+    except Exception:
+        console.print(Panel(traceback.format_exc(), title="[bold red]unexpected error[/]", border_style="red"))
+        die(
+            "Training stopped because of an unexpected error.",
+            "Read the traceback above. If it is a model-size issue, try smaller "
+            "--batch-size / --block-size / --embd / --layers.",
+        )
+
+
+# ---------------------------------------------------------------------------
+# sample / play / list / summary / eval
+# ---------------------------------------------------------------------------
+
+
+def resolve_run_dir(out_dir: pathlib.Path, run: str) -> pathlib.Path:
+    if not VALID_RUN_RE.fullmatch(run):
+        raise UserError(
+            f"Invalid run id: {run!r}",
+            "Use only letters, digits, dot, dash and underscore.",
+        )
+    return out_dir / f"run_{run}"
+
+
+def data_path_for_run(run_dir: pathlib.Path) -> pathlib.Path:
+    config_path = run_dir / "config.json"
+    if config_path.exists():
+        try:
+            saved = safe_json_load(config_path).get("data")
+            if saved:
+                return pathlib.Path(saved).expanduser().resolve()
+        except UserError:
+            pass
+    return DEFAULT_DATA
+
+
+def run_sample(args: argparse.Namespace) -> None:
+    run_dir = resolve_run_dir(pathlib.Path(args.out).expanduser().resolve(), args.run)
+    params, tokenizer, model_config, train_config, payload, ckpt_path = load_run(
+        run_dir, args.checkpoint
+    )
+    console.print(f"[cyan]Loaded[/] {ckpt_path} [dim](step {payload.get('step', '?')})[/]")
+    print_model_summary(params, model_config, train_config, tokenizer)
+
+    if args.interactive:
+        run_play_loop(
+            params,
+            model_config,
+            tokenizer,
+            args.max_words,
+            args.temperature,
+            args.top_k,
+            args.seed,
+        )
+        return
+    prompts = list(args.prompt) if args.prompt else list(DEFAULT_PROMPTS[: args.count])
+    data_path = data_path_for_run(run_dir)
+    semantic_context = build_semantic_context(data_path) if data_path.exists() else None
+    examples = generate_examples(
+        params,
+        model_config,
+        tokenizer,
+        prompts,
+        args.max_words,
+        args.temperature,
+        args.top_k,
+        args.seed,
+        context=semantic_context,
+    )
+    print_sample_table(examples, title=f"run {args.run} samples")
+
+
+def run_play_loop(
+    params: Dict[str, np.ndarray],
+    model_config: ModelConfig,
+    tokenizer: WordTokenizer,
+    max_words: int,
+    temperature: float,
+    top_k: int,
+    seed: int,
+) -> None:
+    console.print(
+        Panel(
+            Text(
+                "Interactive world-model play.\n"
+                "Commands: :quit  :temp 0.7  :topk 20  :max 20  :help",
+                style="cyan",
+            ),
+            title="[bold]play[/]",
+            border_style="cyan",
+        )
+    )
+    temperature = float(temperature)
+    top_k = int(top_k)
+    max_words = int(max_words)
+    counter = 0
+    while True:
+        try:
+            prompt = console.input("[bold cyan]prompt>[/] ").strip()
+        except (EOFError, KeyboardInterrupt):
+            console.print("\n[dim]bye[/]")
+            return
+        if not prompt:
+            continue
+        if prompt in (":quit", ":q", ":exit"):
+            console.print("[dim]bye[/]")
+            return
+        if prompt == ":help":
+            console.print("commands: :quit :temp <n> :topk <n> :max <n>")
+            continue
+        if prompt.startswith(":temp "):
+            try:
+                temperature = float(prompt.split(maxsplit=1)[1])
+                console.print(f"temperature = {temperature}")
+            except ValueError:
+                console.print("[red]usage: :temp 0.7[/]")
+            continue
+        if prompt.startswith(":topk "):
+            try:
+                top_k = int(prompt.split(maxsplit=1)[1])
+                console.print(f"top_k = {top_k}")
+            except ValueError:
+                console.print("[red]usage: :topk 20[/]")
+            continue
+        if prompt.startswith(":max "):
+            try:
+                max_words = int(prompt.split(maxsplit=1)[1])
+                console.print(f"max_words = {max_words}")
+            except ValueError:
+                console.print("[red]usage: :max 20[/]")
+            continue
+
+        rng = np.random.default_rng(seed + counter)
+        counter += 1
+        continuation, words = generate_for_prompt(
+            params,
+            model_config,
+            tokenizer,
+            prompt,
+            max_words,
+            temperature,
+            top_k,
+            rng,
+        )
+        text = prompt + prettify_continuation(continuation, tokenizer.mode)
+        console.print(Panel(Text(text, style="green"), title="continuation", border_style="green"))
+        console.print(f"[dim]{words} generated words[/]")
+
+
+def run_list(args: argparse.Namespace) -> None:
+    out_dir = pathlib.Path(args.out).expanduser().resolve()
+    if not out_dir.exists():
+        console.print(f"[yellow]No runs directory yet: {out_dir}[/]")
+        return
+    rows = []
+    for run_dir in sorted(out_dir.iterdir()):
+        if not run_dir.is_dir() or not run_dir.name.startswith("run_"):
+            continue
+        config_path = run_dir / "config.json"
+        if not config_path.exists():
+            continue
+        try:
+            cfg = safe_json_load(config_path)
+        except UserError:
+            continue
+        run_id = cfg.get("run", run_dir.name.removeprefix("run_"))
+        model_cfg = cfg.get("model", {})
+        step = "-"
+        val = "-"
+        metrics_path = run_dir / "metrics.jsonl"
+        if metrics_path.exists():
+            try:
+                lines = [line for line in metrics_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+                if lines:
+                    last = json.loads(lines[-1])
+                    step = str(last.get("step", "-"))
+                    val = f"{float(last.get('val_loss')):.4f}" if last.get("val_loss") is not None else "-"
+            except Exception:
+                pass
+        best_path = run_dir / "model_best.pkl"
+        rows.append(
+            (
+                run_id,
+                step,
+                val,
+                f"{model_cfg.get('n_layer')}L/{model_cfg.get('n_head')}H/{model_cfg.get('n_embd')}E",
+                f"B{model_cfg.get('block_size')}",
+                "yes" if best_path.exists() else "no",
+            )
+        )
+    if not rows:
+        console.print(f"[yellow]No valid runs found in {out_dir}[/]")
+        return
+    table = Table(title=f"runs in {out_dir}", box=box.ROUNDED)
+    table.add_column("run", style="cyan")
+    table.add_column("step", justify="right")
+    table.add_column("last val", justify="right", style="magenta")
+    table.add_column("model", style="green")
+    table.add_column("block", style="green")
+    table.add_column("best", justify="center")
+    for row in rows:
+        table.add_row(*row)
+    console.print(table)
+
+
+def run_summary(args: argparse.Namespace) -> None:
+    run_dir = resolve_run_dir(pathlib.Path(args.out).expanduser().resolve(), args.run)
+    params, tokenizer, model_config, train_config, payload, ckpt_path = load_run(
+        run_dir, args.checkpoint
+    )
+    console.print(f"[cyan]Checkpoint:[/] {ckpt_path}  [dim]step {payload.get('step', '?')}[/]")
+    print_model_summary(params, model_config, train_config, tokenizer)
+
+
+def run_eval(args: argparse.Namespace) -> None:
+    run_dir = resolve_run_dir(pathlib.Path(args.out).expanduser().resolve(), args.run)
+    params, tokenizer, model_config, train_config, payload, ckpt_path = load_run(
+        run_dir, args.checkpoint
+    )
+    data_path = pathlib.Path(args.data).expanduser().resolve()
+    if not data_path.exists():
+        data_path = pathlib.Path(payload.get("data", DEFAULT_DATA))
+    text = read_data_text(data_path)
+    _, val_data = encode_and_split(text, tokenizer)
+    rng = np.random.default_rng(train_config.seed + 999)
+    total = 0.0
+    count = 0
+    for _ in range(args.batches):
+        x, y = get_batch(val_data, model_config.block_size, train_config.batch_size, rng)
+        loss_fn = loss_fn_for_batch(model_config, x, y, train=False, rng=None)
+        loss = loss_fn(pack_params(params))
+        total += float(loss)
+        count += 1
+    if count == 0:
+        die("No validation batches were evaluated.")
+    console.print(
+        Panel(
+            Text(
+                f"checkpoint: {ckpt_path}\n"
+                f"batches: {count}\n"
+                f"val loss: {total / count:.6f}",
+                style="green",
+            ),
+            title="[bold green]evaluation[/]",
+            border_style="green",
+        )
+    )
+
+
+def run_check(args: argparse.Namespace) -> None:
+    run_dir = resolve_run_dir(pathlib.Path(args.out).expanduser().resolve(), args.run)
+    params, tokenizer, model_config, train_config, payload, ckpt_path = load_run(
+        run_dir, args.checkpoint
+    )
+    if args.data:
+        data_path = pathlib.Path(args.data).expanduser().resolve()
+    else:
+        config_path = run_dir / "config.json"
+        data_path = DEFAULT_DATA
+        if config_path.exists():
+            try:
+                saved = safe_json_load(config_path).get("data")
+                if saved:
+                    data_path = pathlib.Path(saved).expanduser().resolve()
+            except UserError:
+                pass
+    context = build_semantic_context(data_path)
+    if context is None:
+        die(
+            "Could not build the semantic context.",
+            "Use a data file generated by generate_ontology_world.py together with its .ontology.json sidecar.",
+        )
+    results, accuracy = run_semantic_check(
+        params,
+        model_config,
+        tokenizer,
+        context,
+        seed=train_config.seed,
+    )
+    console.print(f"[cyan]Checkpoint:[/] {ckpt_path}")
+    console.print(f"[cyan]Data:[/] {data_path}")
+    print_semantic_table(results, accuracy, title=f"semantic check for run {args.run}")
+
+
+# ---------------------------------------------------------------------------
+# argparse
+# ---------------------------------------------------------------------------
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="worldllm.py",
+        description=(
+            "Self-bootstrapping world-model LLM trainer using autograd + NumPy. "
+            "On first run uv installs dependencies and the script restarts itself."
+        ),
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+        epilog=(
+            "Bootstrap environment variables:\n"
+            "  WORLDLLM_PYTHON            Python executable for the uv venv (default: current Python)\n"
+            "  WORLDLLM_NO_BOOTSTRAP=1    do not auto-install\n"
+        ),
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    train = sub.add_parser("train", help="train a world model")
+    train.add_argument("--run", default="auto", help="run id, or 'auto' for the next free run number")
+    train.add_argument("--data", default=str(DEFAULT_DATA), help="training text file")
+    train.add_argument(
+        "--recreate-ontology-file", "--recreate_ontology_file",
+        dest="recreate_ontology_file", default=None,
+        help="regenerate the ontology data file to approximately this size (e.g. 5mb, 500kb)",
+    )
+    train.add_argument(
+        "--ontology-generator", default=None,
+        help="generator script for --recreate-ontology-file (default: auto-detect)",
+    )
+    train.add_argument("--out", default=str(DEFAULT_RUNS), help="runs directory")
+    train.add_argument("--resume", action="store_true", help="continue an existing run (auto-selects the latest run when --run is omitted)")
+    train.add_argument("--init-from", default=None, help="warm-start a NEW run from an existing checkpoint file or run directory")
+    train.add_argument("--init-run", default=None, help="warm-start a NEW run from an existing --out run id (e.g. 001)")
+    train.add_argument("--init-checkpoint", choices=["last", "best"], default="last", help="checkpoint to use for --init-run / --init-from directory")
+    train.add_argument("--layers", type=int, default=2, help="number of transformer blocks")
+    train.add_argument("--heads", type=int, default=2, help="number of attention heads")
+    train.add_argument("--embd", "--dims", dest="embd", type=int, default=64, help="embedding / model dimension")
+    train.add_argument("--mlp-mult", type=int, default=4, help="MLP hidden width multiplier (hidden = mlp_mult * dims)")
+    train.add_argument("--mlp-size", "--mlp-dims", "--mlp-dim", dest="mlp_size", type=int, default=0, help="explicit MLP hidden size (0 = mlp_mult * dims, default 4 x dims)")
+    train.add_argument("--block-size", type=int, default=32, help="context length")
+    train.add_argument("--dropout", type=float, default=0.0, help="dropout rate")
+    train.add_argument("--no-bias", action="store_true", help="disable linear/layernorm bias")
+    train.add_argument("--no-tie-weights", action="store_true", help="do not tie input/output embeddings")
+    train.add_argument("--batch-size", "--batch", dest="batch_size", type=int, default=16, help="micro batch size")
+    train.add_argument("--grad-accum", type=int, default=1, help="gradient accumulation steps")
+    train.add_argument("--epochs", type=int, default=0, help="number of passes over the data (overrides --steps when > 0)")
+    train.add_argument("--steps", type=int, default=0, help="total optimizer steps (0 = 500 or epochs * steps_per_epoch)")
+    train.add_argument("--train-forever", action="store_true", help="keep training until early stopping triggers")
+    train.add_argument("--early-stop-patience", type=int, default=0, help="stop after N epochs without validation improvement (0 disables; train-forever defaults to 50)")
+    train.add_argument("--tokenizer", choices=TOKENIZER_MODES, default="word-chars", help="tokenization mode")
+    train.add_argument("--lr", type=float, default=1e-4, help="peak learning rate")
+    train.add_argument("--min-lr", type=float, default=1e-5, help="minimum learning rate")
+    train.add_argument("--warmup", type=int, default=50, help="warmup steps")
+    train.add_argument("--lr-schedule", choices=["cosine", "linear", "constant", "step", "plateau"], default="cosine", help="dynamic learning-rate schedule")
+    train.add_argument("--lr-step-size", type=int, default=0, help="steps per LR decay for --lr-schedule step (0 = one epoch)")
+    train.add_argument("--lr-gamma", type=float, default=0.5, help="LR decay factor for --lr-schedule step")
+    train.add_argument("--plateau-patience", type=int, default=3, help="evals without improvement before lowering LR for --lr-schedule plateau")
+    train.add_argument("--plateau-factor", type=float, default=0.5, help="LR multiplier when plateau patience is reached")
+    train.add_argument("--weight-decay", type=float, default=0.01, help="AdamW decoupled weight decay")
+    train.add_argument("--l1-lambda", "--l1", dest="l1_lambda", type=float, default=0.0, help="L1 / Lasso penalty added to the training loss")
+    train.add_argument("--l2-lambda", "--l2", dest="l2_lambda", type=float, default=0.0, help="L2 penalty added to the training loss")
+    train.add_argument("--beta1", type=float, default=0.9, help="AdamW beta1")
+    train.add_argument("--beta2", type=float, default=0.95, help="AdamW beta2")
+    train.add_argument("--grad-clip", type=float, default=1.0, help="gradient norm clip")
+    train.add_argument("--eval-interval", type=int, default=50, help="steps between validations")
+    train.add_argument("--eval-batches", type=int, default=10, help="validation batches per eval")
+    train.add_argument("--sample-interval", type=int, default=50, help="steps between live samples (0 disables)")
+    train.add_argument("--sample-count", type=int, default=30, help="number of live inference prompts")
+    train.add_argument("--sample-max-words", type=int, default=30, help="max generated words per prompt")
+    train.add_argument("--sample-temperature", type=float, default=0.5, help="sampling temperature")
+    train.add_argument("--sample-top-k", type=int, default=20, help="top-k sampling (0 disables)")
+    train.add_argument("--log-interval", type=int, default=5, help="steps between dashboard updates")
+    train.add_argument("--save-interval", type=int, default=100, help="steps between checkpoints")
+    train.add_argument("--seed", type=int, default=1337, help="random seed")
+    train.add_argument("--device", default="cpu", choices=["auto", "cpu", "cuda", "mps"], help="device (autograd backend is CPU-only)")
+    train.add_argument("--dtype", default="float32", choices=["float32", "float64"], help="numeric precision")
+    train.add_argument("--no-plot", action="store_true", help="disable the live CLI loss plot")
+    train.add_argument("--no-continue-prompt", action="store_true", help="do not ask to continue training when the run finishes")
+    train.add_argument("--no-web", action="store_true", help="do not start the local live browser dashboard")
+    train.add_argument("--web-port", type=int, default=8765, help="port for the live browser dashboard (0 = auto)")
+
+    sample = sub.add_parser("sample", help="sample from a saved run")
+    sample.add_argument("--run", default="001", help="run id")
+    sample.add_argument("--out", default=str(DEFAULT_RUNS), help="runs directory")
+    sample.add_argument("--checkpoint", choices=["last", "best"], default="last", help="which checkpoint")
+    sample.add_argument("--prompt", action="append", help="prompt (repeatable). Defaults to built-in inference prompts.")
+    sample.add_argument("--count", type=int, default=10, help="number of built-in prompts when --prompt is not given")
+    sample.add_argument("--max-words", type=int, default=30, help="maximum generated words")
+    sample.add_argument("--temperature", type=float, default=0.8, help="sampling temperature")
+    sample.add_argument("--top-k", type=int, default=50, help="top-k sampling (0 disables)")
+    sample.add_argument("--seed", type=int, default=1337, help="sampling seed")
+    sample.add_argument("--device", default="cpu", choices=["auto", "cpu", "cuda", "mps"], help="device (CPU-only backend)")
+    sample.add_argument("--interactive", action="store_true", help="start an interactive prompt loop")
+
+    play = sub.add_parser("play", help="interactive sampling from a saved run")
+    play.add_argument("--run", default="001", help="run id")
+    play.add_argument("--out", default=str(DEFAULT_RUNS), help="runs directory")
+    play.add_argument("--checkpoint", choices=["last", "best"], default="last", help="which checkpoint")
+    play.add_argument("--max-words", type=int, default=30, help="maximum generated words")
+    play.add_argument("--temperature", type=float, default=0.8, help="sampling temperature")
+    play.add_argument("--top-k", type=int, default=50, help="top-k sampling (0 disables)")
+    play.add_argument("--seed", type=int, default=1337, help="sampling seed")
+    play.add_argument("--device", default="cpu", choices=["auto", "cpu", "cuda", "mps"], help="device (CPU-only backend)")
+
+    lst = sub.add_parser("list", help="list saved runs")
+    lst.add_argument("--out", default=str(DEFAULT_RUNS), help="runs directory")
+
+    summary = sub.add_parser("summary", help="show model.summary for a saved run")
+    summary.add_argument("--run", default="001", help="run id")
+    summary.add_argument("--out", default=str(DEFAULT_RUNS), help="runs directory")
+    summary.add_argument("--checkpoint", choices=["last", "best"], default="last", help="which checkpoint")
+
+    ev = sub.add_parser("eval", help="evaluate a saved run on validation data")
+    ev.add_argument("--run", default="001", help="run id")
+    ev.add_argument("--out", default=str(DEFAULT_RUNS), help="runs directory")
+    ev.add_argument("--checkpoint", choices=["last", "best"], default="last", help="which checkpoint")
+    ev.add_argument("--data", default=str(DEFAULT_DATA), help="data file for validation")
+    ev.add_argument("--batches", type=int, default=20, help="number of validation batches")
+    ev.add_argument("--device", default="cpu", choices=["auto", "cpu", "cuda", "mps"], help="device (CPU-only backend)")
+
+    chk = sub.add_parser("check", help="semantic correctness check against the ontology")
+    chk.add_argument("--run", default="001", help="run id")
+    chk.add_argument("--out", default=str(DEFAULT_RUNS), help="runs directory")
+    chk.add_argument("--checkpoint", choices=["last", "best"], default="best", help="which checkpoint")
+    chk.add_argument("--data", default=None, help="data file (default: from run config)")
+    chk.add_argument("--device", default="cpu", choices=["auto", "cpu", "cuda", "mps"], help="device (CPU-only backend)")
+
+    return parser
+
+
+def main() -> None:
+    parser = build_parser()
+    args = parser.parse_args()
+    try:
+        if args.command == "train":
+            run_training(args)
+        elif args.command == "sample":
+            run_sample(args)
+        elif args.command == "play":
+            run_sample(argparse.Namespace(
+                run=args.run,
+                out=args.out,
+                checkpoint=args.checkpoint,
+                prompt=None,
+                count=10,
+                max_words=args.max_words,
+                temperature=args.temperature,
+                top_k=args.top_k,
+                seed=args.seed,
+                device=args.device,
+                interactive=True,
+            ))
+        elif args.command == "list":
+            run_list(args)
+        elif args.command == "summary":
+            run_summary(args)
+        elif args.command == "eval":
+            run_eval(args)
+        elif args.command == "check":
+            run_check(args)
+        else:
+            parser.print_help()
+    except UserError as exc:
+        die(exc.message, exc.hint)
+    except KeyboardInterrupt:
+        console.print("\n[yellow]interrupted[/]")
+        raise SystemExit(130)
+    except MemoryError:
+        die(
+            "Out of memory.",
+            "Reduce --batch-size, --block-size, --embd or --layers, or use --grad-accum.",
+            title="out of memory",
+        )
+
+
+if __name__ == "__main__":
+    main()

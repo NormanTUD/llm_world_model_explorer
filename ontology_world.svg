@@ -1,0 +1,814 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="17565" height="856" viewBox="0 0 17565 856">
+<rect width="100%" height="100%" fill="#ffffff"/>
+<text x="40" y="34" font-family="Helvetica,Arial,sans-serif" font-size="24" font-weight="700" fill="#111111">Ontology graph</text>
+<text x="40" y="56" font-family="Helvetica,Arial,sans-serif" font-size="13" fill="#555555">133 nodes, strict hierarchy, root = thing</text>
+<rect x="40" y="108" width="12" height="12" rx="2" fill="#e8f5e9" stroke="#2e7d32" stroke-width="1"/>
+<text x="57" y="118" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#333333">organism</text>
+<rect x="145" y="108" width="12" height="12" rx="2" fill="#e3f2fd" stroke="#1565c0" stroke-width="1"/>
+<text x="162" y="118" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#333333">object</text>
+<rect x="250" y="108" width="12" height="12" rx="2" fill="#fff3e0" stroke="#ef6c00" stroke-width="1"/>
+<text x="267" y="118" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#333333">place</text>
+<rect x="355" y="108" width="12" height="12" rx="2" fill="#f3e5f5" stroke="#6a1b9a" stroke-width="1"/>
+<text x="372" y="118" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#333333">time</text>
+<rect x="460" y="108" width="12" height="12" rx="2" fill="#eceff1" stroke="#455a64" stroke-width="1"/>
+<text x="477" y="118" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#333333">abstract</text>
+<rect x="565" y="108" width="12" height="12" rx="2" fill="#f5f5f5" stroke="#212121" stroke-width="1"/>
+<text x="582" y="118" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#333333">thing</text>
+<path d="M 12182.9 186.0 C 12182.9 217.5, 4765.3 217.5, 4765.3 249.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 12182.9 186.0 C 12182.9 217.5, 9898.1 217.5, 9898.1 249.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 12182.9 186.0 C 12182.9 217.5, 13828.3 217.5, 13828.3 249.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 12182.9 186.0 C 12182.9 217.5, 15432.5 217.5, 15432.5 249.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 12182.9 186.0 C 12182.9 217.5, 16990.0 217.5, 16990.0 249.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 4765.3 291.0 C 4765.3 322.5, 3985.6 322.5, 3985.6 354.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 4765.3 291.0 C 4765.3 322.5, 5545.0 322.5, 5545.0 354.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 3985.6 396.0 C 3985.6 427.5, 1279.4 427.5, 1279.4 459.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 3985.6 396.0 C 3985.6 427.5, 3445.0 427.5, 3445.0 459.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 3985.6 396.0 C 3985.6 427.5, 3882.5 427.5, 3882.5 459.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 3985.6 396.0 C 3985.6 427.5, 4320.0 427.5, 4320.0 459.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 3985.6 396.0 C 3985.6 427.5, 4757.5 427.5, 4757.5 459.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 3985.6 396.0 C 3985.6 427.5, 5020.0 427.5, 5020.0 459.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 3985.6 396.0 C 3985.6 427.5, 5195.0 427.5, 5195.0 459.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 1279.4 501.0 C 1279.4 532.5, 120.0 532.5, 120.0 564.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 1279.4 501.0 C 1279.4 532.5, 295.0 532.5, 295.0 564.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 1279.4 501.0 C 1279.4 532.5, 470.0 532.5, 470.0 564.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 1279.4 501.0 C 1279.4 532.5, 645.0 532.5, 645.0 564.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 1279.4 501.0 C 1279.4 532.5, 820.0 532.5, 820.0 564.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 1279.4 501.0 C 1279.4 532.5, 995.0 532.5, 995.0 564.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 1279.4 501.0 C 1279.4 532.5, 1170.0 532.5, 1170.0 564.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 1279.4 501.0 C 1279.4 532.5, 1345.0 532.5, 1345.0 564.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 1279.4 501.0 C 1279.4 532.5, 1520.0 532.5, 1520.0 564.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 1279.4 501.0 C 1279.4 532.5, 1695.0 532.5, 1695.0 564.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 1279.4 501.0 C 1279.4 532.5, 1870.0 532.5, 1870.0 564.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 1279.4 501.0 C 1279.4 532.5, 2045.0 532.5, 2045.0 564.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 1279.4 501.0 C 1279.4 532.5, 2220.0 532.5, 2220.0 564.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 1279.4 501.0 C 1279.4 532.5, 2701.2 532.5, 2701.2 564.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 3445.0 501.0 C 3445.0 532.5, 3270.0 532.5, 3270.0 564.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 3445.0 501.0 C 3445.0 532.5, 3445.0 532.5, 3445.0 564.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 3445.0 501.0 C 3445.0 532.5, 3620.0 532.5, 3620.0 564.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 3882.5 501.0 C 3882.5 532.5, 3795.0 532.5, 3795.0 564.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 3882.5 501.0 C 3882.5 532.5, 3970.0 532.5, 3970.0 564.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 4320.0 501.0 C 4320.0 532.5, 4145.0 532.5, 4145.0 564.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 4320.0 501.0 C 4320.0 532.5, 4320.0 532.5, 4320.0 564.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 4320.0 501.0 C 4320.0 532.5, 4495.0 532.5, 4495.0 564.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 4757.5 501.0 C 4757.5 532.5, 4670.0 532.5, 4670.0 564.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 4757.5 501.0 C 4757.5 532.5, 4845.0 532.5, 4845.0 564.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 5020.0 501.0 C 5020.0 532.5, 5020.0 532.5, 5020.0 564.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 5195.0 501.0 C 5195.0 532.5, 5195.0 532.5, 5195.0 564.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 5545.0 396.0 C 5545.0 427.5, 5370.0 427.5, 5370.0 459.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 5545.0 396.0 C 5545.0 427.5, 5545.0 427.5, 5545.0 459.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 5545.0 396.0 C 5545.0 427.5, 5720.0 427.5, 5720.0 459.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 5370.0 501.0 C 5370.0 532.5, 5370.0 532.5, 5370.0 564.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 5545.0 501.0 C 5545.0 532.5, 5545.0 532.5, 5545.0 564.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 2701.2 606.0 C 2701.2 637.5, 2482.5 637.5, 2482.5 669.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 2701.2 606.0 C 2701.2 637.5, 2920.0 637.5, 2920.0 669.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 2482.5 711.0 C 2482.5 742.5, 2395.0 742.5, 2395.0 774.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 2482.5 711.0 C 2482.5 742.5, 2570.0 742.5, 2570.0 774.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 2920.0 711.0 C 2920.0 742.5, 2745.0 742.5, 2745.0 774.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 2920.0 711.0 C 2920.0 742.5, 2920.0 742.5, 2920.0 774.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 2920.0 711.0 C 2920.0 742.5, 3095.0 742.5, 3095.0 774.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 9898.1 291.0 C 9898.1 322.5, 6770.0 322.5, 6770.0 354.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 9898.1 291.0 C 9898.1 322.5, 8957.5 322.5, 8957.5 354.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 9898.1 291.0 C 9898.1 322.5, 11232.5 322.5, 11232.5 354.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 9898.1 291.0 C 9898.1 322.5, 12632.5 322.5, 12632.5 354.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 6770.0 396.0 C 6770.0 427.5, 5895.0 427.5, 5895.0 459.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 6770.0 396.0 C 6770.0 427.5, 6070.0 427.5, 6070.0 459.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 6770.0 396.0 C 6770.0 427.5, 6245.0 427.5, 6245.0 459.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 6770.0 396.0 C 6770.0 427.5, 6420.0 427.5, 6420.0 459.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 6770.0 396.0 C 6770.0 427.5, 6770.0 427.5, 6770.0 459.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 6770.0 396.0 C 6770.0 427.5, 7120.0 427.5, 7120.0 459.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 6770.0 396.0 C 6770.0 427.5, 7295.0 427.5, 7295.0 459.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 6770.0 396.0 C 6770.0 427.5, 7470.0 427.5, 7470.0 459.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 6770.0 396.0 C 6770.0 427.5, 7645.0 427.5, 7645.0 459.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 6070.0 501.0 C 6070.0 532.5, 6070.0 532.5, 6070.0 564.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 6770.0 501.0 C 6770.0 532.5, 6595.0 532.5, 6595.0 564.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 6770.0 501.0 C 6770.0 532.5, 6770.0 532.5, 6770.0 564.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 6770.0 501.0 C 6770.0 532.5, 6945.0 532.5, 6945.0 564.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 7120.0 501.0 C 7120.0 532.5, 7120.0 532.5, 7120.0 564.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 8957.5 396.0 C 8957.5 427.5, 7820.0 427.5, 7820.0 459.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 8957.5 396.0 C 8957.5 427.5, 7995.0 427.5, 7995.0 459.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 8957.5 396.0 C 8957.5 427.5, 8170.0 427.5, 8170.0 459.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 8957.5 396.0 C 8957.5 427.5, 8345.0 427.5, 8345.0 459.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 8957.5 396.0 C 8957.5 427.5, 8520.0 427.5, 8520.0 459.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 8957.5 396.0 C 8957.5 427.5, 8695.0 427.5, 8695.0 459.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 8957.5 396.0 C 8957.5 427.5, 8870.0 427.5, 8870.0 459.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 8957.5 396.0 C 8957.5 427.5, 9045.0 427.5, 9045.0 459.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 8957.5 396.0 C 8957.5 427.5, 9220.0 427.5, 9220.0 459.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 8957.5 396.0 C 8957.5 427.5, 9395.0 427.5, 9395.0 459.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 8957.5 396.0 C 8957.5 427.5, 9570.0 427.5, 9570.0 459.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 8957.5 396.0 C 8957.5 427.5, 9745.0 427.5, 9745.0 459.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 8957.5 396.0 C 8957.5 427.5, 9920.0 427.5, 9920.0 459.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 8957.5 396.0 C 8957.5 427.5, 10095.0 427.5, 10095.0 459.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 11232.5 396.0 C 11232.5 427.5, 10270.0 427.5, 10270.0 459.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 11232.5 396.0 C 11232.5 427.5, 10445.0 427.5, 10445.0 459.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 11232.5 396.0 C 11232.5 427.5, 10620.0 427.5, 10620.0 459.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 11232.5 396.0 C 11232.5 427.5, 10795.0 427.5, 10795.0 459.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 11232.5 396.0 C 11232.5 427.5, 10970.0 427.5, 10970.0 459.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 11232.5 396.0 C 11232.5 427.5, 11145.0 427.5, 11145.0 459.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 11232.5 396.0 C 11232.5 427.5, 11320.0 427.5, 11320.0 459.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 11232.5 396.0 C 11232.5 427.5, 11495.0 427.5, 11495.0 459.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 11232.5 396.0 C 11232.5 427.5, 11670.0 427.5, 11670.0 459.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 11232.5 396.0 C 11232.5 427.5, 11845.0 427.5, 11845.0 459.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 11232.5 396.0 C 11232.5 427.5, 12020.0 427.5, 12020.0 459.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 11232.5 396.0 C 11232.5 427.5, 12195.0 427.5, 12195.0 459.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 12632.5 396.0 C 12632.5 427.5, 12370.0 427.5, 12370.0 459.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 12632.5 396.0 C 12632.5 427.5, 12545.0 427.5, 12545.0 459.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 12632.5 396.0 C 12632.5 427.5, 12720.0 427.5, 12720.0 459.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 12632.5 396.0 C 12632.5 427.5, 12895.0 427.5, 12895.0 459.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 12370.0 501.0 C 12370.0 532.5, 12370.0 532.5, 12370.0 564.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 13828.3 291.0 C 13828.3 322.5, 13245.0 322.5, 13245.0 354.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 13828.3 291.0 C 13828.3 322.5, 13857.5 322.5, 13857.5 354.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 13828.3 291.0 C 13828.3 322.5, 14382.5 322.5, 14382.5 354.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 13245.0 396.0 C 13245.0 427.5, 13070.0 427.5, 13070.0 459.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 13245.0 396.0 C 13245.0 427.5, 13245.0 427.5, 13245.0 459.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 13245.0 396.0 C 13245.0 427.5, 13420.0 427.5, 13420.0 459.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 13857.5 396.0 C 13857.5 427.5, 13595.0 427.5, 13595.0 459.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 13857.5 396.0 C 13857.5 427.5, 13770.0 427.5, 13770.0 459.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 13857.5 396.0 C 13857.5 427.5, 13945.0 427.5, 13945.0 459.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 13857.5 396.0 C 13857.5 427.5, 14120.0 427.5, 14120.0 459.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 14382.5 396.0 C 14382.5 427.5, 14295.0 427.5, 14295.0 459.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 14382.5 396.0 C 14382.5 427.5, 14470.0 427.5, 14470.0 459.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 15432.5 291.0 C 15432.5 322.5, 14645.0 322.5, 14645.0 354.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 15432.5 291.0 C 15432.5 322.5, 14820.0 322.5, 14820.0 354.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 15432.5 291.0 C 15432.5 322.5, 14995.0 322.5, 14995.0 354.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 15432.5 291.0 C 15432.5 322.5, 15170.0 322.5, 15170.0 354.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 15432.5 291.0 C 15432.5 322.5, 15345.0 322.5, 15345.0 354.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 15432.5 291.0 C 15432.5 322.5, 15520.0 322.5, 15520.0 354.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 15432.5 291.0 C 15432.5 322.5, 15695.0 322.5, 15695.0 354.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 15432.5 291.0 C 15432.5 322.5, 15870.0 322.5, 15870.0 354.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 15432.5 291.0 C 15432.5 322.5, 16045.0 322.5, 16045.0 354.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 15432.5 291.0 C 15432.5 322.5, 16220.0 322.5, 16220.0 354.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 16990.0 291.0 C 16990.0 322.5, 16395.0 322.5, 16395.0 354.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 16990.0 291.0 C 16990.0 322.5, 16745.0 322.5, 16745.0 354.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 16990.0 291.0 C 16990.0 322.5, 17095.0 322.5, 17095.0 354.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 16990.0 291.0 C 16990.0 322.5, 17270.0 322.5, 17270.0 354.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 16990.0 291.0 C 16990.0 322.5, 17445.0 322.5, 17445.0 354.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 16395.0 396.0 C 16395.0 427.5, 16395.0 427.5, 16395.0 459.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 16745.0 396.0 C 16745.0 427.5, 16570.0 427.5, 16570.0 459.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 16745.0 396.0 C 16745.0 427.5, 16745.0 427.5, 16745.0 459.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<path d="M 16745.0 396.0 C 16745.0 427.5, 16920.0 427.5, 16920.0 459.0" fill="none" stroke="#8a8a8a" stroke-width="1.3"/>
+<g>
+<title>dog (parent: mammal)</title>
+<rect x="40.0" y="564.0" width="160" height="42" rx="7" fill="#e8f5e9" stroke="#2e7d32" stroke-width="1.5"/>
+<text x="120.0" y="589.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">dog</text>
+</g>
+<g>
+<title>cat (parent: mammal)</title>
+<rect x="215.0" y="564.0" width="160" height="42" rx="7" fill="#e8f5e9" stroke="#2e7d32" stroke-width="1.5"/>
+<text x="295.0" y="589.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">cat</text>
+</g>
+<g>
+<title>horse (parent: mammal)</title>
+<rect x="390.0" y="564.0" width="160" height="42" rx="7" fill="#e8f5e9" stroke="#2e7d32" stroke-width="1.5"/>
+<text x="470.0" y="589.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">horse</text>
+</g>
+<g>
+<title>cow (parent: mammal)</title>
+<rect x="565.0" y="564.0" width="160" height="42" rx="7" fill="#e8f5e9" stroke="#2e7d32" stroke-width="1.5"/>
+<text x="645.0" y="589.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">cow</text>
+</g>
+<g>
+<title>sheep (parent: mammal)</title>
+<rect x="740.0" y="564.0" width="160" height="42" rx="7" fill="#e8f5e9" stroke="#2e7d32" stroke-width="1.5"/>
+<text x="820.0" y="589.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">sheep</text>
+</g>
+<g>
+<title>pig (parent: mammal)</title>
+<rect x="915.0" y="564.0" width="160" height="42" rx="7" fill="#e8f5e9" stroke="#2e7d32" stroke-width="1.5"/>
+<text x="995.0" y="589.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">pig</text>
+</g>
+<g>
+<title>goat (parent: mammal)</title>
+<rect x="1090.0" y="564.0" width="160" height="42" rx="7" fill="#e8f5e9" stroke="#2e7d32" stroke-width="1.5"/>
+<text x="1170.0" y="589.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">goat</text>
+</g>
+<g>
+<title>rabbit (parent: mammal)</title>
+<rect x="1265.0" y="564.0" width="160" height="42" rx="7" fill="#e8f5e9" stroke="#2e7d32" stroke-width="1.5"/>
+<text x="1345.0" y="589.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">rabbit</text>
+</g>
+<g>
+<title>mouse (parent: mammal)</title>
+<rect x="1440.0" y="564.0" width="160" height="42" rx="7" fill="#e8f5e9" stroke="#2e7d32" stroke-width="1.5"/>
+<text x="1520.0" y="589.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">mouse</text>
+</g>
+<g>
+<title>rat (parent: mammal)</title>
+<rect x="1615.0" y="564.0" width="160" height="42" rx="7" fill="#e8f5e9" stroke="#2e7d32" stroke-width="1.5"/>
+<text x="1695.0" y="589.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">rat</text>
+</g>
+<g>
+<title>whale (parent: mammal)</title>
+<rect x="1790.0" y="564.0" width="160" height="42" rx="7" fill="#e8f5e9" stroke="#2e7d32" stroke-width="1.5"/>
+<text x="1870.0" y="589.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">whale</text>
+</g>
+<g>
+<title>dolphin (parent: mammal)</title>
+<rect x="1965.0" y="564.0" width="160" height="42" rx="7" fill="#e8f5e9" stroke="#2e7d32" stroke-width="1.5"/>
+<text x="2045.0" y="589.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">dolphin</text>
+</g>
+<g>
+<title>bat (parent: mammal)</title>
+<rect x="2140.0" y="564.0" width="160" height="42" rx="7" fill="#e8f5e9" stroke="#2e7d32" stroke-width="1.5"/>
+<text x="2220.0" y="589.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">bat</text>
+</g>
+<g>
+<title>man (parent: adult)</title>
+<rect x="2315.0" y="774.0" width="160" height="42" rx="7" fill="#e8f5e9" stroke="#2e7d32" stroke-width="1.5"/>
+<text x="2395.0" y="799.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">man</text>
+</g>
+<g>
+<title>woman (parent: adult)</title>
+<rect x="2490.0" y="774.0" width="160" height="42" rx="7" fill="#e8f5e9" stroke="#2e7d32" stroke-width="1.5"/>
+<text x="2570.0" y="799.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">woman</text>
+</g>
+<g>
+<title>adult (parent: human)</title>
+<rect x="2402.5" y="669.0" width="160" height="42" rx="7" fill="#e8f5e9" stroke="#2e7d32" stroke-width="1.5"/>
+<text x="2482.5" y="694.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">adult</text>
+</g>
+<g>
+<title>boy (parent: child)</title>
+<rect x="2665.0" y="774.0" width="160" height="42" rx="7" fill="#e8f5e9" stroke="#2e7d32" stroke-width="1.5"/>
+<text x="2745.0" y="799.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">boy</text>
+</g>
+<g>
+<title>girl (parent: child)</title>
+<rect x="2840.0" y="774.0" width="160" height="42" rx="7" fill="#e8f5e9" stroke="#2e7d32" stroke-width="1.5"/>
+<text x="2920.0" y="799.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">girl</text>
+</g>
+<g>
+<title>baby (parent: child)</title>
+<rect x="3015.0" y="774.0" width="160" height="42" rx="7" fill="#e8f5e9" stroke="#2e7d32" stroke-width="1.5"/>
+<text x="3095.0" y="799.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">baby</text>
+</g>
+<g>
+<title>child (parent: human)</title>
+<rect x="2840.0" y="669.0" width="160" height="42" rx="7" fill="#e8f5e9" stroke="#2e7d32" stroke-width="1.5"/>
+<text x="2920.0" y="694.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">child</text>
+</g>
+<g>
+<title>human (parent: mammal)</title>
+<rect x="2621.2" y="564.0" width="160" height="42" rx="7" fill="#e8f5e9" stroke="#2e7d32" stroke-width="1.5"/>
+<text x="2701.2" y="589.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">human</text>
+</g>
+<g>
+<title>mammal (parent: animal)</title>
+<rect x="1199.4" y="459.0" width="160" height="42" rx="7" fill="#e8f5e9" stroke="#2e7d32" stroke-width="1.5"/>
+<text x="1279.4" y="484.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">mammal</text>
+</g>
+<g>
+<title>chicken (parent: bird)</title>
+<rect x="3190.0" y="564.0" width="160" height="42" rx="7" fill="#e8f5e9" stroke="#2e7d32" stroke-width="1.5"/>
+<text x="3270.0" y="589.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">chicken</text>
+</g>
+<g>
+<title>duck (parent: bird)</title>
+<rect x="3365.0" y="564.0" width="160" height="42" rx="7" fill="#e8f5e9" stroke="#2e7d32" stroke-width="1.5"/>
+<text x="3445.0" y="589.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">duck</text>
+</g>
+<g>
+<title>eagle (parent: bird)</title>
+<rect x="3540.0" y="564.0" width="160" height="42" rx="7" fill="#e8f5e9" stroke="#2e7d32" stroke-width="1.5"/>
+<text x="3620.0" y="589.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">eagle</text>
+</g>
+<g>
+<title>bird (parent: animal)</title>
+<rect x="3365.0" y="459.0" width="160" height="42" rx="7" fill="#e8f5e9" stroke="#2e7d32" stroke-width="1.5"/>
+<text x="3445.0" y="484.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">bird</text>
+</g>
+<g>
+<title>shark (parent: fish)</title>
+<rect x="3715.0" y="564.0" width="160" height="42" rx="7" fill="#e8f5e9" stroke="#2e7d32" stroke-width="1.5"/>
+<text x="3795.0" y="589.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">shark</text>
+</g>
+<g>
+<title>salmon (parent: fish)</title>
+<rect x="3890.0" y="564.0" width="160" height="42" rx="7" fill="#e8f5e9" stroke="#2e7d32" stroke-width="1.5"/>
+<text x="3970.0" y="589.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">salmon</text>
+</g>
+<g>
+<title>fish (parent: animal)</title>
+<rect x="3802.5" y="459.0" width="160" height="42" rx="7" fill="#e8f5e9" stroke="#2e7d32" stroke-width="1.5"/>
+<text x="3882.5" y="484.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">fish</text>
+</g>
+<g>
+<title>snake (parent: reptile)</title>
+<rect x="4065.0" y="564.0" width="160" height="42" rx="7" fill="#e8f5e9" stroke="#2e7d32" stroke-width="1.5"/>
+<text x="4145.0" y="589.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">snake</text>
+</g>
+<g>
+<title>lizard (parent: reptile)</title>
+<rect x="4240.0" y="564.0" width="160" height="42" rx="7" fill="#e8f5e9" stroke="#2e7d32" stroke-width="1.5"/>
+<text x="4320.0" y="589.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">lizard</text>
+</g>
+<g>
+<title>turtle (parent: reptile)</title>
+<rect x="4415.0" y="564.0" width="160" height="42" rx="7" fill="#e8f5e9" stroke="#2e7d32" stroke-width="1.5"/>
+<text x="4495.0" y="589.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">turtle</text>
+</g>
+<g>
+<title>reptile (parent: animal)</title>
+<rect x="4240.0" y="459.0" width="160" height="42" rx="7" fill="#e8f5e9" stroke="#2e7d32" stroke-width="1.5"/>
+<text x="4320.0" y="484.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">reptile</text>
+</g>
+<g>
+<title>ant (parent: insect)</title>
+<rect x="4590.0" y="564.0" width="160" height="42" rx="7" fill="#e8f5e9" stroke="#2e7d32" stroke-width="1.5"/>
+<text x="4670.0" y="589.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">ant</text>
+</g>
+<g>
+<title>bee (parent: insect)</title>
+<rect x="4765.0" y="564.0" width="160" height="42" rx="7" fill="#e8f5e9" stroke="#2e7d32" stroke-width="1.5"/>
+<text x="4845.0" y="589.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">bee</text>
+</g>
+<g>
+<title>insect (parent: animal)</title>
+<rect x="4677.5" y="459.0" width="160" height="42" rx="7" fill="#e8f5e9" stroke="#2e7d32" stroke-width="1.5"/>
+<text x="4757.5" y="484.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">insect</text>
+</g>
+<g>
+<title>frog (parent: amphibian)</title>
+<rect x="4940.0" y="564.0" width="160" height="42" rx="7" fill="#e8f5e9" stroke="#2e7d32" stroke-width="1.5"/>
+<text x="5020.0" y="589.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">frog</text>
+</g>
+<g>
+<title>amphibian (parent: animal)</title>
+<rect x="4940.0" y="459.0" width="160" height="42" rx="7" fill="#e8f5e9" stroke="#2e7d32" stroke-width="1.5"/>
+<text x="5020.0" y="484.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">amphibian</text>
+</g>
+<g>
+<title>spider (parent: arachnid)</title>
+<rect x="5115.0" y="564.0" width="160" height="42" rx="7" fill="#e8f5e9" stroke="#2e7d32" stroke-width="1.5"/>
+<text x="5195.0" y="589.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">spider</text>
+</g>
+<g>
+<title>arachnid (parent: animal)</title>
+<rect x="5115.0" y="459.0" width="160" height="42" rx="7" fill="#e8f5e9" stroke="#2e7d32" stroke-width="1.5"/>
+<text x="5195.0" y="484.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">arachnid</text>
+</g>
+<g>
+<title>animal (parent: organism)</title>
+<rect x="3905.6" y="354.0" width="160" height="42" rx="7" fill="#e8f5e9" stroke="#2e7d32" stroke-width="1.5"/>
+<text x="3985.6" y="379.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">animal</text>
+</g>
+<g>
+<title>oak (parent: tree)</title>
+<rect x="5290.0" y="564.0" width="160" height="42" rx="7" fill="#e8f5e9" stroke="#2e7d32" stroke-width="1.5"/>
+<text x="5370.0" y="589.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">oak</text>
+</g>
+<g>
+<title>tree (parent: plant)</title>
+<rect x="5290.0" y="459.0" width="160" height="42" rx="7" fill="#e8f5e9" stroke="#2e7d32" stroke-width="1.5"/>
+<text x="5370.0" y="484.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">tree</text>
+</g>
+<g>
+<title>rose (parent: flower)</title>
+<rect x="5465.0" y="564.0" width="160" height="42" rx="7" fill="#e8f5e9" stroke="#2e7d32" stroke-width="1.5"/>
+<text x="5545.0" y="589.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">rose</text>
+</g>
+<g>
+<title>flower (parent: plant)</title>
+<rect x="5465.0" y="459.0" width="160" height="42" rx="7" fill="#e8f5e9" stroke="#2e7d32" stroke-width="1.5"/>
+<text x="5545.0" y="484.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">flower</text>
+</g>
+<g>
+<title>grass (parent: plant)</title>
+<rect x="5640.0" y="459.0" width="160" height="42" rx="7" fill="#e8f5e9" stroke="#2e7d32" stroke-width="1.5"/>
+<text x="5720.0" y="484.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">grass</text>
+</g>
+<g>
+<title>plant (parent: organism)</title>
+<rect x="5465.0" y="354.0" width="160" height="42" rx="7" fill="#e8f5e9" stroke="#2e7d32" stroke-width="1.5"/>
+<text x="5545.0" y="379.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">plant</text>
+</g>
+<g>
+<title>organism (parent: thing)</title>
+<rect x="4685.3" y="249.0" width="160" height="42" rx="7" fill="#e8f5e9" stroke="#2e7d32" stroke-width="1.5"/>
+<text x="4765.3" y="274.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">organism</text>
+</g>
+<g>
+<title>rock (parent: natural_object)</title>
+<rect x="5815.0" y="459.0" width="160" height="42" rx="7" fill="#e3f2fd" stroke="#1565c0" stroke-width="1.5"/>
+<text x="5895.0" y="484.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">rock</text>
+</g>
+<g>
+<title>sun (parent: star)</title>
+<rect x="5990.0" y="564.0" width="160" height="42" rx="7" fill="#e3f2fd" stroke="#1565c0" stroke-width="1.5"/>
+<text x="6070.0" y="589.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">sun</text>
+</g>
+<g>
+<title>star (parent: natural_object)</title>
+<rect x="5990.0" y="459.0" width="160" height="42" rx="7" fill="#e3f2fd" stroke="#1565c0" stroke-width="1.5"/>
+<text x="6070.0" y="484.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">star</text>
+</g>
+<g>
+<title>cloud (parent: natural_object)</title>
+<rect x="6165.0" y="459.0" width="160" height="42" rx="7" fill="#e3f2fd" stroke="#1565c0" stroke-width="1.5"/>
+<text x="6245.0" y="484.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">cloud</text>
+</g>
+<g>
+<title>body (parent: natural_object)</title>
+<rect x="6340.0" y="459.0" width="160" height="42" rx="7" fill="#e3f2fd" stroke="#1565c0" stroke-width="1.5"/>
+<text x="6420.0" y="484.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">body</text>
+</g>
+<g>
+<title>rain (parent: water)</title>
+<rect x="6515.0" y="564.0" width="160" height="42" rx="7" fill="#e3f2fd" stroke="#1565c0" stroke-width="1.5"/>
+<text x="6595.0" y="589.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">rain</text>
+</g>
+<g>
+<title>snow (parent: water)</title>
+<rect x="6690.0" y="564.0" width="160" height="42" rx="7" fill="#e3f2fd" stroke="#1565c0" stroke-width="1.5"/>
+<text x="6770.0" y="589.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">snow</text>
+</g>
+<g>
+<title>ice (parent: water)</title>
+<rect x="6865.0" y="564.0" width="160" height="42" rx="7" fill="#e3f2fd" stroke="#1565c0" stroke-width="1.5"/>
+<text x="6945.0" y="589.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">ice</text>
+</g>
+<g>
+<title>water (parent: natural_object)</title>
+<rect x="6690.0" y="459.0" width="160" height="42" rx="7" fill="#e3f2fd" stroke="#1565c0" stroke-width="1.5"/>
+<text x="6770.0" y="484.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">water</text>
+</g>
+<g>
+<title>wind (parent: air)</title>
+<rect x="7040.0" y="564.0" width="160" height="42" rx="7" fill="#e3f2fd" stroke="#1565c0" stroke-width="1.5"/>
+<text x="7120.0" y="589.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">wind</text>
+</g>
+<g>
+<title>air (parent: natural_object)</title>
+<rect x="7040.0" y="459.0" width="160" height="42" rx="7" fill="#e3f2fd" stroke="#1565c0" stroke-width="1.5"/>
+<text x="7120.0" y="484.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">air</text>
+</g>
+<g>
+<title>fire (parent: natural_object)</title>
+<rect x="7215.0" y="459.0" width="160" height="42" rx="7" fill="#e3f2fd" stroke="#1565c0" stroke-width="1.5"/>
+<text x="7295.0" y="484.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">fire</text>
+</g>
+<g>
+<title>moon (parent: natural_object)</title>
+<rect x="7390.0" y="459.0" width="160" height="42" rx="7" fill="#e3f2fd" stroke="#1565c0" stroke-width="1.5"/>
+<text x="7470.0" y="484.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">moon</text>
+</g>
+<g>
+<title>earth (parent: natural_object)</title>
+<rect x="7565.0" y="459.0" width="160" height="42" rx="7" fill="#e3f2fd" stroke="#1565c0" stroke-width="1.5"/>
+<text x="7645.0" y="484.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">earth</text>
+</g>
+<g>
+<title>natural_object (parent: object)</title>
+<rect x="6690.0" y="354.0" width="160" height="42" rx="7" fill="#e3f2fd" stroke="#1565c0" stroke-width="1.5"/>
+<text x="6770.0" y="379.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">natural object</text>
+</g>
+<g>
+<title>house (parent: made_object)</title>
+<rect x="7740.0" y="459.0" width="160" height="42" rx="7" fill="#e3f2fd" stroke="#1565c0" stroke-width="1.5"/>
+<text x="7820.0" y="484.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">house</text>
+</g>
+<g>
+<title>door (parent: made_object)</title>
+<rect x="7915.0" y="459.0" width="160" height="42" rx="7" fill="#e3f2fd" stroke="#1565c0" stroke-width="1.5"/>
+<text x="7995.0" y="484.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">door</text>
+</g>
+<g>
+<title>window (parent: made_object)</title>
+<rect x="8090.0" y="459.0" width="160" height="42" rx="7" fill="#e3f2fd" stroke="#1565c0" stroke-width="1.5"/>
+<text x="8170.0" y="484.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">window</text>
+</g>
+<g>
+<title>table (parent: made_object)</title>
+<rect x="8265.0" y="459.0" width="160" height="42" rx="7" fill="#e3f2fd" stroke="#1565c0" stroke-width="1.5"/>
+<text x="8345.0" y="484.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">table</text>
+</g>
+<g>
+<title>chair (parent: made_object)</title>
+<rect x="8440.0" y="459.0" width="160" height="42" rx="7" fill="#e3f2fd" stroke="#1565c0" stroke-width="1.5"/>
+<text x="8520.0" y="484.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">chair</text>
+</g>
+<g>
+<title>bed (parent: made_object)</title>
+<rect x="8615.0" y="459.0" width="160" height="42" rx="7" fill="#e3f2fd" stroke="#1565c0" stroke-width="1.5"/>
+<text x="8695.0" y="484.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">bed</text>
+</g>
+<g>
+<title>cup (parent: made_object)</title>
+<rect x="8790.0" y="459.0" width="160" height="42" rx="7" fill="#e3f2fd" stroke="#1565c0" stroke-width="1.5"/>
+<text x="8870.0" y="484.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">cup</text>
+</g>
+<g>
+<title>plate (parent: made_object)</title>
+<rect x="8965.0" y="459.0" width="160" height="42" rx="7" fill="#e3f2fd" stroke="#1565c0" stroke-width="1.5"/>
+<text x="9045.0" y="484.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">plate</text>
+</g>
+<g>
+<title>knife (parent: made_object)</title>
+<rect x="9140.0" y="459.0" width="160" height="42" rx="7" fill="#e3f2fd" stroke="#1565c0" stroke-width="1.5"/>
+<text x="9220.0" y="484.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">knife</text>
+</g>
+<g>
+<title>spoon (parent: made_object)</title>
+<rect x="9315.0" y="459.0" width="160" height="42" rx="7" fill="#e3f2fd" stroke="#1565c0" stroke-width="1.5"/>
+<text x="9395.0" y="484.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">spoon</text>
+</g>
+<g>
+<title>fork (parent: made_object)</title>
+<rect x="9490.0" y="459.0" width="160" height="42" rx="7" fill="#e3f2fd" stroke="#1565c0" stroke-width="1.5"/>
+<text x="9570.0" y="484.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">fork</text>
+</g>
+<g>
+<title>book (parent: made_object)</title>
+<rect x="9665.0" y="459.0" width="160" height="42" rx="7" fill="#e3f2fd" stroke="#1565c0" stroke-width="1.5"/>
+<text x="9745.0" y="484.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">book</text>
+</g>
+<g>
+<title>paper (parent: made_object)</title>
+<rect x="9840.0" y="459.0" width="160" height="42" rx="7" fill="#e3f2fd" stroke="#1565c0" stroke-width="1.5"/>
+<text x="9920.0" y="484.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">paper</text>
+</g>
+<g>
+<title>pen (parent: made_object)</title>
+<rect x="10015.0" y="459.0" width="160" height="42" rx="7" fill="#e3f2fd" stroke="#1565c0" stroke-width="1.5"/>
+<text x="10095.0" y="484.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">pen</text>
+</g>
+<g>
+<title>made_object (parent: object)</title>
+<rect x="8877.5" y="354.0" width="160" height="42" rx="7" fill="#e3f2fd" stroke="#1565c0" stroke-width="1.5"/>
+<text x="8957.5" y="379.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">made object</text>
+</g>
+<g>
+<title>head (parent: body_part)</title>
+<rect x="10190.0" y="459.0" width="160" height="42" rx="7" fill="#e3f2fd" stroke="#1565c0" stroke-width="1.5"/>
+<text x="10270.0" y="484.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">head</text>
+</g>
+<g>
+<title>hand (parent: body_part)</title>
+<rect x="10365.0" y="459.0" width="160" height="42" rx="7" fill="#e3f2fd" stroke="#1565c0" stroke-width="1.5"/>
+<text x="10445.0" y="484.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">hand</text>
+</g>
+<g>
+<title>foot (parent: body_part)</title>
+<rect x="10540.0" y="459.0" width="160" height="42" rx="7" fill="#e3f2fd" stroke="#1565c0" stroke-width="1.5"/>
+<text x="10620.0" y="484.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">foot</text>
+</g>
+<g>
+<title>eye (parent: body_part)</title>
+<rect x="10715.0" y="459.0" width="160" height="42" rx="7" fill="#e3f2fd" stroke="#1565c0" stroke-width="1.5"/>
+<text x="10795.0" y="484.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">eye</text>
+</g>
+<g>
+<title>ear (parent: body_part)</title>
+<rect x="10890.0" y="459.0" width="160" height="42" rx="7" fill="#e3f2fd" stroke="#1565c0" stroke-width="1.5"/>
+<text x="10970.0" y="484.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">ear</text>
+</g>
+<g>
+<title>nose (parent: body_part)</title>
+<rect x="11065.0" y="459.0" width="160" height="42" rx="7" fill="#e3f2fd" stroke="#1565c0" stroke-width="1.5"/>
+<text x="11145.0" y="484.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">nose</text>
+</g>
+<g>
+<title>mouth (parent: body_part)</title>
+<rect x="11240.0" y="459.0" width="160" height="42" rx="7" fill="#e3f2fd" stroke="#1565c0" stroke-width="1.5"/>
+<text x="11320.0" y="484.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">mouth</text>
+</g>
+<g>
+<title>tooth (parent: body_part)</title>
+<rect x="11415.0" y="459.0" width="160" height="42" rx="7" fill="#e3f2fd" stroke="#1565c0" stroke-width="1.5"/>
+<text x="11495.0" y="484.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">tooth</text>
+</g>
+<g>
+<title>heart (parent: body_part)</title>
+<rect x="11590.0" y="459.0" width="160" height="42" rx="7" fill="#e3f2fd" stroke="#1565c0" stroke-width="1.5"/>
+<text x="11670.0" y="484.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">heart</text>
+</g>
+<g>
+<title>skin (parent: body_part)</title>
+<rect x="11765.0" y="459.0" width="160" height="42" rx="7" fill="#e3f2fd" stroke="#1565c0" stroke-width="1.5"/>
+<text x="11845.0" y="484.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">skin</text>
+</g>
+<g>
+<title>hair (parent: body_part)</title>
+<rect x="11940.0" y="459.0" width="160" height="42" rx="7" fill="#e3f2fd" stroke="#1565c0" stroke-width="1.5"/>
+<text x="12020.0" y="484.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">hair</text>
+</g>
+<g>
+<title>blood (parent: body_part)</title>
+<rect x="12115.0" y="459.0" width="160" height="42" rx="7" fill="#e3f2fd" stroke="#1565c0" stroke-width="1.5"/>
+<text x="12195.0" y="484.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">blood</text>
+</g>
+<g>
+<title>body_part (parent: object)</title>
+<rect x="11152.5" y="354.0" width="160" height="42" rx="7" fill="#e3f2fd" stroke="#1565c0" stroke-width="1.5"/>
+<text x="11232.5" y="379.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">body part</text>
+</g>
+<g>
+<title>apple (parent: fruit)</title>
+<rect x="12290.0" y="564.0" width="160" height="42" rx="7" fill="#e3f2fd" stroke="#1565c0" stroke-width="1.5"/>
+<text x="12370.0" y="589.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">apple</text>
+</g>
+<g>
+<title>fruit (parent: food)</title>
+<rect x="12290.0" y="459.0" width="160" height="42" rx="7" fill="#e3f2fd" stroke="#1565c0" stroke-width="1.5"/>
+<text x="12370.0" y="484.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">fruit</text>
+</g>
+<g>
+<title>bread (parent: food)</title>
+<rect x="12465.0" y="459.0" width="160" height="42" rx="7" fill="#e3f2fd" stroke="#1565c0" stroke-width="1.5"/>
+<text x="12545.0" y="484.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">bread</text>
+</g>
+<g>
+<title>milk (parent: food)</title>
+<rect x="12640.0" y="459.0" width="160" height="42" rx="7" fill="#e3f2fd" stroke="#1565c0" stroke-width="1.5"/>
+<text x="12720.0" y="484.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">milk</text>
+</g>
+<g>
+<title>meat (parent: food)</title>
+<rect x="12815.0" y="459.0" width="160" height="42" rx="7" fill="#e3f2fd" stroke="#1565c0" stroke-width="1.5"/>
+<text x="12895.0" y="484.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">meat</text>
+</g>
+<g>
+<title>food (parent: object)</title>
+<rect x="12552.5" y="354.0" width="160" height="42" rx="7" fill="#e3f2fd" stroke="#1565c0" stroke-width="1.5"/>
+<text x="12632.5" y="379.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">food</text>
+</g>
+<g>
+<title>object (parent: thing)</title>
+<rect x="9818.1" y="249.0" width="160" height="42" rx="7" fill="#e3f2fd" stroke="#1565c0" stroke-width="1.5"/>
+<text x="9898.1" y="274.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">object</text>
+</g>
+<g>
+<title>mountain (parent: landform)</title>
+<rect x="12990.0" y="459.0" width="160" height="42" rx="7" fill="#fff3e0" stroke="#ef6c00" stroke-width="1.5"/>
+<text x="13070.0" y="484.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">mountain</text>
+</g>
+<g>
+<title>hill (parent: landform)</title>
+<rect x="13165.0" y="459.0" width="160" height="42" rx="7" fill="#fff3e0" stroke="#ef6c00" stroke-width="1.5"/>
+<text x="13245.0" y="484.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">hill</text>
+</g>
+<g>
+<title>valley (parent: landform)</title>
+<rect x="13340.0" y="459.0" width="160" height="42" rx="7" fill="#fff3e0" stroke="#ef6c00" stroke-width="1.5"/>
+<text x="13420.0" y="484.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">valley</text>
+</g>
+<g>
+<title>landform (parent: place)</title>
+<rect x="13165.0" y="354.0" width="160" height="42" rx="7" fill="#fff3e0" stroke="#ef6c00" stroke-width="1.5"/>
+<text x="13245.0" y="379.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">landform</text>
+</g>
+<g>
+<title>sea (parent: water_body)</title>
+<rect x="13515.0" y="459.0" width="160" height="42" rx="7" fill="#fff3e0" stroke="#ef6c00" stroke-width="1.5"/>
+<text x="13595.0" y="484.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">sea</text>
+</g>
+<g>
+<title>ocean (parent: water_body)</title>
+<rect x="13690.0" y="459.0" width="160" height="42" rx="7" fill="#fff3e0" stroke="#ef6c00" stroke-width="1.5"/>
+<text x="13770.0" y="484.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">ocean</text>
+</g>
+<g>
+<title>river (parent: water_body)</title>
+<rect x="13865.0" y="459.0" width="160" height="42" rx="7" fill="#fff3e0" stroke="#ef6c00" stroke-width="1.5"/>
+<text x="13945.0" y="484.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">river</text>
+</g>
+<g>
+<title>lake (parent: water_body)</title>
+<rect x="14040.0" y="459.0" width="160" height="42" rx="7" fill="#fff3e0" stroke="#ef6c00" stroke-width="1.5"/>
+<text x="14120.0" y="484.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">lake</text>
+</g>
+<g>
+<title>water_body (parent: place)</title>
+<rect x="13777.5" y="354.0" width="160" height="42" rx="7" fill="#fff3e0" stroke="#ef6c00" stroke-width="1.5"/>
+<text x="13857.5" y="379.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">water body</text>
+</g>
+<g>
+<title>forest (parent: land_area)</title>
+<rect x="14215.0" y="459.0" width="160" height="42" rx="7" fill="#fff3e0" stroke="#ef6c00" stroke-width="1.5"/>
+<text x="14295.0" y="484.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">forest</text>
+</g>
+<g>
+<title>field (parent: land_area)</title>
+<rect x="14390.0" y="459.0" width="160" height="42" rx="7" fill="#fff3e0" stroke="#ef6c00" stroke-width="1.5"/>
+<text x="14470.0" y="484.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">field</text>
+</g>
+<g>
+<title>land_area (parent: place)</title>
+<rect x="14302.5" y="354.0" width="160" height="42" rx="7" fill="#fff3e0" stroke="#ef6c00" stroke-width="1.5"/>
+<text x="14382.5" y="379.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">land area</text>
+</g>
+<g>
+<title>place (parent: thing)</title>
+<rect x="13748.3" y="249.0" width="160" height="42" rx="7" fill="#fff3e0" stroke="#ef6c00" stroke-width="1.5"/>
+<text x="13828.3" y="274.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">place</text>
+</g>
+<g>
+<title>day (parent: time)</title>
+<rect x="14565.0" y="354.0" width="160" height="42" rx="7" fill="#f3e5f5" stroke="#6a1b9a" stroke-width="1.5"/>
+<text x="14645.0" y="379.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">day</text>
+</g>
+<g>
+<title>night (parent: time)</title>
+<rect x="14740.0" y="354.0" width="160" height="42" rx="7" fill="#f3e5f5" stroke="#6a1b9a" stroke-width="1.5"/>
+<text x="14820.0" y="379.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">night</text>
+</g>
+<g>
+<title>morning (parent: time)</title>
+<rect x="14915.0" y="354.0" width="160" height="42" rx="7" fill="#f3e5f5" stroke="#6a1b9a" stroke-width="1.5"/>
+<text x="14995.0" y="379.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">morning</text>
+</g>
+<g>
+<title>evening (parent: time)</title>
+<rect x="15090.0" y="354.0" width="160" height="42" rx="7" fill="#f3e5f5" stroke="#6a1b9a" stroke-width="1.5"/>
+<text x="15170.0" y="379.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">evening</text>
+</g>
+<g>
+<title>year (parent: time)</title>
+<rect x="15265.0" y="354.0" width="160" height="42" rx="7" fill="#f3e5f5" stroke="#6a1b9a" stroke-width="1.5"/>
+<text x="15345.0" y="379.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">year</text>
+</g>
+<g>
+<title>month (parent: time)</title>
+<rect x="15440.0" y="354.0" width="160" height="42" rx="7" fill="#f3e5f5" stroke="#6a1b9a" stroke-width="1.5"/>
+<text x="15520.0" y="379.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">month</text>
+</g>
+<g>
+<title>week (parent: time)</title>
+<rect x="15615.0" y="354.0" width="160" height="42" rx="7" fill="#f3e5f5" stroke="#6a1b9a" stroke-width="1.5"/>
+<text x="15695.0" y="379.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">week</text>
+</g>
+<g>
+<title>hour (parent: time)</title>
+<rect x="15790.0" y="354.0" width="160" height="42" rx="7" fill="#f3e5f5" stroke="#6a1b9a" stroke-width="1.5"/>
+<text x="15870.0" y="379.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">hour</text>
+</g>
+<g>
+<title>minute (parent: time)</title>
+<rect x="15965.0" y="354.0" width="160" height="42" rx="7" fill="#f3e5f5" stroke="#6a1b9a" stroke-width="1.5"/>
+<text x="16045.0" y="379.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">minute</text>
+</g>
+<g>
+<title>second (parent: time)</title>
+<rect x="16140.0" y="354.0" width="160" height="42" rx="7" fill="#f3e5f5" stroke="#6a1b9a" stroke-width="1.5"/>
+<text x="16220.0" y="379.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">second</text>
+</g>
+<g>
+<title>time (parent: thing)</title>
+<rect x="15352.5" y="249.0" width="160" height="42" rx="7" fill="#f3e5f5" stroke="#6a1b9a" stroke-width="1.5"/>
+<text x="15432.5" y="274.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">time</text>
+</g>
+<g>
+<title>name (parent: word)</title>
+<rect x="16315.0" y="459.0" width="160" height="42" rx="7" fill="#eceff1" stroke="#455a64" stroke-width="1.5"/>
+<text x="16395.0" y="484.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">name</text>
+</g>
+<g>
+<title>word (parent: abstract)</title>
+<rect x="16315.0" y="354.0" width="160" height="42" rx="7" fill="#eceff1" stroke="#455a64" stroke-width="1.5"/>
+<text x="16395.0" y="379.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">word</text>
+</g>
+<g>
+<title>definition (parent: sentence)</title>
+<rect x="16490.0" y="459.0" width="160" height="42" rx="7" fill="#eceff1" stroke="#455a64" stroke-width="1.5"/>
+<text x="16570.0" y="484.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">definition</text>
+</g>
+<g>
+<title>question (parent: sentence)</title>
+<rect x="16665.0" y="459.0" width="160" height="42" rx="7" fill="#eceff1" stroke="#455a64" stroke-width="1.5"/>
+<text x="16745.0" y="484.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">question</text>
+</g>
+<g>
+<title>reply (parent: sentence)</title>
+<rect x="16840.0" y="459.0" width="160" height="42" rx="7" fill="#eceff1" stroke="#455a64" stroke-width="1.5"/>
+<text x="16920.0" y="484.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">reply</text>
+</g>
+<g>
+<title>sentence (parent: abstract)</title>
+<rect x="16665.0" y="354.0" width="160" height="42" rx="7" fill="#eceff1" stroke="#455a64" stroke-width="1.5"/>
+<text x="16745.0" y="379.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">sentence</text>
+</g>
+<g>
+<title>number (parent: abstract)</title>
+<rect x="17015.0" y="354.0" width="160" height="42" rx="7" fill="#eceff1" stroke="#455a64" stroke-width="1.5"/>
+<text x="17095.0" y="379.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">number</text>
+</g>
+<g>
+<title>fact (parent: abstract)</title>
+<rect x="17190.0" y="354.0" width="160" height="42" rx="7" fill="#eceff1" stroke="#455a64" stroke-width="1.5"/>
+<text x="17270.0" y="379.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">fact</text>
+</g>
+<g>
+<title>idea (parent: abstract)</title>
+<rect x="17365.0" y="354.0" width="160" height="42" rx="7" fill="#eceff1" stroke="#455a64" stroke-width="1.5"/>
+<text x="17445.0" y="379.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">idea</text>
+</g>
+<g>
+<title>abstract (parent: thing)</title>
+<rect x="16910.0" y="249.0" width="160" height="42" rx="7" fill="#eceff1" stroke="#455a64" stroke-width="1.5"/>
+<text x="16990.0" y="274.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">abstract</text>
+</g>
+<g>
+<title>thing (parent: root)</title>
+<rect x="12102.9" y="144.0" width="160" height="42" rx="7" fill="#f5f5f5" stroke="#212121" stroke-width="1.5"/>
+<text x="12182.9" y="169.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#111111">thing</text>
+</g>
+</svg>
