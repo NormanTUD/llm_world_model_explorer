@@ -1782,27 +1782,33 @@ class Dashboard:
         table.add_column("continuation", style="green", ratio=3)
         table.add_column("words", justify="right", style="yellow", width=7)
         table.add_column("check", justify="center", width=9)
+        table.add_column("top 5", style="white", ratio=2)
         table.add_column("rule", style="white", ratio=2)
         if not self.examples:
-            table.add_row("", Text("waiting for the first sample ...", style="dim"), "", "", "", "")
+            table.add_row("", Text("waiting for the first sample ...", style="dim"), "", "", "", "", "")
         else:
-            for i, (prompt, continuation, words, correct, rule) in enumerate(
-                self.examples[:limit], 1
-            ):
+            for i, item in enumerate(self.examples[:limit], 1):
+                prompt, continuation, words, correct, rule = item[:5]
+                branches = item[5] if len(item) > 5 else []
                 status = Text("correct", style="green") if correct else Text("wrong", style="red")
+                alt_text = " ".join(
+                    f"{alt.get('token', '?')}({float(alt.get('p', 0)) * 100:.0f}%)"
+                    for alt in branches[:5]
+                ) or "-"
                 table.add_row(
                     str(i),
                     Text(prompt),
                     Text(continuation),
                     str(words),
                     status,
+                    Text(alt_text),
                     Text(rule or "-"),
                 )
             if len(self.examples) > limit:
                 table.add_row(
                     "",
                     Text(f"{len(self.examples) - limit} more examples in the final table", style="dim"),
-                    "", "", "", "",
+                    "", "", "", "", "",
                 )
         return Panel(table, border_style="green")
 
@@ -2226,15 +2232,23 @@ def print_sample_table(
     table.add_column("continuation", style="green", ratio=3)
     table.add_column("words", justify="right", style="yellow", width=7)
     table.add_column("check", justify="center", width=9)
+    table.add_column("top 5", style="white", ratio=2)
     table.add_column("rule", style="white", ratio=2)
-    for i, (prompt, continuation, words, correct, rule) in enumerate(examples, 1):
+    for i, item in enumerate(examples, 1):
+        prompt, continuation, words, correct, rule = item[:5]
+        branches = item[5] if len(item) > 5 else []
         status = Text("correct", style="green") if correct else Text("wrong", style="red")
+        alt_text = " ".join(
+            f"{alt.get('token', '?')}({float(alt.get('p', 0)) * 100:.0f}%)"
+            for alt in branches[:5]
+        ) or "-"
         table.add_row(
             str(i),
             Text(prompt),
             Text(continuation),
             str(words),
             status,
+            Text(alt_text),
             Text(rule or "-"),
         )
     console.print(table)
@@ -5838,14 +5852,22 @@ def _web_sections(state: Dict[str, Any]) -> Dict[str, str]:
     )
 
     if examples:
-        example_correct = sum(1 for *_, ok, _ in examples if ok)
+        example_correct = sum(1 for item in examples if len(item) > 3 and item[3])
         example_pct = 100.0 * example_correct / len(examples)
         rows = []
-        for i, (prompt, continuation, words, correct, rule) in enumerate(examples, 1):
+        for i, item in enumerate(examples, 1):
+            prompt, continuation, words, correct, rule = item[:5]
+            branches = item[5] if len(item) > 5 else []
+            alt_badges = " ".join(
+                f'<span class="atlas-badge">{html_escape(str(alt.get("token", "?")))} '
+                f'<small>{float(alt.get("p", 0)) * 100:.0f}%</small></span>'
+                for alt in branches[:5]
+            ) or '<span class="muted">–</span>'
             rows.append(
                 f'<tr><td class="num">{i}</td><td><code>{html_escape(prompt)}</code></td>'
                 f'<td><code>{html_escape(continuation)}</code></td>'
                 f'<td class="num">{words}</td><td>{_web_badge(correct)}</td>'
+                f'<td>{alt_badges}</td>'
                 f'<td class="rule">{html_escape(rule or "-")}</td></tr>'
             )
         examples_html = (
@@ -5855,7 +5877,7 @@ def _web_sections(state: Dict[str, Any]) -> Dict[str, str]:
             f'<div class="muted">examples correct · generated at step '
             f'{examples_step if examples_step is not None else "-"}</div></div>'
             '<table class="data"><thead><tr><th>#</th><th>prompt</th><th>continuation</th>'
-            '<th>words</th><th>check</th><th>rule / clauses</th></tr></thead><tbody>'
+            '<th>words</th><th>check</th><th>top 5 branches</th><th>rule / clauses</th></tr></thead><tbody>'
             + "".join(rows)
             + "</tbody></table>"
         )
@@ -12505,11 +12527,22 @@ def run_training(args: argparse.Namespace) -> None:
         samples_path.parent.mkdir(parents=True, exist_ok=True)
         with samples_path.open("a", encoding="utf-8") as handle:
             handle.write(f"\n[step {step}] {now()}\n")
-            for prompt, continuation, words, correct, rule in results:
+            for item in results:
+                prompt, continuation, words, correct, rule = item[:5]
+                branches = item[5] if len(item) > 5 else []
                 status = "correct" if correct else "wrong"
                 handle.write(f"prompt: {prompt}\n")
                 handle.write(f"continuation: {continuation} ({words} words)\n")
                 handle.write(f"check: {status} | {rule}\n")
+                if branches:
+                    handle.write(
+                        "top5: "
+                        + ", ".join(
+                            f"{alt.get('token', '?')} {float(alt.get('p', 0)):.3f}"
+                            for alt in branches[:5]
+                        )
+                        + "\n"
+                    )
         return results
 
     def do_semantic_check(step: int):
@@ -12669,7 +12702,8 @@ def run_training(args: argparse.Namespace) -> None:
         if not examples:
             return None
         hits = 0
-        for _prompt, continuation, _words, _correct, _rule in examples:
+        for item in examples:
+            continuation = item[1]
             if re.search(r"[a-z]+ [a-z]+", continuation or ""):
                 hits += 1
         return hits / len(examples)
