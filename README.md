@@ -346,7 +346,7 @@ python3 generate_ontology_50.py --target-bytes 500000 --out ontology_world_50_ha
 
 ## Semantic correctness check
 
-The trainer checks generated content against the ontology that produced the data. For each test prompt it reports the prediction, the rule that decides correctness, and correct/wrong. The dashboard shows a summary and the first rows live; the full table is printed at the end. The live inference examples also carry a `check` column with `correct` or `wrong`.
+The trainer checks generated content against the ontology that produced the data. The 100-sentence content-quality suite covers ten categories: `is_a`, `not_a`, `not_every`, `can_verb`, `can_see`, `can_not`, `has`, `property`, transitive `chain` and `conditional`. For each test prompt it reports the category, prediction, the rule that decides correctness, and correct/wrong. The dashboard shows per-category accuracy bars plus the full table; the live inference examples also carry a `check` column with `correct` or `wrong`.
 
 Longer predictions are split into clauses. Each clause is tagged `[true]` or `[false]`, and the whole sentence gets an overall `correct` or `wrong`. A sentence counts as correct only if **all clauses are true and it ends with a dot**. Pronouns such as `it` are resolved to the previous subject, so chains like `a whale is a mammal so it is an animal` can be checked clause by clause.
 
@@ -362,7 +362,15 @@ Examples of the rule logic:
   the subject, so “not every mammal is a nose” is true. `not every X is Y` is
   false only when Y is X or an ancestor of X (e.g. `not every dog is an animal`).
 
-Run the check on a saved model at any time:
+Run the full content-quality suite on a saved model at any time:
+
+```bash
+python3 worldllm.py test --run 001 --checkpoint best
+```
+
+The command prints overall accuracy, accuracy per category and the first failing checks.
+
+Run the ontology check on a saved model at any time:
 
 ```bash
 python3 worldllm.py check --run 001 --checkpoint best
