@@ -2421,7 +2421,7 @@ def build_semantic_context(data_path: pathlib.Path) -> Optional[SemanticContext]
             sentence = sentence[:-1]
         if sentence.startswith("if "):
             continue
-        for part in re.split(r", and (?:also )?", sentence):
+        for part in re.split(r"\s*(?:,\s*)?and\s+", sentence):
             part = part.strip()
             if not part:
                 continue
@@ -3034,6 +3034,213 @@ def build_quality_tests(context: SemanticContext, limit: int = 100):
             if buckets[key] and len(tests) < limit:
                 tests.append(buckets[key].pop(0))
     return tests
+
+
+def _random_target_sequence(
+    context: SemanticContext,
+    rng: random.Random,
+    max_clauses: int = 2,
+) -> Optional[Tuple[str, str, str, str, str]]:
+    """Return (target, prompt, expected, category, summary) for a true random sentence."""
+    ontology = context.ontology
+    if ontology is None:
+        return None
+    nodes = [name for name in ontology.nodes if name]
+    if not nodes:
+        return None
+
+    def np_word(name: str) -> str:
+        return _quality_np_word(name)
+
+    def ancestors(name: str) -> List[str]:
+        return ontology.ancestors(name)
+
+    def disjoint(a: str, b: str) -> bool:
+        return a != b and not ontology.is_ancestor(a, b) and not ontology.is_ancestor(b, a)
+
+    def make_is_a() -> Optional[Tuple[str, str]]:
+        candidates = [name for name in nodes if ancestors(name)]
+        if not candidates:
+            return None
+        subject = rng.choice(candidates)
+        target = rng.choice(ancestors(subject))
+        return f"{np_word(subject)} is {np_word(target)}", "is_a"
+
+    def make_not_a() -> Optional[Tuple[str, str]]:
+        for _ in range(80):
+            a, b = rng.choice(nodes), rng.choice(nodes)
+            if disjoint(a, b):
+                return f"{np_word(a)} is not {np_word(b)}", "not_a"
+        return None
+
+    def make_can() -> Optional[Tuple[str, str]]:
+        subjects = [name for name, verbs in context.can_verbs.items() if verbs]
+        if not subjects:
+            return None
+        subject = rng.choice(subjects)
+        verb = rng.choice(sorted(context.can_verbs[subject]))
+        objects = sorted(context.can_objects.get((subject, verb), set()))
+        if objects and rng.random() < 0.7:
+            obj = rng.choice(objects)
+            return f"{np_word(subject)} can {verb} {np_word(obj)}", "can_verb"
+        return f"{np_word(subject)} can {verb}", "can_verb"
+
+    def make_cannot() -> Optional[Tuple[str, str]]:
+        subjects = [name for name, verbs in context.cannot_verbs.items() if verbs]
+        if not subjects:
+            return None
+        subject = rng.choice(subjects)
+        verb = rng.choice(sorted(context.cannot_verbs[subject]))
+        return f"{np_word(subject)} can not {verb}", "can_not"
+
+    def make_has() -> Optional[Tuple[str, str]]:
+        facts = sorted(context.has_facts)
+        if not facts:
+            return None
+        subject, obj = rng.choice(facts)
+        return f"{np_word(subject)} has {np_word(obj)}", "has"
+
+    def make_property() -> Optional[Tuple[str, str]]:
+        facts = sorted(context.property_facts)
+        if not facts:
+            return None
+        subject, adj = rng.choice(facts)
+        return f"{np_word(subject)} is {adj}", "property"
+
+    makers = [make_is_a, make_not_a, make_can, make_cannot, make_has, make_property]
+    clauses: List[str] = []
+    categories: List[str] = []
+    for _ in range(max(1, max_clauses)):
+        maker = rng.choice(makers)
+        made = maker()
+        if made is None:
+            continue
+        clause, category = made
+        if clause in clauses:
+            continue
+        clauses.append(clause)
+        categories.append(category)
+        if len(clauses) >= max_clauses:
+            break
+    if not clauses:
+        return None
+    target = " and ".join(clauses)
+    # The target must be true according to the same checker the app uses.
+    ok, summary, _ = evaluate_text(target + ".", "", context)
+    if not ok:
+        return None
+    expected = target.split()[-1]
+    prompt = " ".join(target.split()[:-1])
+    category = categories[0] if len(categories) == 1 else "random_mixed"
+    return target, prompt, expected, category, summary
+
+
+def build_random_sequences(
+    context: SemanticContext,
+    count: int = 20,
+    seed: Optional[int] = None,
+    max_clauses: int = 2,
+    attempts: int = 400,
+) -> List[Dict[str, Any]]:
+    if context is None or context.ontology is None:
+        return []
+    rng = random.Random(seed if seed is not None else random.SystemRandom().randrange(1 << 30))
+    rows: List[Dict[str, Any]] = []
+    seen: Set[str] = set()
+    for _ in range(max(1, attempts)):
+        if len(rows) >= count:
+            break
+        made = _random_target_sequence(context, rng, max_clauses=max_clauses)
+        if made is None:
+            continue
+        target, prompt, expected, category, summary = made
+        if target in seen:
+            continue
+        seen.add(target)
+        rows.append({
+            "target": target,
+            "prompt": prompt,
+            "expected": expected,
+            "category": category,
+            "target_summary": summary,
+            "valid_target": True,
+        })
+    return rows
+
+
+def run_random_sequence_check(
+    params: Dict[str, np.ndarray],
+    model_config: ModelConfig,
+    tokenizer: WordTokenizer,
+    context: SemanticContext,
+    count: int = 20,
+    seed: Optional[int] = None,
+    max_clauses: int = 2,
+    max_words: int = 4,
+    temperature: float = 0.7,
+    top_k: int = 5,
+) -> Dict[str, Any]:
+    rows = build_random_sequences(context, count=count, seed=seed, max_clauses=max_clauses)
+    gen_rng = _np.random.default_rng(seed if seed is not None else 0)
+    out: List[Dict[str, Any]] = []
+    top1_hits = 0
+    top5_hits = 0
+    generation_hits = 0
+    for item in rows:
+        prompt = item["prompt"]
+        expected = item["expected"]
+        alternatives = predict_top_words(
+            params, model_config, tokenizer, prompt, k=max(1, top_k)
+        )
+        for alt in alternatives:
+            token = str(alt.get("token") or "")
+            alt["valid"] = bool(evaluate_text(prompt, token + ".", context)[0]) if token else False
+        top1_valid = bool(alternatives and alternatives[0].get("valid"))
+        top5_valid = any(alt.get("valid") for alt in alternatives)
+        top1_hits += 1 if top1_valid else 0
+        top5_hits += 1 if top5_valid else 0
+        continuation, words = generate_for_prompt(
+            params,
+            model_config,
+            tokenizer,
+            prompt,
+            max_words,
+            temperature,
+            top_k,
+            gen_rng,
+        )
+        overall, summary, clauses = evaluate_text(prompt, continuation, context)
+        generation_hits += 1 if overall else 0
+        out.append({
+            **item,
+            "top1": alternatives[0]["token"] if alternatives else "",
+            "top1_valid": top1_valid,
+            "top5_valid": top5_valid,
+            "alternatives": alternatives,
+            "continuation": continuation,
+            "words": words,
+            "generated_correct": bool(overall),
+            "generated_summary": summary,
+            "generated_clauses": [
+                {
+                    "clause": clause,
+                    "correct": ok,
+                    "status": "true" if ok is True else "false" if ok is False else "unknown",
+                    "rule": rule,
+                }
+                for clause, ok, rule in clauses
+            ],
+        })
+    total = len(out)
+    return {
+        "count": total,
+        "seed": seed,
+        "max_clauses": max_clauses,
+        "top1_accuracy": top1_hits / total if total else 0.0,
+        "top5_accuracy": top5_hits / total if total else 0.0,
+        "generation_accuracy": generation_hits / total if total else 0.0,
+        "rows": out,
+    }
 
 
 def run_semantic_check(
@@ -7276,6 +7483,17 @@ ATLAS_CSS = r"""
 .probe-score b { font-size:22px; color:#f8fafc; }
 .probe-score span { font-size:10px; color:var(--muted); }
 .probe-meta { font-family:var(--mono); font-size:8.5px; color:#7dd3fc; }
+.random-controls { display:flex; flex-wrap:wrap; align-items:end; gap:10px; margin:14px 0; }
+.random-controls label { display:flex; flex-direction:column; gap:4px; font-family:var(--mono); font-size:8.5px; letter-spacing:.08em; text-transform:uppercase; color:var(--muted); }
+.random-controls input, .random-controls select { min-width:82px; }
+.random-summary { display:grid; grid-template-columns:repeat(4,minmax(100px,1fr)); gap:8px; margin-bottom:12px; }
+.random-stat { padding:10px 12px; border:1px solid rgba(148,163,184,.15); border-radius:10px; background:rgba(2,6,23,.38); }
+.random-stat span { display:block; font-family:var(--mono); font-size:8px; letter-spacing:.1em; text-transform:uppercase; color:var(--muted); }
+.random-stat b { display:block; margin-top:3px; font-size:18px; color:#f8fafc; }
+.random-table td { vertical-align:top; }
+.random-table code { font-size:10.5px; }
+.atlas-badge.valid { border-color:rgba(74,222,128,.35); color:#86efac; }
+@media (max-width: 720px) { .random-summary { grid-template-columns:1fr 1fr; } }
 .grid-intro { max-width: 980px; margin-bottom: 14px; font-size: 12.5px; line-height: 1.65; color: #cbd5e1; }
 .grid-controls { display: grid; grid-template-columns: minmax(260px, 1.5fr) repeat(4, minmax(110px, .7fr)) minmax(150px, .8fr); gap: 10px; align-items: end; margin-bottom: 16px; }
 .grid-field { min-width: 0; }
@@ -11598,6 +11816,25 @@ GRID_HTML = r"""
 </div>
 """
 
+RANDOM_HTML = r"""
+<div class="panel" style="margin-bottom:16px">
+  <h2>random ontology sequences</h2>
+  <div class="grid-intro">
+    Generate fresh, true sentences directly from the ontology graph, cut them before the final word, and test the model in two ways: <b>cloze</b> (are the top candidates valid completions?) and <b>full generation</b> (does the generated continuation stay true?). Every target is validated by the same ontology checker before it is used.
+  </div>
+  <div class="random-controls">
+    <label>count <input id="random-count" type="number" min="1" max="100" step="1" value="20"></label>
+    <label>seed <input id="random-seed" type="number" placeholder="random"></label>
+    <label>max clauses <select id="random-clauses"><option value="1">1</option><option value="2" selected>2</option><option value="3">3</option><option value="4">4</option></select></label>
+    <label>max generated words <input id="random-maxwords" type="number" min="1" max="24" step="1" value="4"></label>
+    <button id="random-run" class="primary">Generate &amp; test</button>
+    <button id="random-new-seed" class="ghost">New seed</button>
+    <span id="random-status" class="muted">ready</span>
+  </div>
+  <div id="random-results"><div class="muted">Press Generate &amp; test to create random graph-true sequences.</div></div>
+</div>
+"""
+
 MILESTONES_HTML = r"""
 <div class="panel" style="margin-bottom:16px">
   <h2>big picture</h2>
@@ -11877,6 +12114,87 @@ async function runGridTopology() {
   }
 }
 initGridControls();
+"""
+
+RANDOM_JS = r"""
+function randomEsc(value) {
+  return String(value == null ? '' : value).replace(/[&<>"']/g, ch => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+  }[ch]));
+}
+function randomBadge(ok, text) {
+  if (ok === true) return '<span class="badge ok">' + randomEsc(text || 'valid') + '</span>';
+  if (ok === false) return '<span class="badge bad">' + randomEsc(text || 'false') + '</span>';
+  return '<span class="badge unknown">' + randomEsc(text || 'unknown') + '</span>';
+}
+function renderRandomResults(data) {
+  const host = document.getElementById('random-results');
+  if (!host) return;
+  if (data.error) { host.innerHTML = '<div class="grid-empty">' + randomEsc(data.error) + '</div>'; return; }
+  const rows = data.rows || [];
+  const summary = '<div class="random-summary">' +
+    '<div class="random-stat"><span>true targets</span><b>' + data.count + '</b></div>' +
+    '<div class="random-stat"><span>cloze top1</span><b>' + (Number(data.top1_accuracy || 0) * 100).toFixed(0) + '%</b></div>' +
+    '<div class="random-stat"><span>cloze top5</span><b>' + (Number(data.top5_accuracy || 0) * 100).toFixed(0) + '%</b></div>' +
+    '<div class="random-stat"><span>generation</span><b>' + (Number(data.generation_accuracy || 0) * 100).toFixed(0) + '%</b></div>' +
+    '</div>';
+  const body = rows.map((row, index) => {
+    const alternatives = (row.alternatives || []).map(alt =>
+      '<span class="atlas-badge' + (alt.valid ? ' valid' : '') + '">' + randomEsc(alt.token) +
+      ' <small>' + (Number(alt.p || 0) * 100).toFixed(0) + '% ' + (alt.valid ? '✓' : '✗') + '</small></span>'
+    ).join(' ') || '<span class="muted">–</span>';
+    return '<tr class="' + (row.generated_correct ? '' : 'semantic-wrong') + '">' +
+      '<td class="num">' + (index + 1) + '</td>' +
+      '<td><span class="atlas-badge">' + randomEsc(row.category) + '</span></td>' +
+      '<td><code>' + randomEsc(row.target) + '</code></td>' +
+      '<td><code>' + randomEsc(row.prompt) + '</code></td>' +
+      '<td><b>' + randomEsc(row.expected) + '</b></td>' +
+      '<td>' + randomBadge(row.top1_valid, row.top1) + '</td>' +
+      '<td>' + alternatives + '</td>' +
+      '<td><code>' + randomEsc(row.continuation || '—') + '</code><br>' + randomBadge(row.generated_correct) + '</td>' +
+      '<td class="rule">' + randomEsc(row.generated_summary || '') + '</td>' +
+      '</tr>';
+  }).join('');
+  host.innerHTML = summary +
+    '<div class="grid-compare-note">Each target is a true sentence generated from the graph. Cloze checks whether a top candidate makes the prompt true; generation checks the entire sampled continuation.</div>' +
+    '<div style="overflow:auto"><table class="data random-table"><thead><tr><th>#</th><th>category</th><th>true target sequence</th><th>prompt</th><th>expected</th><th>top1</th><th>top5 candidates</th><th>generated</th><th>generated rule</th></tr></thead><tbody>' +
+    (body || '<tr><td colspan="9" class="muted">no random sequences generated</td></tr>') +
+    '</tbody></table></div>';
+}
+async function runRandomSequences() {
+  const status = document.getElementById('random-status');
+  const button = document.getElementById('random-run');
+  const host = document.getElementById('random-results');
+  const count = (document.getElementById('random-count') || {}).value || '20';
+  const seed = (document.getElementById('random-seed') || {}).value || '';
+  const clauses = (document.getElementById('random-clauses') || {}).value || '2';
+  const maxWords = (document.getElementById('random-maxwords') || {}).value || '4';
+  if (host) host.innerHTML = '<div class="grid-empty">generating random graph-true sequences and testing the model …</div>';
+  if (button) { button.disabled = true; button.textContent = 'Testing …'; }
+  if (status) status.textContent = 'generating and testing …';
+  try {
+    const query = 'count=' + encodeURIComponent(count) +
+      '&max_clauses=' + encodeURIComponent(clauses) +
+      '&max_words=' + encodeURIComponent(maxWords) +
+      (seed !== '' ? '&seed=' + encodeURIComponent(seed) : '');
+    const res = await fetch('/random_sequences?' + query, { cache: 'no-store' });
+    const data = await res.json();
+    renderRandomResults(data);
+    if (status) status.textContent = data.error ? data.error : 'done · ' + new Date().toLocaleTimeString();
+  } catch (err) {
+    if (host) host.innerHTML = '<div class="grid-empty">' + randomEsc(err.message) + '</div>';
+    if (status) status.textContent = 'random sequence test failed';
+  } finally {
+    if (button) { button.disabled = false; button.textContent = 'Generate & test'; }
+  }
+}
+const randomRun = document.getElementById('random-run');
+if (randomRun) randomRun.addEventListener('click', runRandomSequences);
+const randomNewSeed = document.getElementById('random-new-seed');
+if (randomNewSeed) randomNewSeed.addEventListener('click', () => {
+  const seed = document.getElementById('random-seed');
+  if (seed) seed.value = String(Math.floor(Math.random() * 1e9));
+});
 """
 
 MILESTONES_JS = r"""
@@ -12374,7 +12692,10 @@ def _web_page(sections: Dict[str, str], live: bool, static: bool = False, atlas_
     if not static:
         monitor += tab("playground", "Playground") + tab("control", "Control")
     model_group = tab("model", "Model") + tab("plots", "Plots") + tab("config", "Config")
-    data_group = tab("semantic", "Semantic") + tab("examples", "Examples") + tab("saved", "Saved")
+    data_group = tab("semantic", "Semantic") + tab("examples", "Examples")
+    if not static:
+        data_group += tab("random", "Random tests")
+    data_group += tab("saved", "Saved")
     interpret_group = tab("atlas", "Latent Atlas")
     if not static:
         interpret_group += tab("grid", "Grid topology") + tab("milestones", "Milestones")
@@ -12455,7 +12776,8 @@ def _web_page(sections: Dict[str, str], live: bool, static: bool = False, atlas_
         '<div class="page-head"><h1>Examples</h1><p>Live generated examples with clause-by-clause checks.</p></div>'
         f'<div class="panel"><div id="examples">{sec("examples")}</div></div>'
         '</section>'
-        '<section class="tab-pane" id="pane-saved">'
+        + ('' if static else f'<section class="tab-pane" id="pane-random"><div class="page-head"><h1>Random ontology tests</h1><p>Generate fresh graph-true sequences and test the model against the ontology.</p></div>{RANDOM_HTML}</section>')
+        + '<section class="tab-pane" id="pane-saved">'
         '<div class="page-head"><h1>Saved results</h1><p>Named predictions saved from the Playground.</p></div>'
         f'<div class="panel"><div id="saved">{sec("saved")}</div></div>'
         '</section>'
@@ -12489,6 +12811,7 @@ def _web_page(sections: Dict[str, str], live: bool, static: bool = False, atlas_
         scripts += f"<script>{PLAYGROUND_JS}</script>"
         scripts += f"<script>{CONTROL_JS}</script>"
         scripts += f"<script>{GRID_JS}</script>"
+        scripts += f"<script>{RANDOM_JS}</script>"
         scripts += f"<script>{MILESTONES_JS}</script>"
     return (
         "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
@@ -12980,6 +13303,33 @@ class LiveWebDashboard:
             self._atlas_step = step
         return atlas
 
+    def random_sequences(
+        self,
+        count: int = 20,
+        seed: Optional[int] = None,
+        max_clauses: int = 2,
+        max_words: int = 4,
+        temperature: float = 0.7,
+    ) -> Dict[str, Any]:
+        with self._lock:
+            params = {key: value.copy() for key, value in self.params_snapshot.items()}
+            config = self.model_config
+            tokenizer = self.tokenizer
+            context = self.semantic_context
+        if context is None or context.ontology is None:
+            return {"error": "no ontology sidecar/context available"}
+        return run_random_sequence_check(
+            params,
+            config,
+            tokenizer,
+            context,
+            count=max(1, min(100, int(count))),
+            seed=seed,
+            max_clauses=max(1, min(4, int(max_clauses))),
+            max_words=max(1, min(24, int(max_words))),
+            temperature=max(0.0, min(2.0, float(temperature))),
+        )
+
     def grid_info(self) -> Dict[str, Any]:
         labels = _atlas_layer_labels(self.model_config)
         return {
@@ -13201,6 +13551,41 @@ class LiveWebDashboard:
                         )
                     except Exception as exc:
                         result = {"error": f"milestone prediction failed: {exc}"}
+                    body = json.dumps(result, ensure_ascii=True)
+                    ctype = "application/json"
+                elif parsed.path == "/random_sequences":
+                    query = parse_qs(parsed.query)
+                    try:
+                        count = int(query.get("count", ["20"])[0])
+                    except ValueError:
+                        count = 20
+                    raw_seed = query.get("seed", [""])[0]
+                    try:
+                        seed = int(raw_seed) if raw_seed != "" else None
+                    except ValueError:
+                        seed = None
+                    try:
+                        max_clauses = int(query.get("max_clauses", ["2"])[0])
+                    except ValueError:
+                        max_clauses = 2
+                    try:
+                        max_words = int(query.get("max_words", ["4"])[0])
+                    except ValueError:
+                        max_words = 4
+                    try:
+                        temperature = float(query.get("temperature", ["0.7"])[0])
+                    except ValueError:
+                        temperature = 0.7
+                    try:
+                        result = dashboard.random_sequences(
+                            count=count,
+                            seed=seed,
+                            max_clauses=max_clauses,
+                            max_words=max_words,
+                            temperature=temperature,
+                        )
+                    except Exception as exc:
+                        result = {"error": f"random sequence test failed: {exc}"}
                     body = json.dumps(result, ensure_ascii=True)
                     ctype = "application/json"
                 elif parsed.path == "/grid_info":
