@@ -2732,6 +2732,9 @@ def evaluate_clause(
         obj = find_node_in_phrase(match.group(2), ontology)
         if ontology is None:
             return False, "ontology unavailable", subject
+        if subject is None:
+            cleaned_subject = _clean_phrase(match.group(1))
+            return None, f"unknown concept: {cleaned_subject}", cleaned_subject or None
         if subject and obj:
             rule = f"{subject} is not {obj}"
             if subject == obj:
@@ -2810,7 +2813,8 @@ def evaluate_clause(
         obj_phrase = match.group(2)
         obj = find_node_in_phrase(obj_phrase, ontology)
         if subject is None:
-            return False, "no matching fact", None
+            cleaned_subject = _clean_phrase(match.group(1))
+            return None, f"unknown concept: {cleaned_subject}", cleaned_subject or None
         if obj is not None and ontology is not None:
             rule = f"{subject} is {obj}"
             if obj == subject or ontology.is_ancestor(obj, subject):
@@ -2825,6 +2829,72 @@ def evaluate_clause(
     return False, "no matching fact", None
 
 
+_CHAIN_SENTENCE_RE = re.compile(
+    r"^(?P<subject>.+?)\s+(?:is|are)\s+(?:(?P<premise_neg>not)\s+)?(?P<premise>.+?)\s+"
+    r"(?:so|therefore|and)\s+(?:it|they)\s+(?:is|are)\s+"
+    r"(?:(?P<conclusion_neg>not)\s+)?(?P<conclusion>.+)$"
+)
+
+
+def _evaluate_chain_sentence(
+    text: str,
+    context: SemanticContext,
+) -> Optional[List[Tuple[str, Optional[bool], str]]]:
+    """Evaluate 'X is Y so it is Z' as premise + pronoun conclusion."""
+    ontology = context.ontology
+    if ontology is None:
+        return None
+    match = _CHAIN_SENTENCE_RE.match(text.strip().rstrip(".!?"))
+    if not match:
+        return None
+    subject_phrase = match.group("subject").strip()
+    premise_phrase = match.group("premise").strip()
+    conclusion_phrase = match.group("conclusion").strip()
+    premise_negated = bool(match.group("premise_neg"))
+    conclusion_negated = bool(match.group("conclusion_neg"))
+    subject = find_node_in_phrase(subject_phrase, ontology)
+    premise = find_node_in_phrase(premise_phrase, ontology)
+    conclusion = find_node_in_phrase(conclusion_phrase, ontology)
+    if premise is None or conclusion is None:
+        return None
+    premise_clause = f"{subject_phrase} is {'not ' if premise_negated else ''}{premise_phrase}"
+    conclusion_clause = f"it is {'not ' if conclusion_negated else ''}{conclusion_phrase}"
+    premise_relation = (
+        premise == conclusion
+        or ontology.is_ancestor(conclusion, premise)
+    )
+    relation_valid = (not premise_relation) if conclusion_negated else premise_relation
+    if subject is None:
+        cleaned = _clean_phrase(subject_phrase)
+        premise_status: Optional[bool] = None
+        premise_rule = f"unknown concept: {cleaned}; premise cannot be verified"
+    else:
+        positive_premise = (
+            premise == subject
+            or ontology.is_ancestor(premise, subject)
+        )
+        premise_status = (not positive_premise) if premise_negated else positive_premise
+        premise_rule = f"{subject} is {'not ' if premise_negated else ''}{premise}"
+    if relation_valid:
+        conclusion_status: Optional[bool] = True
+        conclusion_rule = f"if {subject or _clean_phrase(subject_phrase)} is {premise}, then {conclusion} is an ancestor of {premise}"
+        if subject is not None and (
+            conclusion == subject or ontology.is_ancestor(conclusion, subject)
+        ):
+            conclusion_rule = f"{conclusion} is an ancestor of {subject}"
+        if conclusion_negated:
+            conclusion_rule += " (negated conclusion)"
+    else:
+        conclusion_status = False
+        conclusion_rule = f"{conclusion} is not an ancestor of {premise}"
+        if conclusion_negated:
+            conclusion_rule = f"{conclusion} is an ancestor of {premise}, so the negated conclusion is false"
+    return [
+        (premise_clause, premise_status, premise_rule),
+        (conclusion_clause, conclusion_status, conclusion_rule),
+    ]
+
+
 def evaluate_text(
     prompt: str,
     continuation: str,
@@ -2832,22 +2902,27 @@ def evaluate_text(
 ) -> Tuple[bool, str, List[Tuple[str, bool, str]]]:
     full_text = (prompt + " " + continuation).strip()
     ended_properly = bool(full_text.endswith("."))
-    clauses = split_clauses(full_text)
-    results: List[Tuple[str, bool, str]] = []
-    last_subject: Optional[str] = None
-    for clause in clauses:
-        status, rule, subject = evaluate_clause(clause, context, last_subject)
-        if subject:
-            last_subject = subject
-        results.append((clause, status, rule))
+    chained = _evaluate_chain_sentence(full_text, context)
+    if chained is not None:
+        results = chained
+    else:
+        clauses = split_clauses(full_text)
+        results = []
+        last_subject: Optional[str] = None
+        for clause in clauses:
+            status, rule, subject = evaluate_clause(clause, context, last_subject)
+            if subject:
+                last_subject = subject
+            results.append((clause, status, rule))
     if not results:
         return False, "no checkable clause", results
-    overall = ended_properly and all(status for _, status, _ in results)
+    overall = ended_properly and all(status is True for _, status, _ in results)
     true_count = sum(1 for _, status, _ in results if status is True)
     false_count = sum(1 for _, status, _ in results if status is False)
+    unknown_count = sum(1 for _, status, _ in results if status is None)
     shown = []
     for clause, status, _ in results[:6]:
-        label = "true" if status is True else "false"
+        label = "true" if status is True else "false" if status is False else "unknown"
         shown.append(f"[{label}] {clause}")
     summary = " | ".join(shown)
     if len(results) > 6:
@@ -2855,6 +2930,8 @@ def evaluate_text(
     if not ended_properly:
         summary += " || sentence does not end with a dot"
     summary += f" || {true_count} true, {false_count} false"
+    if unknown_count:
+        summary += f", {unknown_count} unknown"
     return overall, summary, results
 
 
@@ -5324,6 +5401,47 @@ def milestone_compare(
     }
 
 
+def _append_prompt_word(prompt: str, token: str, tokenizer: WordTokenizer) -> str:
+    if tokenizer.mode == "chars":
+        return prompt + token
+    if not prompt or prompt.endswith(" "):
+        return prompt + token
+    return prompt + " " + token
+
+
+def _branch_preview(
+    params: Dict[str, np.ndarray],
+    config: ModelConfig,
+    tokenizer: WordTokenizer,
+    prompt: str,
+    width: int = 5,
+    depth: int = 2,
+) -> List[Dict[str, Any]]:
+    """Deterministic top-k next-token tree for the playground."""
+    if tokenizer.mode == "chars":
+        return []
+
+    def expand(text: str, level: int) -> List[Dict[str, Any]]:
+        if level <= 0:
+            return []
+        alternatives = predict_top_words(params, config, tokenizer, text, k=max(1, width))
+        out: List[Dict[str, Any]] = []
+        for alt in alternatives:
+            token = str(alt.get("token") or "")
+            if not token:
+                continue
+            branch_text = _append_prompt_word(text, token, tokenizer)
+            out.append({
+                "token": token,
+                "p": float(alt.get("p") or 0.0),
+                "text": branch_text,
+                "children": expand(branch_text, level - 1),
+            })
+        return out
+
+    return expand(prompt, depth)
+
+
 def _trace_prediction(
     params: Dict[str, np.ndarray],
     config: ModelConfig,
@@ -5608,6 +5726,104 @@ def _training_health(
         "since_best": since_best,
         "recommendations": recs[:5],
     }
+
+
+def _web_model_tree_html(
+    params: Dict[str, np.ndarray],
+    config: ModelConfig,
+    device: str = "cpu",
+) -> str:
+    """Nested, readable HTML module table (no preformatted tree)."""
+    dims = config.n_embd
+    heads = config.n_head
+    head_dim = dims // max(1, heads)
+    hidden = mlp_hidden_size(config)
+    vocab = config.vocab_size
+    block = config.block_size
+    total = max(1, param_count(params))
+
+    def shape_of(name: str) -> str:
+        value = params.get(name)
+        return "–" if value is None else "(" + ",".join(str(int(dim)) for dim in value.shape) + ")"
+
+    rows: List[Dict[str, Any]] = []
+
+    def add(depth: int, name: str, kind: str, settings: str, count: int, note: str = "", branch: str = "└─") -> None:
+        rows.append({
+            "depth": depth,
+            "name": name,
+            "kind": kind,
+            "settings": settings,
+            "count": int(count),
+            "note": note,
+            "branch": branch,
+        })
+
+    add(0, "Model", "Transformer", f"pre-norm · residual stream · causal attention · {config.n_layer} blocks", total, f"device {device}", "")
+    add(1, "token_embedding", "Embedding", shape_of("token_embedding"), int(params["token_embedding"].size), "maps token ids to vectors", "├─")
+    add(1, "position_embedding", "Embedding", shape_of("position_embedding"), int(params["position_embedding"].size), f"learned positions · context {block}", "├─")
+    for i in range(config.n_layer):
+        prefix = f"blocks.{i}"
+        last_block = i == config.n_layer - 1
+        block_branch = "└─" if last_block else "├─"
+        attn_count = sum(int(value.size) for key, value in params.items() if key.startswith(prefix + ".attn."))
+        mlp_count = sum(int(value.size) for key, value in params.items() if key.startswith(prefix + ".mlp."))
+        ln1_count = sum(int(value.size) for key, value in params.items() if key.startswith(prefix + ".ln1."))
+        ln2_count = sum(int(value.size) for key, value in params.items() if key.startswith(prefix + ".ln2."))
+        add(
+            1, f"blocks.{i}", "Block",
+            f"residual width {dims} · {heads} heads × {head_dim} dims",
+            ln1_count + attn_count + ln2_count + mlp_count,
+            "one transformer block",
+            block_branch,
+        )
+        child_prefix = "   " if last_block else "│  "
+        add(2, f"{prefix}.ln1", "LayerNorm", shape_of(f"{prefix}.ln1.g"), ln1_count, "normalises before attention", child_prefix + "├─")
+        add(2, f"{prefix}.attn", "Attention", f"qkv {shape_of(f'{prefix}.attn.wqkv')} · proj {shape_of(f'{prefix}.attn.wproj')}", attn_count, "causal self-attention", child_prefix + "├─")
+        add(3, f"{prefix}.attn.wqkv", "Linear", shape_of(f"{prefix}.attn.wqkv"), int(params.get(f"{prefix}.attn.wqkv", np.zeros(0)).size), "fused query/key/value", child_prefix + "│  ├─")
+        if config.bias:
+            add(3, f"{prefix}.attn.bqkv", "Bias", shape_of(f"{prefix}.attn.bqkv"), int(params.get(f"{prefix}.attn.bqkv", np.zeros(0)).size), "qkv bias", child_prefix + "│  ├─")
+        add(3, f"{prefix}.attn.wproj", "Linear", shape_of(f"{prefix}.attn.wproj"), int(params.get(f"{prefix}.attn.wproj", np.zeros(0)).size), "head output projection", child_prefix + "│  ├─")
+        if config.bias:
+            add(3, f"{prefix}.attn.bproj", "Bias", shape_of(f"{prefix}.attn.bproj"), int(params.get(f"{prefix}.attn.bproj", np.zeros(0)).size), "projection bias", child_prefix + "│  └─")
+        add(2, f"{prefix}.ln2", "LayerNorm", shape_of(f"{prefix}.ln2.g"), ln2_count, "normalises before MLP", child_prefix + "├─")
+        add(2, f"{prefix}.mlp", "MLP", f"w1 {shape_of(f'{prefix}.mlp.w1')} · w2 {shape_of(f'{prefix}.mlp.w2')} · GELU", mlp_count, f"hidden width {hidden}", child_prefix + "└─")
+        add(3, f"{prefix}.mlp.w1", "Linear", shape_of(f"{prefix}.mlp.w1"), int(params.get(f"{prefix}.mlp.w1", np.zeros(0)).size), "expand to hidden width", child_prefix + "   ├─")
+        if config.bias:
+            add(3, f"{prefix}.mlp.b1", "Bias", shape_of(f"{prefix}.mlp.b1"), int(params.get(f"{prefix}.mlp.b1", np.zeros(0)).size), "hidden bias", child_prefix + "   ├─")
+        add(3, f"{prefix}.mlp.w2", "Linear", shape_of(f"{prefix}.mlp.w2"), int(params.get(f"{prefix}.mlp.w2", np.zeros(0)).size), "project back to residual width", child_prefix + "   ├─")
+        if config.bias:
+            add(3, f"{prefix}.mlp.b2", "Bias", shape_of(f"{prefix}.mlp.b2"), int(params.get(f"{prefix}.mlp.b2", np.zeros(0)).size), "output bias", child_prefix + "   └─")
+    lnf_count = sum(int(value.size) for key, value in params.items() if key.startswith("lnf."))
+    add(1, "ln_f", "LayerNorm", shape_of("lnf.g"), lnf_count, "final normalisation", "├─")
+    if config.tie_weights:
+        add(1, "lm_head", "Linear", f"({dims},{vocab})", 0, "tied to token_embedding · 0 extra params", "└─")
+    else:
+        add(1, "lm_head", "Linear", shape_of("lm_head"), int(params["lm_head"].size), "unembedding to vocabulary", "└─")
+
+    body = []
+    for row in rows:
+        share = 100.0 * row["count"] / total
+        depth = row["depth"]
+        branch = html_escape(row["branch"]) if row["branch"] else ""
+        note = html_escape(row["note"]) if row["note"] else ""
+        body.append(
+            f'<tr class="model-depth-{depth}">'
+            f'<td class="module-cell"><span class="tree-node" style="padding-left:{depth * 17}px">'
+            f'<span class="tree-branch">{branch}</span><span class="tree-name">{html_escape(row["name"])}</span></span>'
+            f'{f"<span class='tree-note'>{note}</span>" if note else ""}</td>'
+            f'<td><span class="module-kind">{html_escape(row["kind"])}</span></td>'
+            f'<td class="rule">{html_escape(row["settings"])}</td>'
+            f'<td class="num">{human_int(row["count"])}</td>'
+            f'<td class="share-cell"><div class="share-bar"><i style="width:{max(0.4, share):.1f}%"></i></div>'
+            f'<span>{share:.1f}%</span></td>'
+            '</tr>'
+        )
+    return (
+        '<div class="model-tree-wrap"><table class="model-tree-table"><thead><tr>'
+        '<th>module</th><th>type</th><th>shape / settings</th><th>params</th><th>share</th>'
+        '</tr></thead><tbody>' + "".join(body) + '</tbody></table></div>'
+    )
 
 
 def _web_sections(state: Dict[str, Any]) -> Dict[str, str]:
@@ -5968,10 +6184,32 @@ def _web_sections(state: Dict[str, Any]) -> Dict[str, str]:
         )
         + '</tbody></table>'
     )
+    model_kpis = (
+        '<div class="model-kpis">'
+        + "".join(
+            f'<div class="model-kpi"><span>{html_escape(label)}</span><b>{html_escape(value)}</b></div>'
+            for label, value in (
+                ("total params", human_int(total)),
+                ("blocks", str(config.n_layer)),
+                ("residual width", str(dims)),
+                ("heads", str(heads)),
+                ("vocab", human_int(config.vocab_size)),
+                ("context", str(config.block_size)),
+            )
+        )
+        + '</div>'
+    )
     model_summary = (
-        '<div class="grid2"><div>' + summary_table + '</div>'
-        '<pre class="tree">' + html_escape(_web_model_tree(params, config, str(train_config.device))) + '</pre></div>'
-        + layer_table
+        model_kpis
+        + '<div class="grid2 model-summary-grid"><div>' + summary_table + '</div>'
+        '<div class="model-reading"><h3>how to read this</h3>'
+        '<p>The nested table below is the actual parameter tree. Each indented row is a real submodule; the '
+        '<b>share</b> bar shows how much of the model lives there.</p>'
+        '<p>The residual stream is the shared highway: every block adds an attention write and an MLP write. '
+        'That is why the tree has two branches per block.</p>'
+        '<p class="muted">Need a copy-paste version? The Config tab keeps the raw configuration; the latent atlas raw-data view exports the full analysis JSON.</p>'
+        '</div></div>'
+        + _web_model_tree_html(params, config, str(train_config.device))
     )
 
     def config_table(title: str, obj: Any) -> str:
@@ -6309,10 +6547,49 @@ body {
 .plot-grid { display: grid; grid-template-columns: 1.6fr 1fr; gap: 16px; margin-bottom: 16px; }
 .grid2 { display: grid; grid-template-columns: minmax(0,1fr) minmax(0,1fr); gap: 16px; align-items: start; }
 .model-table { margin-top: 4px; }
+.model-kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 8px; margin-bottom: 14px; }
+.model-kpi { padding: 10px 12px; border: 1px solid rgba(148,163,184,.16); border-radius: 11px; background: linear-gradient(160deg, rgba(15,23,42,.8), rgba(8,14,26,.55)); }
+.model-kpi span { display: block; font-family: var(--mono); font-size: 8.5px; letter-spacing: .1em; text-transform: uppercase; color: var(--muted); }
+.model-kpi b { display: block; margin-top: 4px; font-size: 17px; color: #f8fafc; font-variant-numeric: tabular-nums; }
+.model-summary-grid { align-items: start; }
+.model-reading { padding: 14px 16px; border: 1px solid rgba(56,189,248,.18); border-radius: 12px; background: rgba(14,165,233,.05); }
+.model-reading h3 { margin-top: 0 !important; }
+.model-reading p { margin: 0 0 9px; font-size: 12.5px; line-height: 1.6; color: #cbd5e1; }
+.model-reading p:last-child { margin-bottom: 0; }
+.model-tree-wrap { margin-top: 16px; overflow: auto; border: 1px solid rgba(148,163,184,.14); border-radius: 14px; background: rgba(2,6,23,.35); }
+.model-tree-table { width: 100%; border-collapse: separate; border-spacing: 0; font-size: 12px; min-width: 760px; }
+.model-tree-table th { position: sticky; top: 0; z-index: 1; padding: 9px 12px; text-align: left; font-family: var(--mono); font-size: 8.5px; letter-spacing: .1em; text-transform: uppercase; color: #93c5fd; background: #0b1220; border-bottom: 1px solid rgba(148,163,184,.18); }
+.model-tree-table td { padding: 7px 12px; border-bottom: 1px solid rgba(148,163,184,.075); vertical-align: middle; color: #cbd5e1; }
+.model-tree-table tbody tr:hover td { background: rgba(56,189,248,.045); }
+.model-tree-table tr.model-depth-0 td { background: rgba(56,189,248,.07); border-bottom-color: rgba(56,189,248,.2); }
+.model-tree-table tr.model-depth-0 .tree-name { color: #f8fafc; font-weight: 800; }
+.model-tree-table tr.model-depth-1 .tree-name { color: #e2e8f0; font-weight: 650; }
+.model-tree-table tr.model-depth-2 .tree-name { color: #cbd5e1; }
+.model-tree-table tr.model-depth-3 .tree-name { color: #94a3b8; }
+.tree-node { display: inline-block; white-space: nowrap; }
+.tree-branch { color: #475569; font-family: var(--mono); font-size: 10px; margin-right: 5px; }
+.tree-name { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; }
+.tree-note { display: block; margin: 3px 0 0 28px; font-size: 10px; color: var(--dim); line-height: 1.35; }
+.module-kind { display: inline-block; padding: 2px 7px; border-radius: 999px; background: rgba(56,189,248,.09); border: 1px solid rgba(56,189,248,.16); color: #7dd3fc; font-family: var(--mono); font-size: 8.5px; }
+.share-cell { min-width: 120px; }
+.share-bar { display: inline-block; width: 72px; height: 5px; margin-right: 7px; border-radius: 999px; background: #1e293b; overflow: hidden; vertical-align: middle; }
+.share-bar i { display: block; height: 100%; border-radius: 999px; background: linear-gradient(90deg, #38bdf8, #34d399); }
+.share-cell span { font-family: var(--mono); font-size: 9px; color: var(--muted); }
 
 .plot-grid .panel { margin-top: 0; }
 .playground-grid { display: grid; grid-template-columns: minmax(320px,.9fr) minmax(0,1.1fr); gap: 16px; align-items: start; }
 .playground-grid .panel { margin-top: 0; }
+.branch-title { margin-top: 14px; font-family: var(--mono); font-size: 9px; letter-spacing: .13em; text-transform: uppercase; color: #7dd3fc; }
+.branch-caption { margin: 4px 0 9px; font-size: 11.5px; line-height: 1.5; color: var(--muted); }
+.branch-tree { display: grid; gap: 7px; }
+.branch-children { display: grid; gap: 7px; }
+.branch-children.nested { margin: 6px 0 0 13px; padding-left: 10px; border-left: 1px solid rgba(56,189,248,.22); }
+.branch-node { padding: 7px 9px; border: 1px solid rgba(148,163,184,.14); border-radius: 9px; background: rgba(2,6,23,.38); }
+.branch-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.branch-token { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; font-weight: 700; color: #e2e8f0; }
+.branch-prob { font-family: var(--mono); font-size: 9px; color: #7dd3fc; }
+.branch-bar { height: 4px; margin-top: 5px; border-radius: 999px; background: #1e293b; overflow: hidden; }
+.branch-bar i { display: block; height: 100%; border-radius: 999px; background: linear-gradient(90deg, #38bdf8, #34d399); }
 
 .health {
   display: flex; gap: 16px; align-items: center; padding: 16px 18px;
@@ -6386,6 +6663,7 @@ body {
 .badge { display: inline-block; padding: 4px 9px; border-radius: 999px; font-size: 10px; font-weight: 800; letter-spacing: .04em; }
 .badge.ok { background: rgba(5,46,22,.8); color: var(--good); border: 1px solid #166534; }
 .badge.bad { background: rgba(69,10,10,.8); color: var(--bad); border: 1px solid #991b1b; }
+.badge.unknown { background: rgba(120,53,15,.65); color: #fbbf24; border: 1px solid #92400e; }
 .muted { color: var(--dim); font-style: italic; }
 .chart { width: 100%; height: auto; display: block; }
 .chart-interactive { position: relative; border-radius: 12px; overflow: hidden; }
@@ -6638,6 +6916,21 @@ function escapeHtml(value) {
 }
 let playgroundBusy = false;
 let lastPlaygroundResult = null;
+function renderBranches(nodes, level) {
+  if (!nodes || !nodes.length) return '';
+  const depth = level || 0;
+  return '<div class="branch-children' + (depth ? ' nested' : '') + '">' +
+    nodes.map(node => {
+      const p = Number(node.p || 0);
+      const width = Math.max(1, Math.min(100, p * 100));
+      return '<div class="branch-node">' +
+        '<div class="branch-head"><span class="branch-token">' + escapeHtml(node.token) + '</span>' +
+        '<span class="branch-prob">' + (p * 100).toFixed(1) + '%</span></div>' +
+        '<div class="branch-bar"><i style="width:' + width.toFixed(1) + '%"></i></div>' +
+        (node.children && node.children.length ? renderBranches(node.children, depth + 1) : '') +
+        '</div>';
+    }).join('') + '</div>';
+}
 async function runPlayground() {
   if (playgroundBusy) return;
   const promptEl = document.getElementById('custom-prompt');
@@ -6672,9 +6965,11 @@ async function runPlayground() {
         ? '<span class="badge ok">correct</span>'
         : '<span class="badge bad">wrong</span>';
       const rows = (data.clauses || []).map(item => {
-        const ok = item.correct
+        const ok = item.status === 'true'
           ? '<span class="badge ok">true</span>'
-          : '<span class="badge bad">false</span>';
+          : item.status === 'false'
+            ? '<span class="badge bad">false</span>'
+            : '<span class="badge unknown">unknown</span>';
         return '<tr><td>' + ok + '</td><td><code>' + escapeHtml(item.clause) +
                '</code></td><td class="rule">' + escapeHtml(item.rule) + '</td></tr>';
       }).join('');
@@ -6686,7 +6981,10 @@ async function runPlayground() {
         '<table class="data"><thead><tr><th>check</th><th>clause</th><th>rule</th>' +
         '</tr></thead><tbody>' +
         (rows || '<tr><td colspan="3" class="muted">no checkable clause</td></tr>') +
-        '</tbody></table>';
+        '</tbody></table>' +
+        '<div class="branch-title">top 5 next-word paths</div>' +
+        '<div class="branch-caption">Each card is a word the model could choose next. The bar is its conditional probability; indentation shows a second word after that branch. This is the local branching tree, not a sampled sentence.</div>' +
+        '<div class="branch-tree">' + renderBranches(data.branches || [], 0) + '</div>';
       const traceEl = document.getElementById('custom-trace');
       if (traceEl && window.Atlas && data.trace) {
         traceEl.innerHTML = '';
@@ -6816,6 +7114,13 @@ ATLAS_CSS = r"""
 .atlas-table tr:last-child td { border-bottom:0; }
 .atlas-table td.num { text-align:right; font-variant-numeric:tabular-nums; color:#e2e8f0; }
 .atlas-table .good { color:#34d399; } .atlas-table .warn { color:#fbbf24; } .atlas-table .bad { color:#fb7185; }
+.lens-table td { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; transition: filter .15s ease; }
+.lens-table td:hover { filter: brightness(1.18); }
+.lens-legend { display:flex; align-items:center; gap:6px; flex-wrap:wrap; margin-top:9px; font-family:var(--mono); font-size:8.5px; color:var(--muted); }
+.lens-legend span:first-child { margin-right:4px; color:#cbd5e1; }
+.lens-swatch { display:inline-block; width:22px; height:8px; border-radius:999px; border:1px solid rgba(148,163,184,.2); }
+.lens-swatch.low { background:hsl(205 72% 17%); }
+.lens-swatch.high { background:hsl(40 90% 71%); }
 .atlas-metrics { display:grid; grid-template-columns:repeat(auto-fit,minmax(130px,1fr)); gap:8px; margin:10px 0; }
 .atlas-metric { border:1px solid var(--line); border-radius:11px; padding:10px; background:rgba(2,6,23,.5); }
 .atlas-metric .k { font-size:9px; text-transform:uppercase; letter-spacing:.1em; color:var(--dim); }
@@ -9828,7 +10133,7 @@ const Atlas = (function () {
           '<div class="atlas-equation">' + math('\\mathrm{CKA}(X,Y)=\\frac{\\langle X_cX_c^\\top,\\,Y_cY_c^\\top\\rangle_F}{\\|X_cX_c^\\top\\|_F\\,\\|Y_cY_c^\\top\\|_F}', true) + '</div>' +
         '</div>' +
         '<div class="atlas-card"><h3>Logit lens</h3>' +
-          '<div class="atlas-caption">Apply the final norm and the unembedding to every stream. The table reads the residual stream as a next-token distribution, layer by layer (logit lens, nostalgebraist 2020).</div>' +
+          '<div class="atlas-caption">Apply the final norm and the unembedding to every stream. The table reads the residual stream as a next-token distribution, layer by layer (logit lens, nostalgebraist 2020). <b>Cell colour encodes probability:</b> dark blue = low, gold = high; the text colour flips at the midpoint for contrast.</div>' +
           '<div id="atlas-lens" style="overflow:auto"></div>' +
           '<div class="atlas-equation">' + math('p_l(\\cdot\\mid x)=\\mathrm{softmax}\\left(W_U\\,\\mathrm{LN}_f(H_l)\\right)', true) + '</div>' +
         '</div>' +
@@ -10005,24 +10310,42 @@ const Atlas = (function () {
     });
   }
 
+  function lensStyle(probability, maxProbability) {
+    const t = maxProbability > 0 ? Math.max(0, Math.min(1, Number(probability || 0) / maxProbability)) : 0;
+    const hue = 205 - 165 * t;
+    const saturation = 72 + 18 * t;
+    const lightness = 17 + 54 * t;
+    return {
+      background: 'hsl(' + hue.toFixed(0) + ' ' + saturation.toFixed(0) + '% ' + lightness.toFixed(0) + '%)',
+      color: t > 0.5 ? '#07111f' : '#e2e8f0'
+    };
+  }
+  function lensLegend() {
+    return '<div class="lens-legend"><span>cell colour = p(token)</span><i class="lens-swatch low"></i><span>low</span><i class="lens-swatch high"></i><span>high</span></div>';
+  }
   function drawLens(prompt) {
     const el = id('atlas-lens');
     if (!el) return;
     const layers = state.data.meta.layers;
     const lens = prompt.logit_lens || [];
     if (!lens.length) { el.innerHTML = '<div class="atlas-empty">no lens data</div>'; return; }
-    let html = '<table class="atlas-table"><thead><tr><th>token</th>' + layers.map(name => '<th>' + h(name) + '</th>').join('') + '</tr></thead><tbody>';
+    let maxP = 0;
+    lens.forEach(row => (row || []).forEach(cells => {
+      const cell = (cells || [])[0];
+      if (cell) maxP = Math.max(maxP, Number(cell.p || 0));
+    }));
+    let html = '<table class="atlas-table lens-table"><thead><tr><th>token</th>' + layers.map(name => '<th>' + h(name) + '</th>').join('') + '</tr></thead><tbody>';
     prompt.labels.forEach((token, pos) => {
       html += '<tr><td><code>' + h(shortToken(token)) + '</code></td>';
       layers.forEach((_, li) => {
         const cell = (lens[li] && lens[li][pos] && lens[li][pos][0]) || null;
         if (!cell) { html += '<td class="muted">–</td>'; return; }
-        const alpha = clamp(Number(cell.p || 0) * 2.2, 0.04, 0.55);
-        html += '<td style="background:rgba(56,189,248,' + alpha.toFixed(3) + ')">' + h(shortToken(cell.token)) + '<br><span class="muted">' + fmt(cell.p, 2) + '</span></td>';
+        const style = lensStyle(cell.p, maxP);
+        html += '<td style="background:' + style.background + ';color:' + style.color + '" title="' + h(shortToken(cell.token)) + ' · p=' + fmt(cell.p, 4) + '">' + h(shortToken(cell.token)) + '<br><span>' + fmt(cell.p, 2) + '</span></td>';
       });
       html += '</tr>';
     });
-    html += '</tbody></table>';
+    html += '</tbody></table>' + lensLegend();
     el.innerHTML = html;
   }
 
@@ -10084,7 +10407,7 @@ const Atlas = (function () {
         '<div class="atlas-equation">' + math('\\mathrm{logit}(t)-\\mathrm{logit}(c)\\approx\\sum_j w_j\\cdot(E_t-E_c),\\quad w_j\\in\\{\\mathrm{embed},\\mathrm{attn}_l,\\mathrm{mlp}_l\\}', true) + '</div>' +
       '</div>' +
       '<div class="atlas-card wide"><h3>Tuned lens vs logit lens</h3>' +
-        '<div class="atlas-caption">The logit lens applies the final unembedding directly; the tuned lens first fits a layer-specific affine translator to the final hidden state on the analysed sentences. Divergence shows where the direct read-out is brittle (Belrose et al., 2023).</div>' +
+        '<div class="atlas-caption">The logit lens applies the final unembedding directly; the tuned lens first fits a layer-specific affine translator to the final hidden state on the analysed sentences. Divergence shows where the direct read-out is brittle (Belrose et al., 2023). <b>Colour scale:</b> dark blue = low p(token), gold = high p(token).</div>' +
         '<div class="atlas-controls"><label>chain link <select id="atlas-tuned-link"></select></label></div>' +
         '<canvas id="atlas-tuned-canvas" class="atlas-canvas" style="height:280px"></canvas>' +
         '<div class="atlas-legend"><span><i style="background:#fbbf24"></i>logit lens</span><span><i style="background:#34d399"></i>tuned lens</span></div>' +
@@ -10346,18 +10669,23 @@ const Atlas = (function () {
     // logit lens
     const lensEl = host.querySelector('.trace-lens');
     if (lensEl) {
-      let html = '<table class="atlas-table"><thead><tr><th>token</th>' + layers.map(l => '<th>' + h(l) + '</th>').join('') + '</tr></thead><tbody>';
+      let maxP = 0;
+      steps.forEach(step => (step.logit_lens || []).forEach(cells => {
+        const cell = (cells || [])[0];
+        if (cell) maxP = Math.max(maxP, Number(cell.p || 0));
+      }));
+      let html = '<table class="atlas-table lens-table"><thead><tr><th>token</th>' + layers.map(l => '<th>' + h(l) + '</th>').join('') + '</tr></thead><tbody>';
       steps.forEach(step => {
         html += '<tr><td><code>' + h(shortToken(step.token)) + '</code></td>';
         layers.forEach((_, l) => {
           const cell = (step.logit_lens[l] || [])[0];
           if (!cell) { html += '<td>–</td>'; return; }
-          const alpha = clamp(Number(cell.p || 0) * 2.0, 0.03, 0.5);
-          html += '<td style="background:rgba(56,189,248,' + alpha.toFixed(3) + ')">' + h(shortToken(cell.token)) + '<br><span class="muted">' + fmt(cell.p, 2) + '</span></td>';
+          const style = lensStyle(cell.p, maxP);
+          html += '<td style="background:' + style.background + ';color:' + style.color + '" title="' + h(shortToken(cell.token)) + ' · p=' + fmt(cell.p, 4) + '">' + h(shortToken(cell.token)) + '<br><span>' + fmt(cell.p, 2) + '</span></td>';
         });
         html += '</tr>';
       });
-      html += '</tbody></table>';
+      html += '</tbody></table>' + lensLegend();
       lensEl.innerHTML = html;
     }
     // residual norm
@@ -11867,7 +12195,12 @@ class LiveWebDashboard:
             "correct": bool(overall),
             "summary": summary,
             "clauses": [
-                {"clause": clause, "correct": bool(ok), "rule": rule}
+                {
+                    "clause": clause,
+                    "correct": ok,
+                    "status": "true" if ok is True else "false" if ok is False else "unknown",
+                    "rule": rule,
+                }
                 for clause, ok, rule in clauses
             ],
             "milestone": name,
@@ -11948,6 +12281,7 @@ class LiveWebDashboard:
         }
         if trace is not None:
             result["trace"] = trace
+        result["branches"] = _branch_preview(params, config, tokenizer, prompt, width=5, depth=2)
         return result
 
     def start(self, port: int = 8765, host: str = "0.0.0.0") -> str:
