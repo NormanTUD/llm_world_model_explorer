@@ -3,3 +3,4 @@ __pycache__/
 runs/
 *.pyc
 .old_git
+ontology_world_50.txt
