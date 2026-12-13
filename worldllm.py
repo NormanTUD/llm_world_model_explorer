@@ -5826,6 +5826,137 @@ def _web_model_tree_html(
     )
 
 
+def _push_points_through_block(
+    params: Dict[str, np.ndarray],
+    config: ModelConfig,
+    points: np.ndarray,
+    block_index: int,
+) -> np.ndarray:
+    """Apply one transformer block to arbitrary residual points."""
+    if block_index < 0 or block_index >= config.n_layer:
+        return points
+    x = _np.asarray(points, dtype=_np.float64)[:, None, :]
+    prefix = f"blocks.{block_index}"
+    normed = layer_norm(x, params[f"{prefix}.ln1.g"], params[f"{prefix}.ln1.b"])
+    x = x + attention(params, prefix, normed, config, False, None)
+    normed = layer_norm(x, params[f"{prefix}.ln2.g"], params[f"{prefix}.ln2.b"])
+    x = x + mlp(params, prefix, normed, config, False, None)
+    return x[:, 0, :]
+
+
+def _betti_intervals(curve: Dict[str, Any]) -> Dict[str, Any]:
+    thresholds = [float(value) for value in curve.get("thresholds", [])]
+    betti1 = [int(value) for value in curve.get("betti1", [])]
+    intervals = []
+    start = None
+    for index, value in enumerate(betti1):
+        if value > 0 and start is None:
+            start = thresholds[index] if index < len(thresholds) else 0.0
+        elif value <= 0 and start is not None:
+            intervals.append([start, thresholds[index] if index < len(thresholds) else start])
+            start = None
+    if start is not None and thresholds:
+        intervals.append([start, thresholds[-1]])
+    if thresholds:
+        lo, hi = thresholds[0], thresholds[-1]
+        grid = [lo + (hi - lo) * i / 60.0 for i in range(61)]
+        landscape = [
+            max((min(t - birth, death - t) for birth, death in intervals), default=0.0)
+            for t in grid
+        ]
+    else:
+        grid = []
+        landscape = []
+    return {
+        "h1_intervals": intervals,
+        "h1_landscape_x": grid,
+        "h1_landscape": landscape,
+        "h0_intervals": [[0.0, float(value)] for value in curve.get("h0_top_lifetimes", [])],
+    }
+
+
+def _grid_topology_data(
+    params: Dict[str, np.ndarray],
+    config: ModelConfig,
+    atlas: Dict[str, Any],
+    layers: Sequence[int],
+    dims: Sequence[int],
+    resolution: int = 4,
+    span: float = 1.0,
+) -> Dict[str, Any]:
+    vectors = (atlas.get("concept_vectors") or [[]])[0]
+    base = _np.asarray([vector for vector in vectors if vector], dtype=_np.float64)
+    if base.ndim != 2 or not len(base):
+        return {"error": "no concept vectors for the grid base"}
+    width = base.shape[1]
+    chosen = []
+    for dim in dims:
+        try:
+            value = int(dim)
+        except (TypeError, ValueError):
+            continue
+        if 0 <= value < width and value not in chosen:
+            chosen.append(value)
+    while len(chosen) < 3:
+        candidate = len(chosen)
+        while candidate in chosen or candidate >= width:
+            candidate += 1
+        chosen.append(candidate)
+    chosen = chosen[:3]
+    resolution = max(2, min(7, int(resolution)))
+    span = max(0.1, min(3.0, float(span)))
+    mean = base.mean(axis=0)
+    lo = base.min(axis=0)
+    hi = base.max(axis=0)
+    center = (lo + hi) / 2.0
+    half = (hi - lo) / 2.0 * span
+    axes = [_np.linspace(center[dim] - half[dim], center[dim] + half[dim], resolution) for dim in chosen]
+    mesh = _np.meshgrid(*axes, indexing="ij")
+    points = _np.tile(mean, (resolution ** 3, 1))
+    for axis_index, dim in enumerate(chosen):
+        points[:, dim] = mesh[axis_index].ravel()
+    current = points
+    results = []
+    previous_layer = 0
+    for layer in sorted({max(0, min(int(item), config.n_layer)) for item in layers}):
+        while previous_layer < layer:
+            current = _push_points_through_block(params, config, current, previous_layer)
+            previous_layer += 1
+        coords, explained, _ = _pca_fit(current, 3)
+        if coords.shape[1] < 3:
+            coords = _np.pad(coords, ((0, 0), (0, 3 - coords.shape[1])))
+        curve = atlas_analysis.betti_curve(current, steps=10)
+        if curve is None:
+            curve = {"thresholds": [], "betti0": [], "betti1": [], "max_betti1": 0, "max_betti0": 0, "h0_top_lifetimes": []}
+        extra = _betti_intervals(curve)
+        results.append({
+            "layer": layer,
+            "layer_name": _atlas_layer_labels(config)[layer] if layer < len(_atlas_layer_labels(config)) else f"stream {layer}",
+            "points": _atlas_nested(coords, 4),
+            "explained": [_atlas_clean(value, 4) for value in explained],
+            "betti": curve,
+            **extra,
+        })
+    return {
+        "dims": chosen,
+        "resolution": resolution,
+        "span": span,
+        "layers": results,
+        "note": "Three chosen residual dimensions are swept over their observed min/max; all other dimensions stay at the concept mean. The grid is pushed through attention + MLP blocks cumulatively.",
+    }
+
+
+def _load_milestone_payload(item: Dict[str, Any]):
+    folder = pathlib.Path(item.get("folder") or "")
+    path = folder / "params.pkl"
+    if not path.exists():
+        raise UserError("Milestone has no stored parameters.")
+    with path.open("rb") as handle:
+        payload = pickle.load(handle)
+    config = ModelConfig(**_filter_dataclass(ModelConfig, payload["model_config"]))
+    return payload["params"], config
+
+
 def _web_sections(state: Dict[str, Any]) -> Dict[str, str]:
     run_id = state["run_id"]
     data_label = state["data"]
@@ -6809,6 +6940,8 @@ function initInteractiveCharts(root) {
     box.dataset.chartBound = '1';
     const [ox, oy, ow, oh] = original;
     const reset = box.querySelector('.chart-reset');
+    svg.setAttribute('tabindex', '0');
+    svg.setAttribute('aria-label', 'interactive chart: wheel to zoom, drag to pan, R to reset');
     let dragging = false, lastX = 0, lastY = 0;
     function resetView() {
       svg.setAttribute('viewBox', original.join(' '));
@@ -6827,6 +6960,12 @@ function initInteractiveCharts(root) {
       svg.setAttribute('viewBox', (mx - px * nw) + ' ' + (my - py * nh) + ' ' + nw + ' ' + nh);
     }
     if (reset) reset.addEventListener('click', resetView);
+    svg.addEventListener('keydown', event => {
+      if (event.key === 'r' || event.key === 'R' || event.key === '0' || event.key === 'Escape') {
+        resetView();
+        event.preventDefault();
+      }
+    });
     svg.addEventListener('wheel', event => {
       event.preventDefault();
       zoomAt(event, event.deltaY < 0 ? 0.82 : 1.22);
@@ -7133,6 +7272,34 @@ ATLAS_CSS = r"""
 .atlas-node { cursor:pointer; }
 .atlas-node circle { transition:r .15s ease, fill .15s ease; }
 .atlas-node:hover circle { r:9; }
+.probe-score { display:flex; align-items:baseline; gap:9px; margin:4px 0 3px; }
+.probe-score b { font-size:22px; color:#f8fafc; }
+.probe-score span { font-size:10px; color:var(--muted); }
+.probe-meta { font-family:var(--mono); font-size:8.5px; color:#7dd3fc; }
+.grid-intro { max-width: 980px; margin-bottom: 14px; font-size: 12.5px; line-height: 1.65; color: #cbd5e1; }
+.grid-controls { display: grid; grid-template-columns: minmax(260px, 1.5fr) repeat(4, minmax(110px, .7fr)) minmax(150px, .8fr); gap: 10px; align-items: end; margin-bottom: 16px; }
+.grid-field { min-width: 0; }
+.grid-field-wide { grid-column: span 1; }
+.grid-label { display:block; margin-bottom:5px; font-family:var(--mono); font-size:8.5px; letter-spacing:.1em; text-transform:uppercase; color:var(--muted); }
+.grid-checks { display:flex; flex-wrap:wrap; gap:5px; }
+.grid-check { display:inline-flex; align-items:center; gap:5px; padding:5px 8px; border:1px solid rgba(148,163,184,.18); border-radius:8px; background:rgba(2,6,23,.4); font-size:10px; color:#cbd5e1; cursor:pointer; }
+.grid-check input { accent-color:#38bdf8; }
+.grid-dim-row { display:flex; gap:5px; }
+.grid-dim-row select { min-width:0; width:100%; }
+.grid-run-field { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+.grid-results { display:grid; gap:16px; }
+.grid-compare-note { font-size:11.5px; line-height:1.5; color:var(--muted); padding:9px 11px; border:1px solid rgba(148,163,184,.12); border-radius:9px; background:rgba(2,6,23,.3); }
+.grid-layer-row { display:grid; grid-template-columns:repeat(auto-fit,minmax(360px,1fr)); gap:14px; }
+.grid-layer-card { border:1px solid rgba(148,163,184,.15); border-radius:13px; background:linear-gradient(170deg,rgba(15,23,42,.78),rgba(8,14,26,.55)); padding:13px; }
+.grid-card-head { display:flex; justify-content:space-between; align-items:flex-start; gap:10px; flex-wrap:wrap; margin-bottom:8px; }
+.grid-card-head b { display:block; color:#f8fafc; font-size:12.5px; }
+.grid-card-head span { font-family:var(--mono); font-size:9px; color:#7dd3fc; }
+.grid-card-kpis { display:flex; gap:8px; flex-wrap:wrap; font-family:var(--mono); font-size:8.5px; color:var(--muted); }
+.grid-card-kpis b { color:#e2e8f0; }
+.grid-chart-grid { display:grid; grid-template-columns:1fr; gap:7px; margin-top:8px; }
+.grid-caption { margin-top:8px; font-size:10.5px; line-height:1.5; color:var(--muted); }
+.grid-empty { padding:18px; border:1px dashed rgba(148,163,184,.25); border-radius:12px; color:var(--muted); }
+@media (max-width: 1180px) { .grid-controls { grid-template-columns:1fr 1fr; } .grid-field-wide { grid-column:span 2; } }
 .arrow-reading .atlas-human { font-size:11.5px; line-height:1.55; color:#cbd5e1; padding:9px 10px; border:1px solid rgba(148,163,184,.13); border-radius:9px; background:rgba(2,6,23,.3); }
 .arrow-reading .atlas-human b { color:#e2e8f0; }
 .atlas-mini-title { margin:0 0 6px; font-family:var(--mono); font-size:9px; letter-spacing:.1em; text-transform:uppercase; color:#94a3b8; text-align:center; }
@@ -7242,7 +7409,8 @@ const Atlas = (function () {
     sankeyK: 5,
     steerLayer: -1,
     trace: null,
-    traceView: '2d'
+    traceView: '2d',
+    probe: {}
   };
   const COL = {
     cyan: '#38bdf8', violet: '#a78bfa', emerald: '#34d399', amber: '#fbbf24',
@@ -7928,6 +8096,15 @@ const Atlas = (function () {
         if (!dragging) return;
         dragging = false;
         canvas.style.cursor = 'crosshair';
+      });
+      canvas.tabIndex = 0;
+      canvas.setAttribute('aria-label', 'interactive chart: wheel to zoom, drag to pan, R to reset');
+      canvas.addEventListener('keydown', event => {
+        if (event.key === 'r' || event.key === 'R' || event.key === '0' || event.key === 'Escape') {
+          canvas._atlasView = null;
+          if (canvas._atlasRedraw) canvas._atlasRedraw();
+          event.preventDefault();
+        }
       });
       canvas.addEventListener('dblclick', () => {
         canvas._atlasView = null;
@@ -8844,6 +9021,11 @@ const Atlas = (function () {
         '<div class="atlas-legend"><span><i style="background:#64748b"></i>ontology is-a</span><span><i style="background:#34d399"></i>internal NN · graph-related</span><span><i style="background:#fb7185"></i>internal NN · graph-far</span></div>' +
         '<div class="atlas-equation">' + math('N_k(v)=\\mathrm{kNN}_k(h_l(v)),\\qquad \\mathrm{precision@}k=\\frac{1}{|V|}\\sum_{v}\\frac{|\\{u\\in N_k(v): d_G(u,v)\\le 2\\}|}{k}', true) + '</div>' +
       '</div>' +
+      '<div class="atlas-card wide"><h3>Probe lab · train linear vs nonlinear</h3>' +
+        '<div class="atlas-caption">The ontology is fully known, so the parent label is supervised. Both probes use the same standardized concept vectors and a deterministic train/test split. A linear ridge probe asks “is the parent linearly readable?”; a small tanh MLP asks “is it readable with one nonlinear layer?” Compare each score with the majority-class baseline.</div>' +
+        '<div class="atlas-controls"><label>stream <select id="atlas-probe-layer">' + layerOptions + '</select></label><button class="ghost small" data-probe-kind="linear">Train linear probe</button><button class="ghost small" data-probe-kind="mlp">Train nonlinear probe</button><span id="atlas-probe-status" class="muted"></span></div>' +
+        '<div id="atlas-probe-result" class="atlas-grid two"></div>' +
+      '</div>' +
       '<div class="atlas-card wide"><h3>Reconstruct the ontology from the model only</h3>' +
         '<div class="atlas-caption">This is the inverse direction: instead of asking whether the model matches the known graph, we read the model’s own relation matrix and infer a parent for every concept. Green = the inferred edge matches the real ontology; rose = the model proposes a different parent. The real ontology is shown next to it so you can see what the model internally believes.</div>' +
         '<div class="atlas-controls"><label>confidence threshold <input id="atlas-recon-threshold" type="range" min="0" max="1" step="0.01" value="0.12"></label><span id="atlas-recon-status" class="atlas-badge">threshold 0.12</span></div>' +
@@ -8947,6 +9129,16 @@ const Atlas = (function () {
     drawReconstruction();
     const reconThreshold = id('atlas-recon-threshold');
     if (reconThreshold) reconThreshold.addEventListener('input', drawReconstruction);
+    renderProbeResults();
+    el.querySelectorAll('[data-probe-kind]').forEach(button => {
+      button.addEventListener('click', () => runProbe(button.dataset.probeKind));
+    });
+    const probeLayer = id('atlas-probe-layer');
+    if (probeLayer) probeLayer.addEventListener('change', () => {
+      state.probe = {};
+      renderProbeResults();
+      refocus('atlas-probe-layer');
+    });
     drawRelationMatrix();
     drawPrecision();
     drawMargins();
@@ -9015,6 +9207,53 @@ const Atlas = (function () {
       if (best && best.p >= threshold) inferred.push({ source: subject, target: best.target, p: best.p });
     });
     return inferred;
+  }
+
+  function renderProbeResults() {
+    const host = id('atlas-probe-result');
+    if (!host) return;
+    const kinds = [['linear', 'linear ridge'], ['mlp', 'nonlinear MLP']];
+    host.innerHTML = kinds.map(([kind, label]) => {
+      const result = state.probe[kind];
+      if (!result) {
+        return '<div class="atlas-card"><h4 class="atlas-mini-title">' + label + '</h4><div class="atlas-empty">not trained yet</div></div>';
+      }
+      if (result.error) {
+        return '<div class="atlas-card"><h4 class="atlas-mini-title">' + label + '</h4><div class="atlas-empty">' + h(result.error) + '</div></div>';
+      }
+      const acc = Number(result.accuracy || 0) * 100;
+      const base = Number(result.baseline || 0) * 100;
+      const rows = (result.classes || []).map((truth, row) => {
+        const counts = (result.confusion || [])[row] || [];
+        return '<tr><td><code>' + h(truth) + '</code></td>' +
+          counts.map((count, col) => '<td class="num ' + (row === col && count ? 'good' : '') + '">' + count + '</td>').join('') + '</tr>';
+      }).join('');
+      return '<div class="atlas-card"><h4 class="atlas-mini-title">' + label + '</h4>' +
+        '<div class="probe-score"><b>' + acc.toFixed(0) + '%</b><span>test accuracy · baseline ' + base.toFixed(0) + '%</span></div>' +
+        '<div class="probe-meta">' + h(result.layer_name || '') + ' · train ' + result.n_train + ' · test ' + result.n_test + '</div>' +
+        '<div style="overflow:auto;margin-top:8px"><table class="atlas-table"><thead><tr><th>true ↓ / pred →</th>' +
+        (result.classes || []).map(labelName => '<th>' + h(labelName) + '</th>').join('') + '</tr></thead><tbody>' + rows + '</tbody></table></div>' +
+        '<div class="atlas-caption">' + h(result.note || '') + '</div>' +
+      '</div>';
+    }).join('');
+  }
+
+  async function runProbe(kind) {
+    const layerSelect = id('atlas-probe-layer');
+    const status = id('atlas-probe-status');
+    const layer = layerSelect ? layerSelect.value : String(state.layer);
+    if (status) status.textContent = 'training ' + kind + ' probe …';
+    try {
+      const res = await fetch('/probe?kind=' + encodeURIComponent(kind) + '&layer=' + encodeURIComponent(layer), { cache: 'no-store' });
+      const data = await res.json();
+      state.probe[kind] = data;
+      renderProbeResults();
+      if (status) status.textContent = data.error ? data.error : 'trained ' + kind + ' probe';
+    } catch (err) {
+      state.probe[kind] = { error: 'probe request failed: ' + String(err) };
+      renderProbeResults();
+      if (status) status.textContent = 'probe request failed';
+    }
   }
 
   function drawReconstruction() {
@@ -11306,6 +11545,46 @@ setInterval(controlFetch, 2000);
 
 """
 
+GRID_HTML = r"""
+<div class="panel" style="margin-bottom:16px">
+  <h2>grid pushforward topology</h2>
+  <div class="grid-intro">
+    Sample a three-dimensional grid inside the residual space, push every grid point through the selected attention + MLP blocks, and inspect the resulting point cloud with Rips Betti curves, barcodes and landscapes. This tests whether the model bends a regular high-dimensional grid into consistent topological structure. The other dimensions stay at the concept mean.
+  </div>
+  <div class="grid-controls">
+    <div class="grid-field grid-field-wide">
+      <div class="grid-label">layers to push through</div>
+      <div id="grid-layers" class="grid-checks"><span class="muted">loading layers …</span></div>
+    </div>
+    <div class="grid-field">
+      <div class="grid-label">grid dimensions</div>
+      <div class="grid-dim-row">
+        <select id="grid-dim-a"></select>
+        <select id="grid-dim-b"></select>
+        <select id="grid-dim-c"></select>
+      </div>
+    </div>
+    <div class="grid-field">
+      <label class="grid-label" for="grid-resolution">resolution <span id="grid-resolution-val">4</span></label>
+      <input id="grid-resolution" type="range" min="3" max="6" value="4" step="1">
+    </div>
+    <div class="grid-field">
+      <label class="grid-label" for="grid-span">span <span id="grid-span-val">1.0×</span></label>
+      <input id="grid-span" type="range" min="0.3" max="2" value="1" step="0.1">
+    </div>
+    <div class="grid-field">
+      <label class="grid-label" for="grid-milestone">compare milestone</label>
+      <select id="grid-milestone"><option value="">live snapshot only</option></select>
+    </div>
+    <div class="grid-field grid-run-field">
+      <button id="grid-run" class="primary">Run grid topology</button>
+      <span id="grid-status" class="muted">ready</span>
+    </div>
+  </div>
+  <div id="grid-results" class="grid-results"><div class="muted">Choose layers and press Run.</div></div>
+</div>
+"""
+
 MILESTONES_HTML = r"""
 <div class="panel" style="margin-bottom:16px">
   <h2>big picture</h2>
@@ -11377,6 +11656,208 @@ MILESTONES_HTML = r"""
   <button id="milestone-evidence-close" class="ghost">Close</button>
 </div>
 
+"""
+
+GRID_JS = r"""
+const gridState = { info: null, milestones: [] };
+function gridEsc(value) {
+  return String(value == null ? '' : value).replace(/[&<>"']/g, ch => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+  }[ch]));
+}
+function gridColor(value, lo, hi) {
+  const t = hi > lo ? Math.max(0, Math.min(1, (value - lo) / (hi - lo))) : 0.5;
+  const hue = 205 - 165 * t;
+  return 'hsl(' + hue.toFixed(0) + ' 82% ' + (35 + 30 * t).toFixed(0) + '%)';
+}
+async function initGridControls() {
+  const layersHost = document.getElementById('grid-layers');
+  if (!layersHost) return;
+  try {
+    const res = await fetch('/grid_info', { cache: 'no-store' });
+    const info = await res.json();
+    if (info.error) throw new Error(info.error);
+    gridState.info = info;
+    layersHost.innerHTML = (info.layers || []).map((name, index) =>
+      '<label class="grid-check"><input type="checkbox" value="' + index + '"' + (index > 0 ? ' checked' : '') + '>' +
+      '<span>' + gridEsc(name) + '</span></label>'
+    ).join('');
+    const dims = Math.max(1, Number(info.dims || 1));
+    ['a', 'b', 'c'].forEach((suffix, slot) => {
+      const select = document.getElementById('grid-dim-' + suffix);
+      if (!select) return;
+      select.innerHTML = Array.from({ length: dims }, (_, index) =>
+        '<option value="' + index + '"' + (index === slot ? ' selected' : '') + '>dim ' + index + '</option>'
+      ).join('');
+    });
+  } catch (err) {
+    layersHost.innerHTML = '<span class="muted">grid info unavailable: ' + gridEsc(err.message) + '</span>';
+  }
+  try {
+    const res = await fetch('/milestones', { cache: 'no-store' });
+    const data = await res.json();
+    gridState.milestones = data.milestones || [];
+    const select = document.getElementById('grid-milestone');
+    if (select) {
+      select.innerHTML = '<option value="">live snapshot only</option>' +
+        gridState.milestones.map(item =>
+          '<option value="' + gridEsc(item.name) + '">' + gridEsc(item.label || item.name) + ' · step ' + item.step + '</option>'
+        ).join('');
+    }
+  } catch (err) {}
+  const resolution = document.getElementById('grid-resolution');
+  const span = document.getElementById('grid-span');
+  if (resolution) resolution.addEventListener('input', () => {
+    const out = document.getElementById('grid-resolution-val');
+    if (out) out.textContent = resolution.value;
+  });
+  if (span) span.addEventListener('input', () => {
+    const out = document.getElementById('grid-span-val');
+    if (out) out.textContent = Number(span.value).toFixed(1) + '×';
+  });
+  const run = document.getElementById('grid-run');
+  if (run) run.addEventListener('click', runGridTopology);
+}
+function gridSubset(items, index) {
+  return items.map((item, itemIndex) => ({ item, itemIndex })).filter(entry => entry.item.layers && entry.item.layers[index]);
+}
+function drawGridBarcode(canvas, intervals, title) {
+  if (!canvas) return;
+  const dpr = window.devicePixelRatio || 1;
+  const width = canvas.clientWidth || 680, height = 170;
+  canvas.width = width * dpr;
+  canvas.height = height * dpr;
+  const ctx = canvas.getContext('2d');
+  ctx.scale(dpr, dpr);
+  ctx.clearRect(0, 0, width, height);
+  ctx.fillStyle = '#0b1220';
+  ctx.fillRect(0, 0, width, height);
+  const left = 38, right = 14, top = 24, bottom = 24;
+  const plotW = Math.max(10, width - left - right), plotH = Math.max(10, height - top - bottom);
+  ctx.strokeStyle = 'rgba(148,163,184,.2)';
+  ctx.beginPath(); ctx.moveTo(left, top); ctx.lineTo(left, top + plotH); ctx.lineTo(left + plotW, top + plotH); ctx.stroke();
+  ctx.fillStyle = '#94a3b8';
+  ctx.font = '9px ui-monospace, monospace';
+  ctx.fillText(title || 'barcode', left, 13);
+  if (!intervals || !intervals.length) {
+    ctx.fillStyle = '#64748b';
+    ctx.fillText('no persistent intervals', left + 8, top + plotH / 2);
+    return;
+  }
+  let lo = Math.min.apply(null, intervals.map(item => item[0]));
+  let hi = Math.max.apply(null, intervals.map(item => item[1]));
+  if (hi - lo < 1e-9) hi = lo + 1;
+  intervals.forEach((interval, index) => {
+    const y = top + (index + 0.5) * plotH / intervals.length;
+    const x0 = left + (interval[0] - lo) / (hi - lo) * plotW;
+    const x1 = left + (interval[1] - lo) / (hi - lo) * plotW;
+    ctx.strokeStyle = index % 2 ? '#38bdf8' : '#34d399';
+    ctx.lineWidth = 2.2;
+    ctx.beginPath(); ctx.moveTo(x0, y); ctx.lineTo(Math.max(x0 + 1, x1), y); ctx.stroke();
+  });
+  ctx.fillStyle = '#64748b';
+  ctx.fillText(lo.toFixed(2), left, height - 7);
+  ctx.fillText(hi.toFixed(2), left + plotW - 28, height - 7);
+}
+function renderGridResults(items) {
+  const host = document.getElementById('grid-results');
+  if (!host) return;
+  if (!items.length) { host.innerHTML = '<div class="grid-empty">No result.</div>'; return; }
+  const maxLayers = Math.max.apply(null, items.map(item => (item.layers || []).length).concat([0]));
+  let html = '<div class="grid-compare-note">Cloud colour is the third PCA coordinate. Betti/landscape x-axis is the Rips threshold; barcodes show the sampled H1 intervals (approximate persistence, not a full boundary-matrix reduction).</div>';
+  for (let layerIndex = 0; layerIndex < maxLayers; layerIndex++) {
+    const entries = gridSubset(items, layerIndex);
+    if (!entries.length) continue;
+    html += '<div class="grid-layer-row">';
+    entries.forEach(({ item, itemIndex }) => {
+      const layer = item.layers[layerIndex];
+      const curve = layer.betti || {};
+      html += '<div class="grid-layer-card">' +
+        '<div class="grid-card-head"><div><b>' + gridEsc(item.source || 'snapshot') + '</b>' +
+        '<span>' + gridEsc(layer.layer_name || ('layer ' + layer.layer)) + '</span></div>' +
+        '<div class="grid-card-kpis"><span>max β1 <b>' + (curve.max_betti1 || 0) + '</b></span>' +
+        '<span>max β0 <b>' + (curve.max_betti0 || 0) + '</b></span>' +
+        '<span>H1 intervals <b>' + ((layer.h1_intervals || []).length) + '</b></span></div></div>' +
+        '<canvas id="grid-cloud-' + layerIndex + '-' + itemIndex + '" class="atlas-canvas" style="height:250px"></canvas>' +
+        '<div class="grid-chart-grid">' +
+          '<canvas id="grid-betti-' + layerIndex + '-' + itemIndex + '" class="atlas-canvas" style="height:180px"></canvas>' +
+          '<canvas id="grid-barcode-' + layerIndex + '-' + itemIndex + '" class="atlas-canvas" style="height:180px"></canvas>' +
+          '<canvas id="grid-landscape-' + layerIndex + '-' + itemIndex + '" class="atlas-canvas" style="height:180px"></canvas>' +
+        '</div>' +
+        '<div class="grid-caption">grid ' + (item.resolution || '?') + '³ · dims ' + (item.dims || []).join(', ') + ' · span ' + item.span + '× · ' + gridEsc(item.note || '') + '</div>' +
+      '</div>';
+    });
+    html += '</div>';
+  }
+  host.innerHTML = html;
+  items.forEach((item, itemIndex) => {
+    (item.layers || []).forEach((layer, layerIndex) => {
+      const cloud = document.getElementById('grid-cloud-' + layerIndex + '-' + itemIndex);
+      if (cloud && window.Atlas && window.Atlas.draw3D) {
+        const points = layer.points || [];
+        const zs = points.map(point => point[2] || 0);
+        const lo = Math.min.apply(null, zs.concat([0]));
+        const hi = Math.max.apply(null, zs.concat([0]));
+        window.Atlas.draw3D(cloud, { points: points.map(point => ({
+          x: point[0], y: point[1], z: point[2],
+          color: gridColor(point[2] || 0, lo, hi), r: 2.6,
+          html: '<b>grid point</b><br>PC1 ' + point[0].toFixed(2) + ' · PC2 ' + point[1].toFixed(2) + ' · PC3 ' + point[2].toFixed(2)
+        })) }, { height: 250, labels: false });
+      }
+      const curve = layer.betti || {};
+      const threshold = curve.thresholds || [];
+      const betti = document.getElementById('grid-betti-' + layerIndex + '-' + itemIndex);
+      if (betti && window.Atlas && window.Atlas.drawLineChart && threshold.length) {
+        const yMax = Math.max(1, curve.max_betti0 || 1, curve.max_betti1 || 1) * 1.15;
+        window.Atlas.drawLineChart(betti, [
+          { label: 'β0', color: '#38bdf8', width: 2, points: threshold.map((x, i) => [x, (curve.betti0 || [])[i] || 0]) },
+          { label: 'β1', color: '#fbbf24', width: 2.2, points: threshold.map((x, i) => [x, (curve.betti1 || [])[i] || 0]) }
+        ], { height: 180, xMin: threshold[0], xMax: threshold[threshold.length - 1], yMin: 0, yMax: yMax, xlabel: 'Rips threshold', ylabel: 'Betti' });
+      }
+      const bar = document.getElementById('grid-barcode-' + layerIndex + '-' + itemIndex);
+      drawGridBarcode(bar, layer.h1_intervals || [], 'H1 barcode (sampled)');
+      const land = document.getElementById('grid-landscape-' + layerIndex + '-' + itemIndex);
+      if (land && window.Atlas && window.Atlas.drawLineChart && (layer.h1_landscape || []).length) {
+        window.Atlas.drawLineChart(land, [
+          { label: 'H1 landscape', color: '#34d399', width: 2.2, points: (layer.h1_landscape_x || []).map((x, i) => [x, layer.h1_landscape[i] || 0]) }
+        ], { height: 180, xMin: (layer.h1_landscape_x || [0])[0], xMax: (layer.h1_landscape_x || [1])[1], yMin: 0, xlabel: 'threshold', ylabel: 'landscape' });
+      }
+    });
+  });
+}
+async function runGridTopology() {
+  const status = document.getElementById('grid-status');
+  const checked = Array.from(document.querySelectorAll('#grid-layers input:checked')).map(input => input.value);
+  if (!checked.length) { if (status) status.textContent = 'select at least one layer'; return; }
+  const dims = ['a', 'b', 'c'].map(suffix => {
+    const select = document.getElementById('grid-dim-' + suffix);
+    return select ? select.value : '0';
+  });
+  const resolution = (document.getElementById('grid-resolution') || {}).value || '4';
+  const span = (document.getElementById('grid-span') || {}).value || '1';
+  const milestone = (document.getElementById('grid-milestone') || {}).value || '';
+  const query = 'layers=' + encodeURIComponent(checked.join(',')) +
+    '&dims=' + encodeURIComponent(dims.join(',')) +
+    '&resolution=' + encodeURIComponent(resolution) +
+    '&span=' + encodeURIComponent(span);
+  if (status) status.textContent = 'pushing grid through the model …';
+  try {
+    const tasks = [fetch('/grid_topology?' + query, { cache: 'no-store' }).then(response => response.json())];
+    if (milestone) {
+      tasks.push(fetch('/grid_topology?' + query + '&milestone=' + encodeURIComponent(milestone), { cache: 'no-store' }).then(response => response.json()));
+    }
+    const items = await Promise.all(tasks);
+    const failed = items.find(item => item.error);
+    if (failed) throw new Error(failed.error);
+    renderGridResults(items);
+    if (status) status.textContent = 'done · ' + new Date().toLocaleTimeString();
+  } catch (err) {
+    if (status) status.textContent = 'grid topology failed: ' + err.message;
+    const host = document.getElementById('grid-results');
+    if (host) host.innerHTML = '<div class="grid-empty">' + gridEsc(err.message) + '</div>';
+  }
+}
+initGridControls();
 """
 
 MILESTONES_JS = r"""
@@ -11877,7 +12358,7 @@ def _web_page(sections: Dict[str, str], live: bool, static: bool = False, atlas_
     data_group = tab("semantic", "Semantic") + tab("examples", "Examples") + tab("saved", "Saved")
     interpret_group = tab("atlas", "Latent Atlas")
     if not static:
-        interpret_group += tab("milestones", "Milestones")
+        interpret_group += tab("grid", "Grid topology") + tab("milestones", "Milestones")
 
     nav = (
         '<nav class="nav">'
@@ -11973,6 +12454,7 @@ def _web_page(sections: Dict[str, str], live: bool, static: bool = False, atlas_
         '<div class="page-head"><h1>Latent Atlas</h1><p>How the generated ontology is written into the residual stream — measured, drawn, and downloadable.</p></div>'
         + ATLAS_HTML +
         '</section>'
+        + ('' if static else f'<section class="tab-pane" id="pane-grid"><div class="page-head"><h1>Grid topology</h1><p>Push a regular residual grid through selected blocks and inspect the topology that comes out.</p></div>{GRID_HTML}</section>')
         + ('' if static else f'<section class="tab-pane" id="pane-playground"><div class="page-head"><h1>Playground</h1><p>Try your own prompt against the live model snapshot.</p></div>{PLAYGROUND_HTML}</section>')
         + '</main>'
     )
@@ -11987,6 +12469,7 @@ def _web_page(sections: Dict[str, str], live: bool, static: bool = False, atlas_
     if not static:
         scripts += f"<script>{PLAYGROUND_JS}</script>"
         scripts += f"<script>{CONTROL_JS}</script>"
+        scripts += f"<script>{GRID_JS}</script>"
         scripts += f"<script>{MILESTONES_JS}</script>"
     return (
         "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
@@ -12478,6 +12961,41 @@ class LiveWebDashboard:
             self._atlas_step = step
         return atlas
 
+    def grid_info(self) -> Dict[str, Any]:
+        labels = _atlas_layer_labels(self.model_config)
+        return {
+            "layers": labels,
+            "n_layer": self.model_config.n_layer,
+            "dims": self.model_config.n_embd,
+            "default_dims": [0, 1, 2],
+        }
+
+    def grid_topology(
+        self,
+        layers: Sequence[int],
+        dims: Sequence[int],
+        resolution: int = 4,
+        span: float = 1.0,
+        milestone: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        if milestone:
+            item = load_milestone(self.run_dir, milestone)
+            if item is None:
+                return {"error": "milestone not found"}
+            params, config = _load_milestone_payload(item)
+            atlas = item.get("atlas") or {}
+            label = milestone
+        else:
+            with self._lock:
+                params = {key: value.copy() for key, value in self.params_snapshot.items()}
+                config = self.model_config
+            atlas = self.atlas()
+            label = "live"
+        result = _grid_topology_data(params, config, atlas, layers, dims, resolution, span)
+        if "error" not in result:
+            result["source"] = label
+        return result
+
     def probe(
         self,
         kind: str = "linear",
@@ -12664,6 +13182,37 @@ class LiveWebDashboard:
                         )
                     except Exception as exc:
                         result = {"error": f"milestone prediction failed: {exc}"}
+                    body = json.dumps(result, ensure_ascii=True)
+                    ctype = "application/json"
+                elif parsed.path == "/grid_info":
+                    try:
+                        result = dashboard.grid_info()
+                    except Exception as exc:
+                        result = {"error": f"grid info failed: {exc}"}
+                    body = json.dumps(result, ensure_ascii=True)
+                    ctype = "application/json"
+                elif parsed.path == "/grid_topology":
+                    query = parse_qs(parsed.query)
+                    def int_list(raw, default):
+                        try:
+                            return [int(part) for part in str(raw).split(",") if part.strip() != ""]
+                        except ValueError:
+                            return list(default)
+                    layers = int_list(query.get("layers", ["1"])[0], [1])
+                    dims = int_list(query.get("dims", ["0,1,2"])[0], [0, 1, 2])
+                    try:
+                        resolution = int(query.get("resolution", ["4"])[0])
+                    except ValueError:
+                        resolution = 4
+                    try:
+                        span = float(query.get("span", ["1.0"])[0])
+                    except ValueError:
+                        span = 1.0
+                    milestone = query.get("milestone", [""])[0] or None
+                    try:
+                        result = dashboard.grid_topology(layers, dims, resolution, span, milestone)
+                    except Exception as exc:
+                        result = {"error": f"grid topology failed: {exc}"}
                     body = json.dumps(result, ensure_ascii=True)
                     ctype = "application/json"
                 elif parsed.path == "/probe":

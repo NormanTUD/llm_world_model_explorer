@@ -5,78 +5,78 @@ with the opencode todo list.
 
 ## 1. Plot interaction
 
-- [ ] Loss / LR / semantic / big-picture plots support mouse hover.
-- [ ] Hover shows exact step, metric value and the milestone label at that step.
-- [ ] Wheel / drag zoom and pan, with a visible reset button and keyboard reset.
-- [ ] Milestones render as labelled markers (not anonymous diamonds).
-- [ ] Semantic-accuracy plot gets the same hover/zoom/milestone behaviour.
-- [ ] Big-picture plot shows all saved milestones with labels and hover details.
+- [x] Loss / LR / semantic / big-picture plots support mouse hover.
+- [x] Hover shows exact step, metric value and the milestone label at that step.
+- [x] Wheel / drag zoom and pan, with a visible reset button and keyboard reset.
+- [x] Milestones render as labelled markers (not anonymous diamonds).
+- [x] Semantic-accuracy plot gets the same hover/zoom/milestone behaviour.
+- [x] Big-picture plot shows all saved milestones with labels and hover details.
 
 ## 2. Training health
 
-- [ ] Detect loss stagnation from recent train/val history.
-- [ ] Report patience, slope, noise and best step.
-- [ ] Suggest concrete actions: LR, batch size, data/curriculum, model width/depth,
+- [x] Detect loss stagnation from recent train/val history.
+- [x] Report patience, slope, noise and best step.
+- [x] Suggest concrete actions: LR, batch size, data/curriculum, model width/depth,
       regularisation, restart from best, more steps.
-- [ ] Show the diagnosis in the dashboard and terminal summary.
+- [x] Show the diagnosis in the dashboard and terminal summary.
 
 ## 3. Model summary
 
-- [ ] Replace the preformatted model block with a real HTML table.
-- [ ] Nested module rows with visual indentation and connector lines.
-- [ ] Show shape, parameter count, activation and notes per submodule.
-- [ ] Keep the copy-friendly plain-text/JSON fallback in Config/raw data.
+- [x] Replace the preformatted model block with a real HTML table.
+- [x] Nested module rows with visual indentation and connector lines.
+- [x] Show shape, parameter count, activation and notes per submodule.
+- [x] Keep the copy-friendly plain-text/JSON fallback in Config/raw data.
 
 ## 4. Playground + logit lens
 
-- [ ] Playground shows several candidate continuation paths visually.
-- [ ] Each branch shows probability, next tokens and a readable path.
-- [ ] Logit lens uses a perceptually meaningful colour scale for probability,
+- [x] Playground shows several candidate continuation paths visually.
+- [x] Each branch shows probability, next tokens and a readable path.
+- [x] Logit lens uses a perceptually meaningful colour scale for probability,
       not white/grey on blue.
-- [ ] Add a legend explaining the colour scale and why it is used.
+- [x] Add a legend explaining the colour scale and why it is used.
 
 ## 5. Semantic correctness
 
-- [ ] Resolve `it` / `they` inside multi-clause sentences from the premise.
-- [ ] Handle `X is Y so it is Z` as premise + conclusion.
-- [ ] Mark each clause separately: premise false, conclusion valid/invalid.
-- [ ] Do not report the conclusion as “no matching fact” when it is entailed.
-- [ ] Add regression sentence `a whale is a mammal so it is an animal.` and
+- [x] Resolve `it` / `they` inside multi-clause sentences from the premise.
+- [x] Handle `X is Y so it is Z` as premise + conclusion.
+- [x] Mark each clause separately: premise false, conclusion valid/invalid.
+- [x] Do not report the conclusion as “no matching fact” when it is entailed.
+- [x] Add regression sentence `a whale is a mammal so it is an animal.` and
       variants to the quality tests.
 
 ## 6. Ontology generator
 
-- [ ] Remove `it` / pronoun templates.
-- [ ] Generate only graph-derived true statements.
-- [ ] Optionally join compatible statements with `and`; never change truth.
-- [ ] Validate every generated sentence against the graph before writing.
-- [ ] Keep deterministic, reproducible output and report rejected sentences.
+- [x] Remove `it` / pronoun templates.
+- [x] Generate only graph-derived true statements.
+- [x] Optionally join compatible statements with `and`; never change truth.
+- [x] Validate every generated sentence against the graph before writing.
+- [x] Keep deterministic, reproducible output and report rejected sentences.
 
 ## 7. Keyboard / focus UX
 
-- [ ] After changing a stream/block select, keep the control focused.
-- [ ] Arrow keys continue navigation on the same control.
-- [ ] Audit all selects/inputs for focus loss caused by re-rendering.
-- [ ] Add visible focus rings and keyboard hints.
+- [x] After changing a stream/block select, keep the control focused.
+- [x] Arrow keys continue navigation on the same control.
+- [x] Audit all selects/inputs for focus loss caused by re-rendering.
+- [x] Add visible focus rings and keyboard hints.
 
 ## 8. Latent Atlas visualizations
 
-- [ ] PCA token-direction view with arrows and labels.
-- [ ] Nearest-token neighbourhood panels.
-- [ ] Optional Voronoi map of the selected 2-D projection.
-- [ ] Explain the arrows: ontology → internals graphs.
-- [ ] Add linear and nonlinear probe training (ontology known).
-- [ ] Reconstruct ontology from the internal world model only.
-- [ ] Show reconstructed vs real ontology side by side.
+- [x] PCA token-direction view with arrows and labels.
+- [x] Nearest-token neighbourhood panels.
+- [x] Optional Voronoi map of the selected 2-D projection.
+- [x] Explain the arrows: ontology → internals graphs.
+- [x] Add linear and nonlinear probe training (ontology known).
+- [x] Reconstruct ontology from the internal world model only.
+- [x] Show reconstructed vs real ontology side by side.
 
 ## 9. New grid-topology tab
 
-- [ ] Layer checkboxes.
-- [ ] Sample high-dimensional grids over selected dimensions.
-- [ ] Push samples through attention + FFN for selected layers.
-- [ ] Compute TDA (Betti, barcodes, landscapes, persistence summaries).
-- [ ] Compare the same construction between milestones.
-- [ ] Add explanations and hover details.
+- [x] Layer checkboxes.
+- [x] Sample high-dimensional grids over selected dimensions.
+- [x] Push samples through attention + FFN for selected layers.
+- [x] Compute TDA (Betti, barcodes, landscapes, persistence summaries).
+- [x] Compare the same construction between milestones.
+- [x] Add explanations and hover details.
 
 ## Acceptance
 
@@ -86,3 +86,16 @@ with the opencode todo list.
 - Plot hover, zoom, milestone markers tested with Playwright.
 - Semantic regression tests pass for pronoun/chain cases.
 - Generator validation rejects any sentence not entailed by the ontology graph.
+
+
+## Verification log
+
+- `python3 -m py_compile worldllm.py atlas_analysis.py generate_ontology_50.py`
+- `bash -n start_test_run enable_gpu.sh`
+- Generated `/tmp/ontology_world_50.txt`: 499,992 bytes, 11,515 sentences,
+  0 pronoun/`so` tokens, 0 false sentences when re-checked against the sidecar.
+- Playwright: model tree table renders, 3 interactive plot wrappers, wheel zoom
+  changes the SVG viewBox, probe returns linear/nonlinear results, token-PCA
+  neighbours render, Voronoi toggle works, grid tab runs, playground shows the
+  branch tree, focus stays on `atlas-world-layer` after arrow-key changes.
+- `worldllm.py test --quality-count 12` still runs end-to-end.

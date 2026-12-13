@@ -92,10 +92,10 @@ Open the URL in your browser. The page updates live via `fetch` every second —
 
 The interface uses a persistent left sidebar with a mini loss plot and grouped navigation, plus a sticky top bar with the run status, live metric chips and an **Update now** button. The button regenerates examples and semantic checks immediately from the current model snapshot, without waiting for the next sample interval.
 
-- **Overview:** content-quality/health banner, semantic-accuracy ring, training trend, best value/step and all metric cards,
-- **Playground:** a two-column prompt/prediction layout. Type your own prompt or use a quick prompt, choose temperature and max words, see live predictions from the current model snapshot — auto-refreshed every 3 seconds — and **save named results**, which persist in `runs/run_XXX/saved_predictions.jsonl`,
-- **Model:** full `model.summary()` table, architecture tree and structured layer table,
-- **Plots:** large loss plot with **milestone diamonds and dashed step markers**, a companion milestone list, learning-rate plot and **semantic-accuracy-over-time plot**,
+- **Overview:** content-quality/health banner, a loss-stagnation diagnosis with concrete next actions (LR, regularisation, best checkpoint, data/curriculum, capacity), semantic-accuracy ring, training trend, best value/step and all metric cards,
+- **Playground:** a two-column prompt/prediction layout. Type your own prompt or use a quick prompt, choose temperature and max words, see live predictions from the current model snapshot — auto-refreshed every 3 seconds — plus a **top-5 visual branching tree** with conditional probabilities, and **save named results**, which persist in `runs/run_XXX/saved_predictions.jsonl`,
+- **Model:** nested HTML module table (real submodule indentation, connector lines, parameter counts and share bars) plus the compact summary table and a short reading guide,
+- **Plots:** hoverable, wheel-zoomable, drag-pannable loss, learning-rate, semantic-accuracy and big-picture plots. Milestones are labelled diamonds with hover labels; hover any data point for its exact step/value. Double-click or press **R** to reset the zoom,
 - **Config:** complete model and training configuration,
 - **Semantic:** complete per-test correctness table with the step of the last check,
 - **Examples:** 30 varied live inference examples by default with ontology checks, clause breakdowns, the step at which they were generated, and the **top-5 next-word branches** with probabilities (refreshed every 50 steps by default, or immediately via **Update now**),
@@ -139,6 +139,9 @@ scientific instrument for the internals of the current model snapshot:
   shows the selected stream in a badge everywhere.
 - **World-model lab** — internal k-nearest-neighbour graph overlaid on the
   ontology, a counterfactual relation matrix `p(target | “subject is a/an”)`,
+  a **model-only ontology reconstruction** next to the real graph (green =
+  inferred edge matches, rose = different parent), a **linear vs nonlinear
+  parent-probe lab**,
   precision@k of internal neighbours against graph distance, graph margins
   (edge vs sibling vs unrelated), causal layer/head ablation for a target
   prediction, effective rank and TwoNN intrinsic dimension per stream,
@@ -151,7 +154,7 @@ scientific instrument for the internals of the current model snapshot:
   (projecting a concept out of the residual stream at every layer); a
   single-linkage dendrogram of the internal concept hierarchy; and a
   decodability-vs-causality scatter.
-- **Arrows: ontology → internals** — five explicit correspondence views:
+- **Arrows: ontology → internals** — a “how to read the five arrows” guide plus five explicit correspondence views:
   a bipartite map with one arrow per real object into its internal state (hover
   reveals nearest internal neighbour and preservation), soft-flow ribbons to
   internal clusters with a cluster-count control, an is-a operator quiver
@@ -159,7 +162,7 @@ scientific instrument for the internals of the current model snapshot:
   layer-by-layer fan for one selected object (including child→parent arrows and
   a parent-cosine curve), and a radial token→concept attribution view with top
   contributors from attention rollout.
-- **Geometry of meaning** — the ontology graph (explicitly layer-free), mean
+- **Token directions** — PCA of learned token embeddings with direction arrows, nearest-token table and optional **Voronoi map** of the projection, plus the ontology graph (explicitly layer-free), mean
   concept vectors in global PCA 2D/3D, is-a edges, and dashed residuals of the
   linear fit `h(parent) ≈ h(child) + d`. **The situs graph is clickable:** click
   any concept to focus it across the Atlas and open the **Network Localization**
@@ -193,6 +196,8 @@ scientific instrument for the internals of the current model snapshot:
   affinity and process memory, and inspect current CPU/RSS/GPU availability.
   “Update now” also writes `dashboard_state.json` and a full
   `latest_snapshot.json` (atlas + parameter/activation/TDA stats) to the run.
+
+The **Grid topology** tab (sidebar *Interpret*) samples a 3-D residual grid, pushes it through selected attention + MLP blocks, and shows the resulting 3-D cloud, Rips β0/β1 curves, approximate H1 barcodes and persistence landscapes. Choose layer checkboxes, grid dimensions, resolution and span; pick a stored milestone to compare live vs milestone side by side.
 
 Every method card states its idea and shows a KaTeX-rendered formula.
 Right-click a formula to see and copy the exact raw LaTeX. If KaTeX cannot be
@@ -309,7 +314,7 @@ It contains the same hierarchy (organism, animal, mammal, bird, fish, reptile, p
 
 ### 50-word ontology
 
-A full 3 MB world built from only **50 distinct words**:
+A 500 KB world built from only **about 50 distinct words**:
 
 ```bash
 python3 generate_ontology_50.py
@@ -317,10 +322,12 @@ python3 generate_ontology_50.py
 
 This writes:
 
-- `ontology_world_50.txt` — about 3 MB, **50 unique words**, many more combined sentences
+- `ontology_world_50.txt` — 500 KB by default, **about 50 unique words**, many true combined sentences
 - `ontology_world_50.ontology.json` — matching graph for the semantic checker
 
 The vocabulary is deliberately tiny: `dog`, `cat`, `horse`, `cow`, `human`, `man`, `woman`, `animal`, `mammal`, `bird`, `fish`, `plant`, `body`, parts, `rock`, `water`, `air`, `fire`, `sun`, `moon`, `star`, `earth`, `meat`, and the small logical/action words.
+
+**Generator guarantees:** every generated sentence is derived from the graph and validated clause by clause before it is written. There are **no pronouns** (`it`, `they`), no `so` chains and no invented relations. True clauses may be joined with `and`; joining is the only sentence-level operation. The generator refuses to write a sentence if any `and`-clause is not in the registered true-clause set, and it prints the number of rejected candidates. This keeps the text true, graph-derived and independently checkable.
 
 ```bash
 python3 worldllm.py train --run tiny --data ontology_world_50.txt --epochs 5 --layers 2 --heads 2 --dims 64 --mlp-mult 4 --block-size 64 --batch-size 16
@@ -351,7 +358,7 @@ python3 generate_ontology_50.py --target-bytes 500000 --out ontology_world_50_ha
 
 The trainer checks generated content against the ontology that produced the data. The 100-sentence content-quality suite covers ten categories: `is_a`, `not_a`, `not_every`, `can_verb`, `can_see`, `can_not`, `has`, `property`, transitive `chain` and `conditional`. For each test prompt it reports the category, top-1 prediction, **top-5 candidate paths**, the rule that decides correctness, and correct/wrong. The dashboard shows top-1 and top-5 accuracy per category plus the full table; the live inference examples also carry a `check` column and the top-5 next-word branches.
 
-Longer predictions are split into clauses. Each clause is tagged `[true]` or `[false]`, and the whole sentence gets an overall `correct` or `wrong`. A sentence counts as correct only if **all clauses are true and it ends with a dot**. Pronouns such as `it` are resolved to the previous subject, so chains like `a whale is a mammal so it is an animal` can be checked clause by clause.
+Longer predictions are split into clauses. Each clause is tagged `[true]`, `[false]` or `[unknown]`, and the whole sentence gets an overall verdict. A sentence counts as correct only if **all clauses are true and it ends with a dot**. `so`/`therefore` chains such as `a whale is a mammal so it is an animal` are evaluated as **premise + pronoun conclusion**: if the premise is unknown, the conclusion is still labelled as valid/conditional instead of falsely being called “no matching fact”.
 
 **The model never sees the ontology graph.** It is trained only on the text file. The `.ontology.json` sidecar is used after generation, only by the checker, to judge whether a prediction is valid.
 

@@ -369,6 +369,33 @@ drove each change, not just the feature.
 - The metric table now renders the report's formatted deltas (percentages,
   points, LR, loss, β1, effective rank) with green/rose tone badges.
 
+## Stage 13 — interactive plots and training health
+
+- Loss/LR/semantic/big-picture plots have hover hit points, labelled milestone
+  diamonds, wheel zoom, drag pan, double-click/R reset.
+- Overview adds a loss-stagnation diagnosis with a recent-window slope, best
+  step distance, and concrete actions (best checkpoint, regularisation, LR
+  phase, capacity, batch, data/curriculum).
+- Model summary is now a nested HTML module table with visual indentation,
+  parameter counts and share bars instead of a preformatted tree.
+
+## Stage 14 — model-side reconstruction and grid topology
+
+- Objects tab: token-embedding PCA with direction arrows, nearest-token table,
+  optional Voronoi map.
+- World tab: model-only ontology reconstruction from the relation matrix next
+  to the real graph; linear ridge and nonlinear MLP parent-probe lab.
+- Arrows tab: explicit “how to read” guide.
+- New Grid topology tab: 3-D residual grid, cumulative block pushforward,
+  Rips β0/β1, approximate H1 barcodes, persistence landscapes, milestone
+  comparison.
+- Playground: top-5 visual branch tree; logit lens uses a dark-blue→gold
+  probability scale with contrast-aware text.
+- Semantic checker: premise/conclusion chain handling, pronoun resolution,
+  unknown-concept state, negated conclusions.
+- Ontology generator: no pronouns/`so`, clause-registered truth validation,
+  optional `and` joining only.
+
 ## Open questions / risks
 
 - Tiny model may not encode much; be honest and show random-model baseline.
