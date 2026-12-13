@@ -322,6 +322,28 @@ drove each change, not just the feature.
   `GPU NOT ACTIVE` warning, and `--require-gpu` (auto-added by
   `start_test_run` when nvidia-smi exists).
 
+## Stage 9 — extended checks and test tooling
+
+- Content-quality suite expanded to ten categories: is-a, not-a, not-every,
+  can, can-see, can-not, has, property, chain/transitivity and conditional.
+- Results now carry a category. The Semantic tab renders per-category accuracy
+  bars and a category column in the full table. Terminal tables include the
+  category too.
+- New `worldllm.py test --run ... --checkpoint best` command prints overall
+  accuracy, per-category accuracy and the first failing checks.
+- Fixed correctness counting for examples and 5-tuples results.
+
+## Stage 10 — multiple candidate paths
+
+- Semantic checks now evaluate the model's **top-5 word candidates** per prompt,
+  not only the greedy argmax. Results carry per-candidate token/probability/
+  correctness plus a top5-any-correct flag.
+- Dashboard category cards show both top-1 and top-5 accuracy; the semantic
+  table has a top-5 path column with green/rose candidate badges.
+- Live examples also include the top-5 next-word branches with probabilities.
+- Terminal test/sample tables and the `test` command show the top-5 column and
+  overall top1/top5 scores.
+
 ## Open questions / risks
 
 - Tiny model may not encode much; be honest and show random-model baseline.

@@ -98,7 +98,7 @@ The interface uses a persistent left sidebar with a mini loss plot and grouped n
 - **Plots:** large loss plot with **milestone diamonds and dashed step markers**, a companion milestone list, learning-rate plot and **semantic-accuracy-over-time plot**,
 - **Config:** complete model and training configuration,
 - **Semantic:** complete per-test correctness table with the step of the last check,
-- **Examples:** 30 varied live inference examples by default with ontology checks, clause breakdowns and the step at which they were generated (refreshed every 50 steps by default, or immediately via **Update now**),
+- **Examples:** 30 varied live inference examples by default with ontology checks, clause breakdowns, the step at which they were generated, and the **top-5 next-word branches** with probabilities (refreshed every 50 steps by default, or immediately via **Update now**),
 - **Content quality:** a separate 100-sentence suite by default (`--quality-count 100`) built from the ontology (is-a, not-a, not-every, can, can-see) drives the semantic-accuracy ring and the quality milestones,
 - **Schedule / ETA:** overall ETA, next epoch ETA, next content-quality-check ETA and next eval ETA, each with a progress bar and paused/finished state,
 - **Saved:** all named predictions you saved from the Playground (also included in the static report).
@@ -346,7 +346,7 @@ python3 generate_ontology_50.py --target-bytes 500000 --out ontology_world_50_ha
 
 ## Semantic correctness check
 
-The trainer checks generated content against the ontology that produced the data. For each test prompt it reports the prediction, the rule that decides correctness, and correct/wrong. The dashboard shows a summary and the first rows live; the full table is printed at the end. The live inference examples also carry a `check` column with `correct` or `wrong`.
+The trainer checks generated content against the ontology that produced the data. The 100-sentence content-quality suite covers ten categories: `is_a`, `not_a`, `not_every`, `can_verb`, `can_see`, `can_not`, `has`, `property`, transitive `chain` and `conditional`. For each test prompt it reports the category, top-1 prediction, **top-5 candidate paths**, the rule that decides correctness, and correct/wrong. The dashboard shows top-1 and top-5 accuracy per category plus the full table; the live inference examples also carry a `check` column and the top-5 next-word branches.
 
 Longer predictions are split into clauses. Each clause is tagged `[true]` or `[false]`, and the whole sentence gets an overall `correct` or `wrong`. A sentence counts as correct only if **all clauses are true and it ends with a dot**. Pronouns such as `it` are resolved to the previous subject, so chains like `a whale is a mammal so it is an animal` can be checked clause by clause.
 
@@ -362,7 +362,15 @@ Examples of the rule logic:
   the subject, so “not every mammal is a nose” is true. `not every X is Y` is
   false only when Y is X or an ancestor of X (e.g. `not every dog is an animal`).
 
-Run the check on a saved model at any time:
+Run the full content-quality suite on a saved model at any time:
+
+```bash
+python3 worldllm.py test --run 001 --checkpoint best
+```
+
+The command prints overall top-1/top-5 accuracy, accuracy per category and the first failing checks. The top-5 column shows every candidate with ✓/✗.
+
+Run the ontology check on a saved model at any time:
 
 ```bash
 python3 worldllm.py check --run 001 --checkpoint best

@@ -1534,7 +1534,7 @@ class Dashboard:
         self.semantic_results = results
         self.semantic_accuracy = accuracy
         self.semantic_step = self.step
-        correct = sum(1 for *_, ok in results if ok)
+        correct = sum(1 for item in results if len(item) > 3 and item[3])
         total = len(results)
         entry = (self.step, accuracy, correct, total)
         if self.semantic_hist and self.semantic_hist[-1][0] == self.step:
@@ -1594,7 +1594,7 @@ class Dashboard:
                 title="semantic check",
                 border_style="magenta",
             )
-        correct_count = sum(1 for *_, ok in self.semantic_results if ok)
+        correct_count = sum(1 for item in self.semantic_results if len(item) > 3 and item[3])
         total = len(self.semantic_results)
         accuracy = self.semantic_accuracy or 0.0
         table = Table(
@@ -1603,13 +1603,17 @@ class Dashboard:
             expand=True,
         )
         table.add_column("#", justify="right", style="dim", width=3)
+        table.add_column("category", style="magenta", width=13)
         table.add_column("prompt", style="cyan", ratio=2)
         table.add_column("prediction", style="green", ratio=1)
         table.add_column("rule", style="white", ratio=2)
         table.add_column("result", justify="center", width=9)
-        for i, (prompt, prediction, rule, ok) in enumerate(self.semantic_results[:limit], 1):
+        for i, item in enumerate(self.semantic_results[:limit], 1):
+            prompt, prediction, rule, ok = item[:4]
+            category = item[4] if len(item) > 4 else "-"
             table.add_row(
                 str(i),
+                Text(category),
                 Text(prompt),
                 Text(prediction or "-"),
                 Text(rule),
@@ -1703,7 +1707,7 @@ class Dashboard:
             else 0.0
         )
         if self.semantic_results:
-            correct = sum(1 for *_, ok in self.semantic_results if ok)
+            correct = sum(1 for item in self.semantic_results if len(item) > 3 and item[3])
             total_checks = len(self.semantic_results)
             acc = self.semantic_accuracy or 0.0
             semantic = f"{correct}/{total_checks} ({acc * 100:.1f}%)"
@@ -1778,27 +1782,33 @@ class Dashboard:
         table.add_column("continuation", style="green", ratio=3)
         table.add_column("words", justify="right", style="yellow", width=7)
         table.add_column("check", justify="center", width=9)
+        table.add_column("top 5", style="white", ratio=2)
         table.add_column("rule", style="white", ratio=2)
         if not self.examples:
-            table.add_row("", Text("waiting for the first sample ...", style="dim"), "", "", "", "")
+            table.add_row("", Text("waiting for the first sample ...", style="dim"), "", "", "", "", "")
         else:
-            for i, (prompt, continuation, words, correct, rule) in enumerate(
-                self.examples[:limit], 1
-            ):
+            for i, item in enumerate(self.examples[:limit], 1):
+                prompt, continuation, words, correct, rule = item[:5]
+                branches = item[5] if len(item) > 5 else []
                 status = Text("correct", style="green") if correct else Text("wrong", style="red")
+                alt_text = " ".join(
+                    f"{alt.get('token', '?')}({float(alt.get('p', 0)) * 100:.0f}%)"
+                    for alt in branches[:5]
+                ) or "-"
                 table.add_row(
                     str(i),
                     Text(prompt),
                     Text(continuation),
                     str(words),
                     status,
+                    Text(alt_text),
                     Text(rule or "-"),
                 )
             if len(self.examples) > limit:
                 table.add_row(
                     "",
                     Text(f"{len(self.examples) - limit} more examples in the final table", style="dim"),
-                    "", "", "", "",
+                    "", "", "", "", "",
                 )
         return Panel(table, border_style="green")
 
@@ -2184,8 +2194,9 @@ def generate_examples(
     top_k: int,
     seed: int,
     context: Optional[SemanticContext] = None,
-) -> List[Tuple[str, str, int, bool, str]]:
-    results: List[Tuple[str, str, int, bool, str]] = []
+    branch_k: int = 5,
+) -> List[Tuple[str, str, int, bool, str, List[Dict[str, Any]]]]:
+    results: List[Tuple[str, str, int, bool, str, List[Dict[str, Any]]]] = []
     for i, prompt in enumerate(prompts):
         rng = np.random.default_rng(seed + i * 17)
         continuation, words = generate_for_prompt(
@@ -2202,7 +2213,12 @@ def generate_examples(
             correct, rule = evaluate_live_example(prompt, continuation, context)
         else:
             correct, rule = False, "no ontology context"
-        results.append((prompt, continuation, words, bool(correct), rule))
+        branches = []
+        if tokenizer.mode != "chars":
+            branches = predict_top_words(
+                params, model_config, tokenizer, prompt, k=max(1, branch_k)
+            )
+        results.append((prompt, continuation, words, bool(correct), rule, branches))
     return results
 
 
@@ -2216,15 +2232,23 @@ def print_sample_table(
     table.add_column("continuation", style="green", ratio=3)
     table.add_column("words", justify="right", style="yellow", width=7)
     table.add_column("check", justify="center", width=9)
+    table.add_column("top 5", style="white", ratio=2)
     table.add_column("rule", style="white", ratio=2)
-    for i, (prompt, continuation, words, correct, rule) in enumerate(examples, 1):
+    for i, item in enumerate(examples, 1):
+        prompt, continuation, words, correct, rule = item[:5]
+        branches = item[5] if len(item) > 5 else []
         status = Text("correct", style="green") if correct else Text("wrong", style="red")
+        alt_text = " ".join(
+            f"{alt.get('token', '?')}({float(alt.get('p', 0)) * 100:.0f}%)"
+            for alt in branches[:5]
+        ) or "-"
         table.add_row(
             str(i),
             Text(prompt),
             Text(continuation),
             str(words),
             status,
+            Text(alt_text),
             Text(rule or "-"),
         )
     console.print(table)
@@ -2506,15 +2530,34 @@ def evaluate_semantic(
         if valid:
             rule += f" (e.g. {examples(sorted(valid))})"
         return prediction in valid, rule
+    if test_type == "has":
+        valid = {obj for (subj, obj) in context.has_facts if subj == subject}
+        rule = f"part of {subject}"
+        if valid:
+            rule += f" (e.g. {examples(sorted(valid))})"
+        return prediction in valid, rule
+    if test_type == "property":
+        valid = {adj for (subj, adj) in context.property_facts if subj == subject}
+        rule = f"property of {subject}"
+        if valid:
+            rule += f" (e.g. {examples(sorted(valid))})"
+        return prediction in valid, rule
+    if test_type == "can_not_verb":
+        valid = context.cannot_verbs.get(subject, set())
+        rule = f"cannot verb for {subject}"
+        if valid:
+            rule += f" (e.g. {examples(sorted(valid))})"
+        return prediction in valid, rule
     return False, "no matching test"
 
 
-def predict_next_word(
+def predict_top_words(
     params: Dict[str, np.ndarray],
     model_config: ModelConfig,
     tokenizer: WordTokenizer,
     prompt: str,
-) -> str:
+    k: int = 5,
+) -> List[Dict[str, Any]]:
     text = prompt
     if tokenizer.mode != "word" and text and not text.endswith(" "):
         text += " "
@@ -2528,10 +2571,39 @@ def predict_next_word(
     for token_id, token in tokenizer.itos.items():
         if token in DETERMINERS or not re.fullmatch(r"[a-z]+", token):
             logits[token_id] = -np.inf
-    best = int(np.argmax(logits))
-    if not np.isfinite(logits[best]):
-        return ""
-    return tokenizer.itos[best]
+    finite = np.isfinite(logits)
+    if not finite.any():
+        return []
+    shifted = logits - np.max(logits[finite])
+    exp_scores = np.where(finite, np.exp(shifted), 0.0)
+    total = exp_scores.sum()
+    if total <= 0:
+        return []
+    probs = exp_scores / total
+    order = np.argsort(np.where(finite, probs, -np.inf))[::-1]
+    out = []
+    for token_id in order:
+        if not np.isfinite(logits[token_id]):
+            break
+        out.append(
+            {
+                "token": tokenizer.itos.get(int(token_id), ""),
+                "p": float(probs[token_id]),
+            }
+        )
+        if len(out) >= k:
+            break
+    return out
+
+
+def predict_next_word(
+    params: Dict[str, np.ndarray],
+    model_config: ModelConfig,
+    tokenizer: WordTokenizer,
+    prompt: str,
+) -> str:
+    top = predict_top_words(params, model_config, tokenizer, prompt, k=1)
+    return top[0]["token"] if top else ""
 
 
 CLAUSE_CONNECTOR_RE = re.compile(
@@ -2797,31 +2869,79 @@ def _quality_np_word(word: str) -> str:
 
 
 def build_quality_tests(context: SemanticContext, limit: int = 100):
-    """Build a balanced 100-sentence content-quality suite from the ontology."""
+    """Build a balanced content-quality suite from the ontology and text facts."""
     if context is None or context.ontology is None:
         return list(SEMANTIC_TESTS)
     ontology = context.ontology
     nodes = list(ontology.nodes)
-    buckets = {"is_a": [], "not_a": [], "not_every": [], "can_verb": [], "can_see": []}
+    buckets: Dict[str, List[Tuple[str, str, Optional[str], str]]] = {
+        "is_a": [],
+        "not_a": [],
+        "not_every": [],
+        "can_verb": [],
+        "can_see": [],
+        "can_not": [],
+        "has": [],
+        "property": [],
+        "chain": [],
+        "conditional": [],
+    }
     seen = set()
 
-    def add(bucket: str, prompt: str, subject: str) -> None:
+    def add(category: str, prompt: str, test_type: str, subject: Optional[str]) -> None:
         if prompt in seen:
             return
         seen.add(prompt)
-        buckets[bucket].append((prompt, bucket, subject))
+        buckets[category].append((prompt, test_type, subject, category))
 
     for node in nodes:
         parent = ontology.nodes[node].get("parent")
         if parent:
             article = "an" if parent[:1] in "aeiou" else "a"
-            add("is_a", f"{_quality_np_word(node)} is {article}", node)
-        add("not_a", f"{_quality_np_word(node)} is not a", node)
-        add("not_every", f"not every {node} is a", node)
-        add("can_verb", f"{_quality_np_word(node)} can", node)
-        add("can_see", f"{_quality_np_word(node)} can see a", node)
+            add("is_a", f"{_quality_np_word(node)} is {article}", "is_a", node)
+            add(
+                "conditional",
+                f"if a thing is {_quality_np_word(node)} then it is a",
+                "is_a",
+                node,
+            )
+            grand = ontology.nodes[parent].get("parent") if parent in ontology.nodes else None
+            if grand:
+                add(
+                    "chain",
+                    f"{_quality_np_word(node)} is {_quality_np_word(parent)} so it is a",
+                    "is_a",
+                    node,
+                )
+        if node != "thing":
+            add("not_a", f"{_quality_np_word(node)} is not a", "not_a", node)
+        if ontology.descendants(node):
+            add("not_every", f"not every {node} is a", "not_every", node)
+        if context.can_verbs.get(node):
+            add("can_verb", f"{_quality_np_word(node)} can", "can_verb", node)
+        if context.can_objects.get((node, "see")):
+            add("can_see", f"{_quality_np_word(node)} can see a", "can_see", node)
+        if context.cannot_verbs.get(node):
+            add("can_not", f"{_quality_np_word(node)} can not", "can_not_verb", node)
+        parts = sorted({obj for (subj, obj) in context.has_facts if subj == node})
+        if parts:
+            add("has", f"{_quality_np_word(node)} has a", "has", node)
+        props = sorted({adj for (subj, adj) in context.property_facts if subj == node})
+        if props:
+            add("property", f"{_quality_np_word(node)} is", "property", node)
 
-    order = ["is_a", "not_a", "not_every", "can_verb", "can_see"]
+    order = [
+        "is_a",
+        "not_a",
+        "not_every",
+        "can_verb",
+        "can_see",
+        "can_not",
+        "has",
+        "property",
+        "chain",
+        "conditional",
+    ]
     tests = []
     while len(tests) < limit and any(buckets[key] for key in order):
         for key in order:
@@ -2836,15 +2956,22 @@ def run_semantic_check(
     tokenizer: WordTokenizer,
     context: SemanticContext,
     seed: int = 1337,
-    tests: Optional[Sequence[Tuple[str, str, Optional[str]]]] = None,
-) -> Tuple[List[Tuple[str, str, str, bool]], float]:
-    results: List[Tuple[str, str, str, bool]] = []
+    tests: Optional[Sequence[Tuple[str, str, Optional[str], str]]] = None,
+    top_k: int = 5,
+) -> Tuple[List[Tuple[str, str, str, bool, str, List[Dict[str, Any]], bool]], float]:
+    results: List[Tuple[str, str, str, bool, str, List[Dict[str, Any]], bool]] = []
     selected_tests = list(tests) if tests is not None else list(SEMANTIC_TESTS)
-    for i, (prompt, test_type, subject) in enumerate(selected_tests):
+    for i, item in enumerate(selected_tests):
+        if len(item) >= 4:
+            prompt, test_type, subject, category = item[0], item[1], item[2], item[3]
+        else:
+            prompt, test_type, subject = item[0], item[1], item[2]
+            category = test_type
         if test_type in ("is_a", "not_a", "not_every") and context.ontology is None:
             continue
         if subject and context.ontology is not None and subject not in context.ontology.nodes:
             continue
+        alternatives: List[Dict[str, Any]] = []
         if tokenizer.mode == "chars":
             rng = np.random.default_rng(seed + i * 13)
             continuation, _ = generate_for_prompt(
@@ -2858,12 +2985,31 @@ def run_semantic_check(
                 rng,
             )
             prediction = first_content_word(continuation)
+            correct, rule = evaluate_semantic(context, test_type, subject, prediction)
         else:
-            prediction = predict_next_word(params, model_config, tokenizer, prompt)
-        correct, rule = evaluate_semantic(context, test_type, subject, prediction)
-        results.append((prompt, prediction, rule, bool(correct)))
+            candidates = predict_top_words(
+                params, model_config, tokenizer, prompt, k=max(1, top_k)
+            )
+            prediction = candidates[0]["token"] if candidates else ""
+            correct, rule = evaluate_semantic(context, test_type, subject, prediction)
+            for candidate in candidates:
+                candidate_ok, candidate_rule = evaluate_semantic(
+                    context, test_type, subject, candidate["token"]
+                )
+                alternatives.append(
+                    {
+                        "token": candidate["token"],
+                        "p": candidate["p"],
+                        "correct": bool(candidate_ok),
+                        "rule": candidate_rule,
+                    }
+                )
+        any_correct = any(item.get("correct") for item in alternatives) if alternatives else bool(correct)
+        results.append(
+            (prompt, prediction, rule, bool(correct), category, alternatives, bool(any_correct))
+        )
     total = len(results)
-    correct_count = sum(1 for *_, ok in results if ok)
+    correct_count = sum(1 for item in results if len(item) > 3 and item[3])
     accuracy = correct_count / total if total else 0.0
     return results, accuracy
 
@@ -2876,22 +3022,37 @@ def print_semantic_table(
     if not results:
         console.print(f"[yellow]{title}: no semantic tests available.[/]")
         return
-    correct_count = sum(1 for *_, ok in results if ok)
+    correct_count = sum(1 for item in results if len(item) > 3 and item[3])
+    top5_count = sum(1 for item in results if len(item) > 6 and item[6])
     table = Table(
-        title=f"{title} - {correct_count}/{len(results)} correct ({accuracy * 100:.1f}%)",
+        title=(
+            f"{title} - top1 {correct_count}/{len(results)} ({accuracy * 100:.1f}%) · "
+            f"top5 {top5_count}/{len(results)} ({top5_count / max(1, len(results)) * 100:.1f}%)"
+        ),
         box=box.ROUNDED,
         expand=True,
     )
     table.add_column("#", justify="right", style="dim", width=3)
+    table.add_column("category", style="magenta", width=13)
     table.add_column("prompt", style="cyan", ratio=2)
     table.add_column("prediction", style="green", ratio=1)
+    table.add_column("top 5", style="white", ratio=2)
     table.add_column("rule", style="white", ratio=2)
     table.add_column("result", justify="center", width=9)
-    for i, (prompt, prediction, rule, ok) in enumerate(results, 1):
+    for i, item in enumerate(results, 1):
+        prompt, prediction, rule, ok = item[:4]
+        category = item[4] if len(item) > 4 else "-"
+        alternatives = item[5] if len(item) > 5 else []
+        alt_text = " ".join(
+            f"{alt.get('token', '?')}{'✓' if alt.get('correct') else '✗'}"
+            for alt in alternatives[:5]
+        ) or "-"
         table.add_row(
             str(i),
+            Text(category),
             Text(prompt),
             Text(prediction or "-"),
+            Text(alt_text),
             Text(rule),
             Text("correct", style="green") if ok else Text("wrong", style="red"),
         )
@@ -5354,7 +5515,7 @@ def _web_sections(state: Dict[str, Any]) -> Dict[str, str]:
         train_config.batch_size * config.block_size * train_config.grad_accum
     )
     tokens_seen = (step + 1) * tokens_per_step
-    semantic_correct = sum(1 for *_, ok in semantic_results if ok)
+    semantic_correct = sum(1 for item in semantic_results if len(item) > 3 and item[3])
     semantic_total = len(semantic_results)
     paused = bool(state.get("paused"))
     seconds_per_step = (
@@ -5691,14 +5852,22 @@ def _web_sections(state: Dict[str, Any]) -> Dict[str, str]:
     )
 
     if examples:
-        example_correct = sum(1 for *_, ok, _ in examples if ok)
+        example_correct = sum(1 for item in examples if len(item) > 3 and item[3])
         example_pct = 100.0 * example_correct / len(examples)
         rows = []
-        for i, (prompt, continuation, words, correct, rule) in enumerate(examples, 1):
+        for i, item in enumerate(examples, 1):
+            prompt, continuation, words, correct, rule = item[:5]
+            branches = item[5] if len(item) > 5 else []
+            alt_badges = " ".join(
+                f'<span class="atlas-badge">{html_escape(str(alt.get("token", "?")))} '
+                f'<small>{float(alt.get("p", 0)) * 100:.0f}%</small></span>'
+                for alt in branches[:5]
+            ) or '<span class="muted">–</span>'
             rows.append(
                 f'<tr><td class="num">{i}</td><td><code>{html_escape(prompt)}</code></td>'
                 f'<td><code>{html_escape(continuation)}</code></td>'
                 f'<td class="num">{words}</td><td>{_web_badge(correct)}</td>'
+                f'<td>{alt_badges}</td>'
                 f'<td class="rule">{html_escape(rule or "-")}</td></tr>'
             )
         examples_html = (
@@ -5708,7 +5877,7 @@ def _web_sections(state: Dict[str, Any]) -> Dict[str, str]:
             f'<div class="muted">examples correct · generated at step '
             f'{examples_step if examples_step is not None else "-"}</div></div>'
             '<table class="data"><thead><tr><th>#</th><th>prompt</th><th>continuation</th>'
-            '<th>words</th><th>check</th><th>rule / clauses</th></tr></thead><tbody>'
+            '<th>words</th><th>check</th><th>top 5 branches</th><th>rule / clauses</th></tr></thead><tbody>'
             + "".join(rows)
             + "</tbody></table>"
         )
@@ -5717,20 +5886,54 @@ def _web_sections(state: Dict[str, Any]) -> Dict[str, str]:
 
     if semantic_results:
         rows = []
-        for i, (prompt, prediction, rule, ok) in enumerate(semantic_results, 1):
+        category_stats: Dict[str, List[int]] = {}
+        for i, item in enumerate(semantic_results, 1):
+            prompt, prediction, rule, ok = item[:4]
+            category = item[4] if len(item) > 4 else "-"
+            alternatives = item[5] if len(item) > 5 else []
+            any_ok = bool(item[6]) if len(item) > 6 else bool(ok)
+            bucket = category_stats.setdefault(category, [0, 0, 0])
+            bucket[0] += 1
+            bucket[1] += 1 if ok else 0
+            bucket[2] += 1 if any_ok else 0
+            row_class = "semantic-wrong" if not ok else ""
+            alt_badges = " ".join(
+                f'<span class="atlas-badge {("self" if alt.get("correct") else "other")}">'
+                f'{html_escape(str(alt.get("token", "?")))} '
+                f'<small>{float(alt.get("p", 0)) * 100:.0f}%</small></span>'
+                for alt in alternatives[:5]
+            ) or '<span class="muted">–</span>'
             rows.append(
-                f'<tr><td class="num">{i}</td><td><code>{html_escape(prompt)}</code></td>'
+                f'<tr class="{row_class}"><td class="num">{i}</td>'
+                f'<td><span class="atlas-badge">{html_escape(category)}</span></td>'
+                f'<td><code>{html_escape(prompt)}</code></td>'
                 f'<td><code>{html_escape(prediction or "-")}</code></td>'
+                f'<td>{alt_badges}</td>'
                 f'<td class="rule">{html_escape(rule)}</td><td>{_web_badge(ok)}</td></tr>'
+            )
+        cat_cards = []
+        for category in sorted(category_stats):
+            total, correct, any_correct = category_stats[category]
+            acc = correct / total if total else 0.0
+            any_acc = any_correct / total if total else 0.0
+            color = "#34d399" if acc >= 0.7 else "#fbbf24" if acc >= 0.4 else "#fb7185"
+            cat_cards.append(
+                '<div class="quality-cat">'
+                f'<div class="qc-head"><span>{html_escape(category)}</span>'
+                f'<span>{acc * 100:.0f}% <small>top1 · {any_acc * 100:.0f}% top5 · {correct}/{total}</small></span></div>'
+                f'<div class="qc-bar"><i style="width:{acc * 100:.1f}%;background:{color};box-shadow:0 0 12px {color}"></i></div>'
+                f'<div class="qc-bar" style="margin-top:3px"><i style="width:{any_acc * 100:.1f}%;background:#a78bfa;box-shadow:0 0 10px #a78bfa"></i></div>'
+                '</div>'
             )
         semantic_html = (
             f'<div class="semantic-summary"><div class="semantic-score">'
             f'{semantic_accuracy * 100:.1f}%</div>'
             f'<div class="progress"><span style="width:{semantic_accuracy * 100:.1f}%"></span></div>'
-            f'<div class="muted">{semantic_correct}/{semantic_total} correct · checked at step '
+            f'<div class="muted">{semantic_correct}/{semantic_total} top1 correct · checked at step '
             f'{semantic_step if semantic_step is not None else "-"}</div></div>'
-            '<table class="data"><thead><tr><th>#</th><th>prompt</th><th>prediction</th>'
-            '<th>rule</th><th>result</th></tr></thead><tbody>'
+            '<h3>by category</h3><div class="quality-cats">' + "".join(cat_cards) + '</div>'
+            '<table class="data"><thead><tr><th>#</th><th>category</th><th>prompt</th>'
+            '<th>prediction</th><th>top 5 paths</th><th>rule</th><th>result</th></tr></thead><tbody>'
             + "".join(rows)
             + "</tbody></table>"
         )
@@ -10663,6 +10866,23 @@ ETA_CSS = r"""
 """
 
 
+QUALITY_CSS = r"""
+.quality-cats { display:grid; grid-template-columns:repeat(auto-fit,minmax(220px,1fr)); gap:8px; margin:12px 0 16px; }
+.quality-cat {
+  padding:10px 12px; border:1px solid var(--line); border-radius:11px;
+  background:linear-gradient(160deg,rgba(15,23,42,.7),rgba(8,14,26,.5));
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.03);
+}
+.qc-head { display:flex; align-items:baseline; justify-content:space-between; gap:10px; font-family:var(--mono); font-size:9px; letter-spacing:.08em; text-transform:uppercase; color:var(--muted); }
+.qc-head span:last-child { color:#f8fafc; font-weight:700; }
+.qc-head small { color:var(--dim); font-size:8px; font-weight:400; }
+.qc-bar { height:5px; margin-top:7px; border-radius:999px; background:#1e293b; overflow:hidden; }
+.qc-bar i { display:block; height:100%; border-radius:999px; transition:width .45s ease; }
+.semantic-wrong td { background:rgba(251,113,133,.045) !important; }
+
+"""
+
+
 def _web_page(sections: Dict[str, str], live: bool, static: bool = False, atlas_data: Optional[Dict[str, Any]] = None) -> str:
     def sec(section_id: str) -> str:
         return sections.get(section_id, "")
@@ -10794,7 +11014,7 @@ def _web_page(sections: Dict[str, str], live: bool, static: bool = False, atlas_
         "<link rel='stylesheet' href='https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.css'>"
         "<script defer src='https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.js'></script>"
         f"<title>{'worldllm report' if static else 'worldllm live'}</title>"
-        f"<style>{WEB_CSS}{ATLAS_CSS}{EXTRA_CSS}{POLISH_CSS}{ETA_CSS}</style></head><body>"
+        f"<style>{WEB_CSS}{ATLAS_CSS}{EXTRA_CSS}{POLISH_CSS}{ETA_CSS}{QUALITY_CSS}</style></head><body>"
         '<div class="app">'
         + sidebar
         + '<div class="main">'
@@ -10913,7 +11133,7 @@ class LiveWebDashboard:
             if incoming_semantic_step is None or self._manual_semantic_step >= incoming_semantic_step:
                 full["semantic_results"] = self._manual_semantic
                 full["semantic_step"] = self._manual_semantic_step
-                correct = sum(1 for *_, ok in self._manual_semantic if ok)
+                correct = sum(1 for item in self._manual_semantic if len(item) > 3 and item[3])
                 total = len(self._manual_semantic)
                 accuracy = correct / total if total else 0.0
                 full["semantic_accuracy"] = accuracy
@@ -11089,7 +11309,7 @@ class LiveWebDashboard:
             state["semantic_results"] = semantic_results
             state["semantic_accuracy"] = semantic_accuracy
             state["semantic_step"] = step
-            correct = sum(1 for *_, ok in semantic_results if ok)
+            correct = sum(1 for item in semantic_results if len(item) > 3 and item[3])
             total = len(semantic_results)
             entry = (step, semantic_accuracy, correct, total)
             hist = list(state.get("semantic_hist", []))
@@ -12307,11 +12527,22 @@ def run_training(args: argparse.Namespace) -> None:
         samples_path.parent.mkdir(parents=True, exist_ok=True)
         with samples_path.open("a", encoding="utf-8") as handle:
             handle.write(f"\n[step {step}] {now()}\n")
-            for prompt, continuation, words, correct, rule in results:
+            for item in results:
+                prompt, continuation, words, correct, rule = item[:5]
+                branches = item[5] if len(item) > 5 else []
                 status = "correct" if correct else "wrong"
                 handle.write(f"prompt: {prompt}\n")
                 handle.write(f"continuation: {continuation} ({words} words)\n")
                 handle.write(f"check: {status} | {rule}\n")
+                if branches:
+                    handle.write(
+                        "top5: "
+                        + ", ".join(
+                            f"{alt.get('token', '?')} {float(alt.get('p', 0)):.3f}"
+                            for alt in branches[:5]
+                        )
+                        + "\n"
+                    )
         return results
 
     def do_semantic_check(step: int):
@@ -12471,14 +12702,15 @@ def run_training(args: argparse.Namespace) -> None:
         if not examples:
             return None
         hits = 0
-        for _prompt, continuation, _words, _correct, _rule in examples:
+        for item in examples:
+            continuation = item[1]
             if re.search(r"[a-z]+ [a-z]+", continuation or ""):
                 hits += 1
         return hits / len(examples)
 
     def _milestone_metrics(step: int) -> Dict[str, Any]:
         examples = dashboard.examples or []
-        correct_count = sum(1 for *_, ok in examples if ok)
+        correct_count = sum(1 for item in examples if len(item) > 3 and item[3])
         return {
             "step": step,
             "train_loss": dashboard.latest_train,
@@ -12866,7 +13098,7 @@ def run_training(args: argparse.Namespace) -> None:
             if train_config.steps_per_epoch > 0
             else 0.0
         )
-        semantic_correct = sum(1 for *_, ok in final_semantic_results if ok)
+        semantic_correct = sum(1 for item in final_semantic_results if len(item) > 3 and item[3])
         semantic_total = len(final_semantic_results)
         summary = Table.grid(padding=(0, 2))
         summary.add_column(style="cyan", no_wrap=True)
@@ -13206,6 +13438,53 @@ def run_eval(args: argparse.Namespace) -> None:
     )
 
 
+def run_test_suite(args: argparse.Namespace) -> None:
+    run_dir = resolve_run_dir(pathlib.Path(args.out).expanduser().resolve(), args.run)
+    params, tokenizer, model_config, train_config, payload, ckpt_path = load_run(
+        run_dir, args.checkpoint
+    )
+    data_path = pathlib.Path(args.data).expanduser().resolve()
+    if not data_path.exists():
+        data_path = pathlib.Path(payload.get("data", DEFAULT_DATA))
+    context = build_semantic_context(data_path)
+    tests = build_quality_tests(context, args.quality_count)
+    results, accuracy = run_semantic_check(
+        params,
+        model_config,
+        tokenizer,
+        context,
+        seed=train_config.seed,
+        tests=tests,
+    )
+    print_semantic_table(results, accuracy, title=f"content quality · {data_path.name}")
+    categories: Dict[str, List[int]] = {}
+    for item in results:
+        category = item[4] if len(item) > 4 else "test"
+        bucket = categories.setdefault(category, [0, 0])
+        bucket[0] += 1
+        bucket[1] += 1 if item[3] else 0
+    table = Table(title="accuracy by category", box=box.ROUNDED)
+    table.add_column("category", style="magenta")
+    table.add_column("correct", justify="right", style="green")
+    table.add_column("total", justify="right")
+    table.add_column("accuracy", justify="right", style="cyan")
+    for category in sorted(categories):
+        total, correct = categories[category]
+        table.add_row(
+            category, str(correct), str(total), f"{correct / total * 100:.1f}%"
+        )
+    console.print(table)
+    failures = [item for item in results if not item[3]]
+    if failures:
+        console.print(f"[yellow]{len(failures)} failing checks[/]")
+        for item in failures[:20]:
+            prompt, prediction, rule, _ok = item[:4]
+            category = item[4] if len(item) > 4 else "test"
+            console.print(
+                f"  [red]✗[/] [{category}] {prompt!r} -> {prediction!r}  ({rule})"
+            )
+
+
 def run_check(args: argparse.Namespace) -> None:
     run_dir = resolve_run_dir(pathlib.Path(args.out).expanduser().resolve(), args.run)
     params, tokenizer, model_config, train_config, payload, ckpt_path = load_run(
@@ -13447,6 +13726,14 @@ def build_parser() -> argparse.ArgumentParser:
     chk.add_argument("--data", default=None, help="data file (default: from run config)")
     chk.add_argument("--device", default="cpu", choices=["auto", "cpu", "cuda", "mps"], help="device (CPU-only backend)")
 
+    tst = sub.add_parser("test", help="run the full content-quality suite on a saved run")
+    tst.add_argument("--run", default="001", help="run id")
+    tst.add_argument("--out", default=str(DEFAULT_RUNS), help="runs directory")
+    tst.add_argument("--checkpoint", choices=["last", "best"], default="best", help="which checkpoint")
+    tst.add_argument("--data", default=None, help="data file (default: from run config)")
+    tst.add_argument("--quality-count", type=int, default=100, help="number of test sentences")
+    tst.add_argument("--device", default="cpu", choices=["auto", "cpu", "cuda", "mps"], help="accepted for compatibility")
+
     doctor = sub.add_parser("doctor", help="show Python / PyTorch / CUDA / backend diagnostics")
     doctor.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda", "mps"], help="device mode to report")
 
@@ -13483,6 +13770,8 @@ def main() -> None:
             run_eval(args)
         elif args.command == "check":
             run_check(args)
+        elif args.command == "test":
+            run_test_suite(args)
         elif args.command == "doctor":
             run_doctor(args)
         else:
