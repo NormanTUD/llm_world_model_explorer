@@ -344,6 +344,16 @@ drove each change, not just the feature.
 - Terminal test/sample tables and the `test` command show the top-5 column and
   overall top1/top5 scores.
 
+## Stage 11 — one-cycle learning rate
+
+- New default `--lr-schedule onecycle`: LR rises linearly for the first 30% of
+  the run, then cosine-decays to `--min-lr`.
+- `start_test_run` now uses one-cycle LR, so the plotted curve visibly rises
+  and then falls instead of staying near the peak for most of a long run.
+- Verified on a 60-step run: `5.6e-5 → 9.9e-4 → 4.6e-4 → 1.0e-4`.
+- Other schedules (`cosine`, `linear`, `constant`, `step`, `plateau`) remain
+  available and use the fixed `--warmup` argument.
+
 ## Open questions / risks
 
 - Tiny model may not encode much; be honest and show random-model baseline.

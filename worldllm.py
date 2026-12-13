@@ -1146,12 +1146,21 @@ if TORCH_AVAILABLE:
                     target[...] = source.astype(target.dtype, copy=False)
 
 def lr_scale(step: int, config: TrainConfig) -> float:
+    floor = config.min_lr / config.lr if config.lr > 0 else 0.0
+    schedule = config.lr_schedule
+    if schedule == "onecycle":
+        # Visible rise for the first 30% of the run, then cosine decay.
+        warmup_steps = max(1, int(config.steps * 0.3))
+        if step < warmup_steps:
+            return max(1e-6, float(step + 1) / float(warmup_steps))
+        remaining = max(1, config.steps - warmup_steps)
+        progress = min(max((step - warmup_steps) / float(remaining), 0.0), 1.0)
+        cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
+        return max(floor, cosine)
     if config.warmup > 0 and step < config.warmup:
         return float(step + 1) / float(config.warmup)
     if config.steps <= config.warmup:
         return 1.0
-    floor = config.min_lr / config.lr if config.lr > 0 else 0.0
-    schedule = config.lr_schedule
     if schedule == "constant":
         return 1.0
     if schedule == "plateau":
@@ -3134,10 +3143,10 @@ def validate_train_args(args: argparse.Namespace) -> None:
             f"--min-lr ({args.min_lr}) cannot be greater than --lr ({args.lr}).",
             "Lower --min-lr or raise --lr.",
         )
-    if args.lr_schedule not in ("cosine", "linear", "constant", "step", "plateau"):
+    if args.lr_schedule not in ("onecycle", "cosine", "linear", "constant", "step", "plateau"):
         raise UserError(
             f"Unknown --lr-schedule: {args.lr_schedule!r}",
-            "Choose cosine, linear, constant, step or plateau.",
+            "Choose onecycle, cosine, linear, constant, step or plateau.",
         )
     if args.lr_step_size < 0:
         raise UserError("--lr-step-size cannot be negative.")
@@ -13647,7 +13656,7 @@ def build_parser() -> argparse.ArgumentParser:
     train.add_argument("--lr", type=float, default=1e-4, help="peak learning rate")
     train.add_argument("--min-lr", type=float, default=1e-5, help="minimum learning rate")
     train.add_argument("--warmup", type=int, default=50, help="warmup steps")
-    train.add_argument("--lr-schedule", choices=["cosine", "linear", "constant", "step", "plateau"], default="cosine", help="dynamic learning-rate schedule")
+    train.add_argument("--lr-schedule", choices=["onecycle", "cosine", "linear", "constant", "step", "plateau"], default="onecycle", help="dynamic learning-rate schedule (onecycle = rise for 30%% then cosine decay)")
     train.add_argument("--lr-step-size", type=int, default=0, help="steps per LR decay for --lr-schedule step (0 = one epoch)")
     train.add_argument("--lr-gamma", type=float, default=0.5, help="LR decay factor for --lr-schedule step")
     train.add_argument("--plateau-patience", type=int, default=3, help="evals without improvement before lowering LR for --lr-schedule plateau")

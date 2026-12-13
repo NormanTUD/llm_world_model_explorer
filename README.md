@@ -32,7 +32,7 @@ If you omit `--run`, the trainer automatically picks the next free run number: `
 
 ## One-command start script
 
-`./start_test_run` clears the terminal and starts a tuned 3-layer / 4-head / 128-dim run on `ontology_world_50.txt`, with a ~500 KB curriculum corpus, content-weighted loss, simple-to-complex curriculum, cosine LR and automatic GPU detection. It passes `--run auto` by default, so every invocation creates the next free run; pass `--run <id>` to choose a run explicitly, or `--resume` to continue one.
+`./start_test_run` clears the terminal and starts a tuned 3-layer / 4-head / 128-dim run on `ontology_world_50.txt`, with a ~500 KB curriculum corpus, content-weighted loss, simple-to-complex curriculum, one-cycle LR (rise for 30% of the run, then cosine decay) and automatic GPU detection. It passes `--run auto` by default, so every invocation creates the next free run; pass `--run <id>` to choose a run explicitly, or `--resume` to continue one.
 
 ```bash
 ./start_test_run
@@ -473,7 +473,7 @@ The MLP hidden size defaults to **4 x dims** (`--mlp-mult 4`). Set it explicitly
 | `--lr` | peak learning rate | `1e-4` |
 | `--min-lr` | final cosine learning rate | `1e-5` |
 | `--warmup` | warmup steps | `50` |
-| `--lr-schedule` | `cosine`, `linear`, `constant`, `step`, `plateau` | `cosine` |
+| `--lr-schedule` | `onecycle`, `cosine`, `linear`, `constant`, `step`, `plateau` | `onecycle` |
 | `--lr-step-size` | steps per decay for `step` (0 = one epoch) | `0` |
 | `--lr-gamma` | decay factor for `step` | `0.5` |
 | `--plateau-patience` | evals without improvement before lowering LR | `3` |
@@ -521,10 +521,16 @@ L1/L2 are applied only to weight matrices (not biases or LayerNorm scalars) and 
 
 ### Dynamic learning rate
 
-The default is warmup + cosine decay. You can choose a different schedule:
+The default is `onecycle`: the LR rises for the first 30% of the run, then decays with a cosine curve to `--min-lr`. `--warmup` applies to the other schedules; `onecycle` computes its own warmup from the total step count. You can choose a different schedule:
 
 ```bash
-python3 worldllm.py train --run lrcos --epochs 5 --lr 3e-4 --min-lr 3e-5 --lr-schedule cosine
+python3 worldllm.py train --run lrone --epochs 5 --lr 3e-4 --min-lr 3e-5 --lr-schedule onecycle
+```
+
+Warmup + cosine (fixed warmup steps):
+
+```bash
+python3 worldllm.py train --run lrcos --epochs 5 --lr 3e-4 --min-lr 3e-5 --lr-schedule cosine --warmup 50
 ```
 
 ```bash

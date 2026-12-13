@@ -50,8 +50,7 @@ defaults=(
     --batch-size 32
     --grad-accum 1
     --lr 5e-4
-    --warmup 100
-    --lr-schedule cosine
+    --lr-schedule onecycle
 )
 
 user_args=("$@")
