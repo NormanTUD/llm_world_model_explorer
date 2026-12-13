@@ -32,24 +32,25 @@ if [[ "${NO_CLEAR:-0}" != "1" ]]; then
     clear 2>/dev/null || true
 fi
 
-# Defaults: the 8-layer / 16-head / 256-dim run on the new ontology.
+# Defaults tuned for fast, reliable ontology learning:
+# 50-word world, ~500 KB curriculum corpus, 3-layer / 4-head / 128-dim model,
+# content-weighted loss and simple-to-complex curriculum (both on by default).
 # --run auto always creates the next free run; pass --run <id> to override.
 defaults=(
     --run auto
-    --data ontology_world.txt
-    --epochs 100
-    --layers 8
-    --heads 16
-    --dims 256
+    --data ontology_world_50.txt
+    --recreate_ontology_file 500kb
+    --epochs 30
+    --layers 3
+    --heads 4
+    --dims 128
     --mlp-mult 4
     --block-size 64
     --batch-size 32
-    --grad-accum 2
-    --lr 3e-3
-    --warmup 200
-    --lr-schedule plateau
-    --plateau-patience 3
-    --plateau-factor 0.5
+    --grad-accum 1
+    --lr 5e-4
+    --warmup 100
+    --lr-schedule cosine
 )
 
 user_args=("$@")

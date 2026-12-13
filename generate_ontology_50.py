@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Dict, List, Set
 
 OUT_PATH = Path(__file__).resolve().parent / "ontology_world_50.txt"
-target_bytes = 3_000_000
+target_bytes = 500_000
 
 VOCAB = {
     # small words
@@ -112,10 +112,12 @@ def add_unique(target: List[str], seen: Set[str], sentences: List[str]) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--target-bytes", type=int, default=3_000_000)
+    parser.add_argument("--target-bytes", type=int, default=500_000)
+    parser.add_argument("--max-sentence-chars", type=int, default=220)
     parser.add_argument("--out", default=str(OUT_PATH))
     args = parser.parse_args()
     target_bytes = args.target_bytes
+    max_sentence_chars = args.max_sentence_chars
     out_path = Path(args.out).expanduser().resolve()
 
     facts: List[str] = []
@@ -230,14 +232,15 @@ def main() -> None:
     rng = random.Random(12345)
     current = len(" ".join(unique_facts))
 
-    def add_sentence(sentence: str, max_len: int = 320) -> bool:
+    def add_sentence(sentence: str, max_len: Optional[int] = None) -> bool:
         nonlocal current
         sentence = sentence.strip()
         if not sentence:
             return False
         if not sentence.endswith("."):
             sentence += "."
-        if sentence in seen or len(sentence) > max_len:
+        limit = max_sentence_chars if max_len is None else max_len
+        if sentence in seen or len(sentence) > limit:
             return False
         seen.add(sentence)
         unique_facts.append(sentence)

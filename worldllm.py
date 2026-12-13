@@ -299,6 +299,8 @@ class TrainConfig:
     sample_interval: int = 50
     sample_count: int = 30
     quality_count: int = 100
+    content_loss: bool = True
+    curriculum: bool = True
     sample_max_words: int = 30
     sample_temperature: float = 0.5
     sample_top_k: int = 20
@@ -485,6 +487,60 @@ def encode_and_split(text: str, tokenizer: WordTokenizer, val_fraction: float = 
     return data[:split], data[split:]
 
 
+def _sentence_complexity(sentence: str) -> int:
+    words = sentence.split()
+    score = len(words)
+    if " and " in sentence:
+        score += 30
+    if sentence.startswith("if "):
+        score += 8
+    if " so " in sentence:
+        score += 5
+    if " not " in sentence:
+        score += 2
+    return score
+
+
+def build_curriculum_data(
+    text: str,
+    tokenizer: WordTokenizer,
+    seed: int = 1337,
+    val_fraction: float = 0.1,
+):
+    """Sentence-level split with train sentences sorted simple -> complex."""
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", text) if s.strip()]
+    if len(sentences) < 30:
+        return encode_and_split(text, tokenizer, val_fraction)
+    rng = random.Random(seed)
+    indices = list(range(len(sentences)))
+    rng.shuffle(indices)
+    val_count = max(1, int(len(sentences) * val_fraction))
+    val_sentences = [sentences[i] for i in indices[:val_count]]
+    train_sentences = [sentences[i] for i in indices[val_count:]]
+    train_sentences.sort(key=_sentence_complexity)
+    train_ids = tokenizer.encode(" ".join(train_sentences))
+    val_ids = tokenizer.encode(" ".join(val_sentences))
+    if len(train_ids) < 16 or len(val_ids) < 2:
+        return encode_and_split(text, tokenizer, val_fraction)
+    return (
+        np.asarray(train_ids, dtype=np.int64),
+        np.asarray(val_ids, dtype=np.int64),
+    )
+
+
+def get_curriculum_batch(
+    data: np.ndarray,
+    block_size: int,
+    batch_size: int,
+    rng: np.random.Generator,
+    fraction: float,
+):
+    fraction = max(0.15, min(1.0, float(fraction)))
+    limit = max(block_size + 2, int(len(data) * fraction))
+    limit = min(limit, len(data))
+    return get_batch(data[:limit], block_size, batch_size, rng)
+
+
 def get_batch(
     data: np.ndarray,
     block_size: int,
@@ -634,14 +690,39 @@ def forward_logits(params, config: ModelConfig, idx: np.ndarray, train: bool = F
     return logits
 
 
-def cross_entropy(logits, targets: np.ndarray):
+def cross_entropy(logits, targets: np.ndarray, weights=None):
     V = logits.shape[-1]
     m = np.max(logits, axis=-1, keepdims=True)
     shifted = logits - m
     logsumexp = np.log(np.sum(np.exp(shifted), axis=-1, keepdims=True))
     log_probs = shifted - logsumexp
     onehot = np.eye(V, dtype=logits.dtype)[targets]
-    return -np.mean(np.sum(onehot * log_probs, axis=-1))
+    token_loss = -np.sum(onehot * log_probs, axis=-1)
+    if weights is None:
+        return np.mean(token_loss)
+    denom = np.sum(weights)
+    return np.sum(token_loss * weights) / np.maximum(denom, 1e-8)
+
+
+def token_weight_vector(tokenizer: WordTokenizer) -> np.ndarray:
+    """Per-token loss weights that focus learning on ontology content words."""
+    weights = np.ones(len(tokenizer), dtype=np.float32)
+    relation_words = {"not": 0.9, "can": 0.9, "has": 0.9, "is": 0.45, "are": 0.45}
+    function_words = {"a", "an", "the", "every", "if", "then", "so", "and", "it", "no"}
+    for token_id, token in tokenizer.itos.items():
+        if token in ("<pad>", "<unk>"):
+            weights[token_id] = 0.0
+        elif token == " " or token in ".,":
+            weights[token_id] = 0.05
+        elif token in relation_words:
+            weights[token_id] = relation_words[token]
+        elif token in function_words:
+            weights[token_id] = 0.15
+        elif tokenizer.is_word_token(token):
+            weights[token_id] = 1.0
+        else:
+            weights[token_id] = 0.1
+    return weights
 
 
 def loss_fn_for_batch(
@@ -652,11 +733,13 @@ def loss_fn_for_batch(
     rng,
     l1_lambda: float = 0.0,
     l2_lambda: float = 0.0,
+    token_weights=None,
 ):
     def loss_fn(flat):
         params = unpack_params(flat)
         logits = forward_logits(params, config, x, train=train, rng=rng)
-        loss = cross_entropy(logits, y)
+        weights = token_weights[y] if token_weights is not None else None
+        loss = cross_entropy(logits, y, weights)
         if l1_lambda:
             for param in params.values():
                 if param.ndim >= 2:
@@ -11349,6 +11432,8 @@ def make_train_config(args: argparse.Namespace, dtype_name: str) -> TrainConfig:
         sample_interval=args.sample_interval,
         sample_count=args.sample_count,
         quality_count=args.quality_count,
+        content_loss=not getattr(args, "no_content_loss", False),
+        curriculum=not getattr(args, "no_curriculum", False),
         sample_max_words=args.sample_max_words,
         sample_temperature=args.sample_temperature,
         sample_top_k=args.sample_top_k,
@@ -11521,9 +11606,18 @@ def run_training(args: argparse.Namespace) -> None:
     train_config.device = "cpu"
     train_config.dtype = dtype_name
     train_config.no_plot = args.no_plot
+    token_weights = token_weight_vector(tokenizer) if train_config.content_loss else None
 
     text = read_data_text(data_path)
-    train_data, val_data = encode_and_split(text, tokenizer)
+    if train_config.curriculum:
+        train_data, val_data = build_curriculum_data(
+            text, tokenizer, seed=train_config.seed
+        )
+        console.print(
+            "[dim]Curriculum enabled: simple sentences first, long combinations later.[/]"
+        )
+    else:
+        train_data, val_data = encode_and_split(text, tokenizer)
     if len(train_data) <= model_config.block_size + 1:
         raise UserError(
             f"Training split has only {len(train_data)} tokens but block size is {model_config.block_size}.",
@@ -11543,6 +11637,20 @@ def run_training(args: argparse.Namespace) -> None:
         f"[dim]Content-quality check: {len(quality_tests)} sentences "
         f"(target --quality-count {train_config.quality_count}).[/]"
     )
+
+    def training_batch(step_index: int):
+        if train_config.curriculum:
+            fraction = 0.2 + 0.8 * min(1.0, step_index / max(1, train_config.steps))
+            return get_curriculum_batch(
+                train_data,
+                model_config.block_size,
+                train_config.batch_size,
+                rng,
+                fraction,
+            )
+        return get_batch(
+            train_data, model_config.block_size, train_config.batch_size, rng
+        )
 
     tokens_per_step = train_config.batch_size * model_config.block_size * train_config.grad_accum
     steps_per_epoch = max(1, len(train_data) // max(1, tokens_per_step))
@@ -11668,7 +11776,9 @@ def run_training(args: argparse.Namespace) -> None:
         count = 0
         for _ in range(train_config.eval_batches):
             x, y = get_batch(val_data, model_config.block_size, train_config.batch_size, eval_rng)
-            loss_fn = loss_fn_for_batch(model_config, x, y, train=False, rng=None)
+            loss_fn = loss_fn_for_batch(
+                model_config, x, y, train=False, rng=None, token_weights=token_weights
+            )
             loss = loss_fn(pack_params(params))
             total += float(loss)
             count += 1
@@ -12014,7 +12124,7 @@ def run_training(args: argparse.Namespace) -> None:
                 last_loss_value = None
 
                 for micro in range(train_config.grad_accum):
-                    x, y = get_batch(train_data, model_config.block_size, train_config.batch_size, rng)
+                    x, y = training_batch(step)
                     loss_fn = loss_fn_for_batch(
                         model_config,
                         x,
@@ -12023,6 +12133,7 @@ def run_training(args: argparse.Namespace) -> None:
                         rng=rng,
                         l1_lambda=train_config.l1_lambda,
                         l2_lambda=train_config.l2_lambda,
+                        token_weights=token_weights,
                     )
                     flat = pack_params(params)
                     loss = loss_fn(flat)
@@ -12532,7 +12643,10 @@ def run_eval(args: argparse.Namespace) -> None:
     count = 0
     for _ in range(args.batches):
         x, y = get_batch(val_data, model_config.block_size, train_config.batch_size, rng)
-        loss_fn = loss_fn_for_batch(model_config, x, y, train=False, rng=None)
+        eval_weights = token_weight_vector(tokenizer) if train_config.content_loss else None
+        loss_fn = loss_fn_for_batch(
+            model_config, x, y, train=False, rng=None, token_weights=eval_weights
+        )
         loss = loss_fn(pack_params(params))
         total += float(loss)
         count += 1
@@ -12660,6 +12774,8 @@ def build_parser() -> argparse.ArgumentParser:
     train.add_argument("--sample-interval", type=int, default=50, help="steps between live samples (0 disables)")
     train.add_argument("--sample-count", type=int, default=30, help="number of live inference prompts")
     train.add_argument("--quality-count", type=int, default=100, help="number of sentences in the content-quality check")
+    train.add_argument("--no-content-loss", action="store_true", help="use uniform token loss instead of content-weighted loss")
+    train.add_argument("--no-curriculum", action="store_true", help="disable the simple-to-complex data curriculum")
     train.add_argument("--sample-max-words", type=int, default=30, help="max generated words per prompt")
     train.add_argument("--sample-temperature", type=float, default=0.5, help="sampling temperature")
     train.add_argument("--sample-top-k", type=int, default=20, help="top-k sampling (0 disables)")
