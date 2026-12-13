@@ -96,6 +96,8 @@ The interface uses a persistent left sidebar with a mini loss plot and grouped n
 - **Config:** complete model and training configuration,
 - **Semantic:** complete per-test correctness table with the step of the last check,
 - **Examples:** 30 varied live inference examples by default with ontology checks, clause breakdowns and the step at which they were generated (refreshed every 50 steps by default, or immediately via **Update now**),
+- **Content quality:** a separate 100-sentence suite by default (`--quality-count 100`) built from the ontology (is-a, not-a, not-every, can, can-see) drives the semantic-accuracy ring and the quality milestones,
+- **Schedule / ETA:** overall ETA, next epoch ETA, next content-quality-check ETA and next eval ETA, each with a progress bar and paused/finished state,
 - **Saved:** all named predictions you saved from the Playground (also included in the static report).
 
 Navigation is grouped as **Monitor** (Overview, Playground), **Model** (Model, Plots, Config) and **Data** (Semantic, Examples, Saved). On narrow screens the sidebar collapses above the content.
@@ -479,7 +481,8 @@ With `plateau`, the LR is multiplied by `--plateau-factor` after `--plateau-pati
 | `--eval-interval` | steps between validation | `50` |
 | `--eval-batches` | validation batches per eval | `10` |
 | `--sample-interval` | steps between live examples (`0` disables) | `50` |
-| `--sample-count` | number of live prompts | `12` |
+| `--sample-count` | number of live prompts | `30` |
+| `--quality-count` | sentences in the content-quality suite | `100` |
 | `--sample-max-words` | max generated words before stopping | `30` |
 | `--sample-temperature` | sampling temperature | `0.5` |
 | `--sample-top-k` | top-k sampling (`0` disables) | `20` |

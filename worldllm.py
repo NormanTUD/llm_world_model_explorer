@@ -297,6 +297,7 @@ class TrainConfig:
     eval_batches: int = 10
     sample_interval: int = 50
     sample_count: int = 30
+    quality_count: int = 100
     sample_max_words: int = 30
     sample_temperature: float = 0.5
     sample_top_k: int = 20
@@ -358,6 +359,28 @@ def append_jsonl(path: pathlib.Path, record: Dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(record, ensure_ascii=True) + "\n")
+
+
+def format_duration(seconds: Optional[float]) -> str:
+    if seconds is None:
+        return "—"
+    try:
+        value = float(seconds)
+    except (TypeError, ValueError):
+        return "—"
+    if not math.isfinite(value):
+        return "—"
+    value = max(0, int(round(value)))
+    if value < 60:
+        return f"{value}s"
+    minutes, secs = divmod(value, 60)
+    if minutes < 60:
+        return f"{minutes}m {secs:02d}s"
+    hours, minutes = divmod(minutes, 60)
+    if hours < 24:
+        return f"{hours}h {minutes:02d}m"
+    days, hours = divmod(hours, 24)
+    return f"{days}d {hours:02d}h"
 
 
 def human_int(value: int) -> str:
@@ -2336,15 +2359,61 @@ def evaluate_live_example(
     return overall, summary
 
 
+_QUALITY_MASS = {"water", "air", "fire", "meat"}
+_QUALITY_UNIQUE = {"sun", "moon", "earth"}
+
+
+def _quality_np_word(word: str) -> str:
+    if word in _QUALITY_MASS or word in _QUALITY_UNIQUE:
+        return word
+    return ("an " if word[:1] in "aeiou" else "a ") + word
+
+
+def build_quality_tests(context: SemanticContext, limit: int = 100):
+    """Build a balanced 100-sentence content-quality suite from the ontology."""
+    if context is None or context.ontology is None:
+        return list(SEMANTIC_TESTS)
+    ontology = context.ontology
+    nodes = list(ontology.nodes)
+    buckets = {"is_a": [], "not_a": [], "not_every": [], "can_verb": [], "can_see": []}
+    seen = set()
+
+    def add(bucket: str, prompt: str, subject: str) -> None:
+        if prompt in seen:
+            return
+        seen.add(prompt)
+        buckets[bucket].append((prompt, bucket, subject))
+
+    for node in nodes:
+        parent = ontology.nodes[node].get("parent")
+        if parent:
+            article = "an" if parent[:1] in "aeiou" else "a"
+            add("is_a", f"{_quality_np_word(node)} is {article}", node)
+        add("not_a", f"{_quality_np_word(node)} is not a", node)
+        add("not_every", f"not every {node} is a", node)
+        add("can_verb", f"{_quality_np_word(node)} can", node)
+        add("can_see", f"{_quality_np_word(node)} can see a", node)
+
+    order = ["is_a", "not_a", "not_every", "can_verb", "can_see"]
+    tests = []
+    while len(tests) < limit and any(buckets[key] for key in order):
+        for key in order:
+            if buckets[key] and len(tests) < limit:
+                tests.append(buckets[key].pop(0))
+    return tests
+
+
 def run_semantic_check(
     params: Dict[str, np.ndarray],
     model_config: ModelConfig,
     tokenizer: WordTokenizer,
     context: SemanticContext,
     seed: int = 1337,
+    tests: Optional[Sequence[Tuple[str, str, Optional[str]]]] = None,
 ) -> Tuple[List[Tuple[str, str, str, bool]], float]:
     results: List[Tuple[str, str, str, bool]] = []
-    for i, (prompt, test_type, subject) in enumerate(SEMANTIC_TESTS):
+    selected_tests = list(tests) if tests is not None else list(SEMANTIC_TESTS)
+    for i, (prompt, test_type, subject) in enumerate(selected_tests):
         if test_type in ("is_a", "not_a", "not_every") and context.ontology is None:
             continue
         if subject and context.ontology is not None and subject not in context.ontology.nodes:
@@ -2513,6 +2582,8 @@ def validate_train_args(args: argparse.Namespace) -> None:
         raise UserError("--sample-interval cannot be negative (use 0 to disable).")
     if args.sample_count < 1:
         raise UserError("--sample-count must be at least 1.")
+    if args.quality_count < 1:
+        raise UserError("--quality-count must be at least 1.")
     if args.sample_max_words < 1:
         raise UserError("--sample-max-words must be at least 1.")
     if args.sample_temperature < 0:
@@ -4825,6 +4896,54 @@ def _web_sections(state: Dict[str, Any]) -> Dict[str, str]:
     tokens_seen = (step + 1) * tokens_per_step
     semantic_correct = sum(1 for *_, ok in semantic_results if ok)
     semantic_total = len(semantic_results)
+    paused = bool(state.get("paused"))
+    seconds_per_step = (
+        tokens_per_step / latest_tok_s
+        if latest_tok_s and latest_tok_s > 0
+        else None
+    )
+    total_steps = max(1, int(train_config.steps))
+    remaining_steps = max(0, total_steps - step)
+    eta_total = remaining_steps * seconds_per_step if seconds_per_step is not None else None
+    overall_progress = max(0.0, min(1.0, step / total_steps)) if total_steps else 0.0
+    if steps_per_epoch > 0:
+        next_epoch_step = ((step // steps_per_epoch) + 1) * steps_per_epoch
+        if next_epoch_step <= step:
+            next_epoch_step = step + steps_per_epoch
+        next_epoch_step = min(total_steps, next_epoch_step)
+        eta_epoch = (max(0, next_epoch_step - step) * seconds_per_step
+                     if seconds_per_step is not None else None)
+        epoch_progress = (step % steps_per_epoch) / steps_per_epoch
+    else:
+        next_epoch_step = None
+        eta_epoch = None
+        epoch_progress = 0.0
+    quality_interval = int(train_config.sample_interval)
+    if quality_interval > 0:
+        next_quality_step = ((step // quality_interval) + 1) * quality_interval
+        if next_quality_step <= step:
+            next_quality_step = step + quality_interval
+        next_quality_step = min(total_steps, next_quality_step)
+        eta_quality = (max(0, next_quality_step - step) * seconds_per_step
+                       if seconds_per_step is not None else None)
+        quality_progress = (step % quality_interval) / quality_interval
+    else:
+        next_quality_step = None
+        eta_quality = None
+        quality_progress = 0.0
+    eval_interval = int(train_config.eval_interval)
+    if eval_interval > 0:
+        next_eval_step = ((step // eval_interval) + 1) * eval_interval
+        if next_eval_step <= step:
+            next_eval_step = step + eval_interval
+        next_eval_step = min(total_steps, next_eval_step)
+        eta_eval = (max(0, next_eval_step - step) * seconds_per_step
+                    if seconds_per_step is not None else None)
+        eval_progress = (step % eval_interval) / eval_interval
+    else:
+        next_eval_step = None
+        eta_eval = None
+        eval_progress = 0.0
 
     def fmt(value: Optional[float], digits: int = 4) -> str:
         return "-" if value is None else f"{value:.{digits}f}"
@@ -4888,12 +5007,64 @@ def _web_sections(state: Dict[str, Any]) -> Dict[str, str]:
     topstats = '<div class="topstats">' + "".join([
         chip("step", f"{step}/{train_config.steps}"),
         chip("epoch", f"{epoch:.2f}"),
+        chip("eta", format_duration(eta_total)),
         chip("train", fmt(latest_train), trend_text),
         chip("val", fmt(latest_val)),
         chip("best", fmt(best_val)),
         chip("lr", f"{latest_lr:.2e}"),
         chip("semantic", f"{semantic_accuracy * 100:.1f}%"),
         chip("grad", fmt(latest_grad, 2)),
+    ]) + '</div>'
+
+    def eta_card(label: str, value: str, detail: str, progress: float) -> str:
+        width = max(0.0, min(100.0, progress * 100.0))
+        return (
+            '<div class="eta-card">'
+            f'<div class="k">{html_escape(label)}</div>'
+            f'<div class="v">{html_escape(value)}</div>'
+            f'<div class="bar"><i style="width:{width:.2f}%"></i></div>'
+            f'<div class="s">{html_escape(detail)}</div>'
+            '</div>'
+        )
+
+    state_label = "paused" if paused else ("finished" if step >= train_config.steps else "running")
+    eta_html = '<div class="eta-grid">' + "".join([
+        eta_card(
+            "overall ETA",
+            format_duration(eta_total),
+            f"{remaining_steps} steps left · {state_label}",
+            overall_progress,
+        ),
+        eta_card(
+            "next epoch",
+            format_duration(eta_epoch),
+            (
+                f"step {step} → {next_epoch_step} · epoch {epoch:.2f}"
+                if next_epoch_step is not None
+                else "epochs disabled"
+            ),
+            epoch_progress,
+        ),
+        eta_card(
+            "next content check",
+            format_duration(eta_quality),
+            (
+                f"every {quality_interval} steps · {semantic_total} checks"
+                if quality_interval > 0
+                else "content checks disabled"
+            ),
+            quality_progress,
+        ),
+        eta_card(
+            "next eval",
+            format_duration(eta_eval),
+            (
+                f"every {eval_interval} steps · step {step} → {next_eval_step}"
+                if eval_interval > 0
+                else "eval disabled"
+            ),
+            eval_progress,
+        ),
     ]) + '</div>'
 
     mini_plot = (
@@ -5122,6 +5293,7 @@ def _web_sections(state: Dict[str, Any]) -> Dict[str, str]:
     return {
         "header": header,
         "topstats": topstats,
+        "eta": eta_html,
         "mini_plot": mini_plot,
         "cards": cards,
         "quality": quality,
@@ -9977,6 +10149,22 @@ body {
 """
 
 
+ETA_CSS = r"""
+.eta-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(180px,1fr)); gap:10px; }
+.eta-card {
+  padding:12px 14px; border:1px solid var(--line); border-radius:14px;
+  background:linear-gradient(160deg,rgba(15,23,42,.75),rgba(8,14,26,.55));
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.035);
+}
+.eta-card .k { font-family:var(--mono); font-size:9px; letter-spacing:.13em; text-transform:uppercase; color:var(--muted); }
+.eta-card .v { margin-top:3px; font-size:22px; font-weight:800; letter-spacing:-.03em; color:#f8fafc; font-variant-numeric:tabular-nums; }
+.eta-card .bar { height:4px; margin:9px 0 7px; border-radius:999px; background:#1e293b; overflow:hidden; }
+.eta-card .bar i { display:block; height:100%; border-radius:999px; background:linear-gradient(90deg,#38bdf8,#a78bfa); transition:width .45s ease; }
+.eta-card .s { font-size:10px; line-height:1.5; color:var(--dim); }
+
+"""
+
+
 def _web_page(sections: Dict[str, str], live: bool, static: bool = False, atlas_data: Optional[Dict[str, Any]] = None) -> str:
     def sec(section_id: str) -> str:
         return sections.get(section_id, "")
@@ -10036,6 +10224,7 @@ def _web_page(sections: Dict[str, str], live: bool, static: bool = False, atlas_
         '<main class="content">'
         '<section class="tab-pane active" id="pane-overview">'
         '<div class="page-head"><h1>Overview</h1><p>The current state of the world model at a glance.</p></div>'
+        f'<div class="panel" style="margin-bottom:16px"><h2>schedule · ETA</h2><div id="eta">{sec("eta")}</div></div>'
         '<div class="overview-grid">'
         f'<div class="panel panel-health"><div id="health">{sec("health")}</div></div>'
         f'<div class="panel panel-ring"><div id="quality">{sec("quality")}</div></div>'
@@ -10106,7 +10295,7 @@ def _web_page(sections: Dict[str, str], live: bool, static: bool = False, atlas_
         "<link rel='stylesheet' href='https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.css'>"
         "<script defer src='https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.js'></script>"
         f"<title>{'worldllm report' if static else 'worldllm live'}</title>"
-        f"<style>{WEB_CSS}{ATLAS_CSS}{EXTRA_CSS}{POLISH_CSS}</style></head><body>"
+        f"<style>{WEB_CSS}{ATLAS_CSS}{EXTRA_CSS}{POLISH_CSS}{ETA_CSS}</style></head><body>"
         '<div class="app">'
         + sidebar
         + '<div class="main">'
@@ -10357,8 +10546,11 @@ class LiveWebDashboard:
             context=context,
         )
         if context is not None:
+            quality_tests = build_quality_tests(
+                context, self.train_config.quality_count
+            )
             semantic_results, semantic_accuracy = run_semantic_check(
-                params, config, tokenizer, context, seed=seed
+                params, config, tokenizer, context, seed=seed, tests=quality_tests
             )
         else:
             semantic_results, semantic_accuracy = [], 0.0
@@ -11051,6 +11243,7 @@ def make_train_config(args: argparse.Namespace, dtype_name: str) -> TrainConfig:
         eval_batches=args.eval_batches,
         sample_interval=args.sample_interval,
         sample_count=args.sample_count,
+        quality_count=args.quality_count,
         sample_max_words=args.sample_max_words,
         sample_temperature=args.sample_temperature,
         sample_top_k=args.sample_top_k,
@@ -11240,6 +11433,11 @@ def run_training(args: argparse.Namespace) -> None:
     semantic_context = build_semantic_context(data_path)
     if semantic_context is None:
         console.print("[dim]Semantic check: no ontology sidecar for this data file.[/]")
+    quality_tests = build_quality_tests(semantic_context, train_config.quality_count)
+    console.print(
+        f"[dim]Content-quality check: {len(quality_tests)} sentences "
+        f"(target --quality-count {train_config.quality_count}).[/]"
+    )
 
     tokens_per_step = train_config.batch_size * model_config.block_size * train_config.grad_accum
     steps_per_epoch = max(1, len(train_data) // max(1, tokens_per_step))
@@ -11403,6 +11601,7 @@ def run_training(args: argparse.Namespace) -> None:
             tokenizer,
             semantic_context,
             seed=train_config.seed + step,
+            tests=quality_tests,
         )
 
     dashboard = Dashboard(
@@ -11507,6 +11706,7 @@ def run_training(args: argparse.Namespace) -> None:
             latest_tok_s=dashboard.latest_tok_s,
             elapsed=time.time() - dashboard.started,
             live=live_state,
+            paused=bool(web.control.get("paused")),
             warm_start=warm_stats,
         )
         report_path.parent.mkdir(parents=True, exist_ok=True)
@@ -11583,6 +11783,22 @@ def run_training(args: argparse.Namespace) -> None:
                 candidates.append(
                     (key, f"{threshold}/{max(total, threshold)} sentences correct", {"correct_count": correct, "sample_count": total})
                 )
+        semantic_accuracy = metrics.get("semantic_accuracy")
+        if semantic_accuracy is not None:
+            for key, threshold in (
+                ("quality_25", 0.25),
+                ("quality_50", 0.50),
+                ("quality_75", 0.75),
+                ("quality_90", 0.90),
+            ):
+                if key not in reached_milestones and semantic_accuracy >= threshold:
+                    candidates.append(
+                        (
+                            key,
+                            f"content quality ≥ {threshold * 100:.0f}%",
+                            {"semantic_accuracy": semantic_accuracy},
+                        )
+                    )
         val_loss = metrics.get("val_loss")
         if val_loss is not None:
             for key, threshold in (
@@ -12329,6 +12545,7 @@ def build_parser() -> argparse.ArgumentParser:
     train.add_argument("--eval-batches", type=int, default=10, help="validation batches per eval")
     train.add_argument("--sample-interval", type=int, default=50, help="steps between live samples (0 disables)")
     train.add_argument("--sample-count", type=int, default=30, help="number of live inference prompts")
+    train.add_argument("--quality-count", type=int, default=100, help="number of sentences in the content-quality check")
     train.add_argument("--sample-max-words", type=int, default=30, help="max generated words per prompt")
     train.add_argument("--sample-temperature", type=float, default=0.5, help="sampling temperature")
     train.add_argument("--sample-top-k", type=int, default=20, help="top-k sampling (0 disables)")

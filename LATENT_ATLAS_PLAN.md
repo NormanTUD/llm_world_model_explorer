@@ -275,6 +275,18 @@ drove each change, not just the feature.
 - `esc` alias avoids the classic `h` shadowing bug between the HTML escaper and
   canvas height in all plotting functions.
 
+## Stage 6 — ETA and 100-sentence content-quality check
+
+- The Overview now has a **schedule · ETA** panel: overall ETA, next-epoch ETA,
+  next content-quality-check ETA and next-eval ETA, each with a progress bar,
+  remaining-step text and paused/finished state. The topbar also has an `eta`
+  chip.
+- Content quality is now a balanced **100-sentence suite** built from the
+  ontology (`is_a`, `not_a`, `not_every`, `can_verb`, `can_see`); `--quality-count`
+  controls the size. It drives the semantic ring, semantic table and new
+  quality milestones (`quality_25/50/75/90`).
+- Live examples remain a separate 30-prompt stream (`--sample-count`).
+
 ## Open questions / risks
 
 - Tiny model may not encode much; be honest and show random-model baseline.
