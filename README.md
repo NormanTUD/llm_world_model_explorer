@@ -382,8 +382,19 @@ The percentage is also shown live in the dashboard after each sample interval. F
   dictionaries after every step, so sampling, Atlas and checkpoints are unchanged;
 - otherwise it falls back to the NumPy CPU backend.
 
-On a machine with `nvidia-smi`, the bootstrap installs PyTorch once if it is
-missing (large download). Check the actual state with:
+On a machine with `nvidia-smi`, the easiest fix is the GPU enable script:
+
+```bash
+./enable_gpu.sh
+```
+
+It recreates `.venv-worldllm` with **Python 3.12** (PyTorch has no wheels for
+3.14), installs the base dependencies, tries CUDA wheels (`cu128`, `cu126`,
+`cu124`) and verifies a real CUDA matmul before continuing. Override the wheel
+index with `WORLDLLM_TORCH_INDEX=... ./enable_gpu.sh`.
+
+The bootstrap also installs PyTorch once if it is missing (large download).
+Check the actual state with:
 
 ```bash
 python3 worldllm.py doctor

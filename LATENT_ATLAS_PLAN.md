@@ -313,6 +313,9 @@ drove each change, not just the feature.
   dependencies were already present (previously the early `_deps_available()`
   return skipped it). `python3 worldllm.py doctor` prints torch/CUDA/backend
   diagnostics.
+- `enable_gpu.sh` provides a one-command fix: recreates the venv with Python
+  3.12, installs torch from cu128/cu126/cu124 (or `WORLDLLM_TORCH_INDEX`), runs a
+  CUDA matmul smoke test and then `worldllm.py doctor`.
 - GPU enforcement and verification: nvidia-smi enumeration, torch/CUDA device
   count/name/VRAM/capability, GPU tensor smoke test, parameter-device assertion,
   first-step loss/grad/memory verification, dashboard device/GPU-memory chips,

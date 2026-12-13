@@ -64,6 +64,19 @@ def _venv_python() -> pathlib.Path:
     return VENV_DIR / "bin" / "python"
 
 
+def _venv_python_version(python_path: pathlib.Path):
+    try:
+        output = subprocess.check_output(
+            [str(python_path), "-c", "import sys; print(f'{sys.version_info[0]}.{sys.version_info[1]}')"],
+            text=True,
+            timeout=5,
+        ).strip()
+        major, minor = output.split(".")
+        return int(major), int(minor)
+    except Exception:
+        return None
+
+
 def _deps_available() -> bool:
     for name in DEPENDENCIES:
         if importlib.util.find_spec(name) is None:
@@ -164,9 +177,19 @@ def _ensure_gpu_torch(target_python: str) -> bool:
             marker.write_text("failed", encoding="utf-8")
         except Exception:
             pass
+        version = _venv_python_version(pathlib.Path(target_python))
+        hint = ""
+        if version is not None and version >= (3, 14):
+            hint = (
+                f"\n  Python {version[0]}.{version[1]} has no PyTorch wheels.\n"
+                "  Recreate the environment with Python 3.12:\n"
+                "    rm -rf .venv-worldllm\n"
+                "    WORLDLLM_PYTHON=3.12 ./start_test_run ...\n"
+            )
         print(
             "[bootstrap] PyTorch installation failed; continuing with the NumPy "
-            "CPU backend. Set WORLDLLM_TORCH_INDEX for a different wheel index.",
+            "CPU backend. Set WORLDLLM_TORCH_INDEX for a different wheel index."
+            + hint,
             file=sys.stderr,
         )
         return False
@@ -201,6 +224,14 @@ def _bootstrap() -> None:
         raise SystemExit(1)
 
     vpy = _venv_python()
+    if vpy.exists() and _gpu_support_requested():
+        version = _venv_python_version(vpy)
+        if version is not None and version >= (3, 14):
+            print(
+                "[bootstrap] PyTorch does not publish wheels for Python "
+                f"{version[0]}.{version[1]}. Recreating {VENV_DIR.name} with Python 3.12 ..."
+            )
+            shutil.rmtree(VENV_DIR, ignore_errors=True)
     if not vpy.exists():
         if VENV_DIR.exists():
             print(f"[bootstrap] removing broken environment: {VENV_DIR.name}")
@@ -208,7 +239,11 @@ def _bootstrap() -> None:
         pyver = os.environ.get(PYTHON_VERSION_ENV, sys.executable)
         print(f"[bootstrap] creating {VENV_DIR.name} with Python {pyver} via uv ...")
         created = False
-        for candidate in (pyver, sys.executable, "3.13", "3.12", "3.11", "3.10"):
+        if _gpu_support_requested():
+            candidates = ("3.12", "3.13", pyver, sys.executable, "3.11", "3.10")
+        else:
+            candidates = (pyver, sys.executable, "3.13", "3.12", "3.11", "3.10")
+        for candidate in candidates:
             try:
                 subprocess.run(
                     [uv, "venv", str(VENV_DIR), "--python", candidate, "--clear"],
