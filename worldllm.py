@@ -78,10 +78,106 @@ def _deps_available() -> bool:
         return False
 
 
+def _gpu_support_requested() -> bool:
+    argv = list(sys.argv[1:])
+    if not argv or argv[0] != "train":
+        return False
+    if os.environ.get("WORLDLLM_NO_GPU_BOOTSTRAP") == "1":
+        return False
+    device = None
+    for index, arg in enumerate(argv):
+        if arg == "--device" and index + 1 < len(argv):
+            device = argv[index + 1]
+        elif arg.startswith("--device="):
+            device = arg.split("=", 1)[1]
+    if device == "cpu":
+        return False
+    return shutil.which("nvidia-smi") is not None or sys.platform == "darwin"
+
+
+def _ensure_gpu_torch(target_python: str) -> bool:
+    """Install a GPU PyTorch wheel once when a train command asks for auto/cuda."""
+    if not _gpu_support_requested():
+        return False
+    marker = VENV_DIR / ".gpu_torch_install_failed"
+    check = subprocess.run(
+        [target_python, "-c", "import torch"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    if check.returncode == 0:
+        cuda_check = subprocess.run(
+            [
+                target_python,
+                "-c",
+                "import torch; raise SystemExit(0 if torch.cuda.is_available() else 1)",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        if cuda_check.returncode != 0:
+            index_url = os.environ.get(
+                "WORLDLLM_TORCH_INDEX",
+                "https://download.pytorch.org/whl/cu124",
+            )
+            print(
+                "[bootstrap] PyTorch is installed but CUDA is not available.\n"
+                f"  For a CUDA build run:\n"
+                f"  uv pip install --python {target_python} torch --index-url {index_url} --force-reinstall",
+                file=sys.stderr,
+            )
+        return False
+    if marker.exists():
+        print(
+            "[bootstrap] Skipping PyTorch install after a previous failure.\n"
+            f"  Retry manually: uv pip install --python {target_python} torch "
+            f"--index-url {os.environ.get('WORLDLLM_TORCH_INDEX', 'https://download.pytorch.org/whl/cu124')}",
+            file=sys.stderr,
+        )
+        return False
+    uv = shutil.which("uv")
+    if uv is None:
+        print(
+            "[bootstrap] GPU detected but uv is not on PATH; cannot install PyTorch.",
+            file=sys.stderr,
+        )
+        return False
+    print(
+        "[bootstrap] GPU detected; installing PyTorch (one-time, large download) ..."
+    )
+    command = [uv, "pip", "install", "--python", str(target_python), "torch"]
+    if shutil.which("nvidia-smi") is not None:
+        command += [
+            "--index-url",
+            os.environ.get(
+                "WORLDLLM_TORCH_INDEX",
+                "https://download.pytorch.org/whl/cu124",
+            ),
+        ]
+    try:
+        subprocess.run(command, check=True)
+        if marker.exists():
+            marker.unlink()
+        return True
+    except subprocess.CalledProcessError:
+        try:
+            marker.write_text("failed", encoding="utf-8")
+        except Exception:
+            pass
+        print(
+            "[bootstrap] PyTorch installation failed; continuing with the NumPy "
+            "CPU backend. Set WORLDLLM_TORCH_INDEX for a different wheel index.",
+            file=sys.stderr,
+        )
+        return False
+
+
 def _bootstrap() -> None:
     if os.environ.get(BOOTSTRAP_ENV) == "1":
+        _ensure_gpu_torch(sys.executable)
         return
     if _deps_available():
+        _ensure_gpu_torch(sys.executable)
         return
     if os.environ.get(NO_BOOTSTRAP_ENV) == "1":
         print(
@@ -153,46 +249,7 @@ def _bootstrap() -> None:
             )
             raise SystemExit(1)
 
-    device_requested = None
-    argv = list(sys.argv[1:])
-    for index, arg in enumerate(argv):
-        if arg == "--device" and index + 1 < len(argv):
-            device_requested = argv[index + 1]
-        elif arg.startswith("--device="):
-            device_requested = arg.split("=", 1)[1]
-
-    if (
-        argv
-        and argv[0] == "train"
-        and device_requested != "cpu"
-        and os.environ.get("WORLDLLM_NO_GPU_BOOTSTRAP") != "1"
-        and (shutil.which("nvidia-smi") is not None or sys.platform == "darwin")
-    ):
-        torch_check = subprocess.run(
-            [str(vpy), "-c", "import torch"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        if torch_check.returncode != 0:
-            print(
-                "[bootstrap] GPU detected; installing PyTorch (one-time, large download) ..."
-            )
-            torch_command = [uv, "pip", "install", "--python", str(vpy), "torch"]
-            if shutil.which("nvidia-smi") is not None:
-                index_url = os.environ.get(
-                    "WORLDLLM_TORCH_INDEX",
-                    "https://download.pytorch.org/whl/cu124",
-                )
-                torch_command += ["--index-url", index_url]
-            try:
-                subprocess.run(torch_command, check=True)
-            except subprocess.CalledProcessError:
-                print(
-                    "[bootstrap] PyTorch installation failed; continuing with the "
-                    "NumPy CPU backend. Set WORLDLLM_TORCH_INDEX if you need a "
-                    "different wheel index.",
-                    file=sys.stderr,
-                )
+    _ensure_gpu_torch(str(vpy))
 
     env = os.environ.copy()
     env[BOOTSTRAP_ENV] = "1"
@@ -11646,6 +11703,12 @@ def select_training_backend(requested: str):
                 "PyTorch is not installed in this environment.",
                 "Install it with: uv pip install torch --index-url https://download.pytorch.org/whl/cu124",
             )
+        if shutil.which("nvidia-smi") is not None:
+            return (
+                "numpy",
+                "cpu",
+                "NVIDIA GPU detected but PyTorch is missing; install torch for GPU training",
+            )
         return "numpy", "cpu", "PyTorch not installed; using CPU"
     if requested in ("auto", "cuda"):
         if torch.cuda.is_available():
@@ -11660,6 +11723,12 @@ def select_training_backend(requested: str):
             raise UserError(
                 "CUDA was requested but no CUDA device is available.",
                 "Use --device cpu, or check the NVIDIA driver / PyTorch CUDA build.",
+            )
+        if shutil.which("nvidia-smi") is not None:
+            return (
+                "numpy",
+                "cpu",
+                "PyTorch is installed but CUDA is unavailable; install a CUDA-enabled torch wheel",
             )
     if requested == "mps":
         if getattr(torch.backends, "mps", None) and torch.backends.mps.is_available():
@@ -13005,6 +13074,57 @@ def run_check(args: argparse.Namespace) -> None:
 # ---------------------------------------------------------------------------
 
 
+def run_doctor(args: argparse.Namespace) -> None:
+    lines = [
+        f"python           {sys.executable}",
+        f"project          {PROJECT_ROOT}",
+        f"nvidia-smi       {shutil.which('nvidia-smi') or 'not found'}",
+        f"torch available  {TORCH_AVAILABLE}",
+    ]
+    if TORCH_AVAILABLE:
+        try:
+            lines.append(f"torch version    {torch.__version__}")
+            lines.append(f"cuda available   {torch.cuda.is_available()}")
+            lines.append(f"cuda devices     {torch.cuda.device_count()}")
+            if torch.cuda.is_available():
+                lines.append(f"gpu 0            {torch.cuda.get_device_name(0)}")
+                try:
+                    free, total = torch.cuda.mem_get_info()
+                    lines.append(
+                        f"vram             {free / 1024**3:.1f} GB free / {total / 1024**3:.1f} GB"
+                    )
+                except Exception:
+                    pass
+        except Exception as exc:
+            lines.append(f"torch error      {exc}")
+    try:
+        backend, device, detail = select_training_backend(getattr(args, "device", "auto"))
+        lines.append(f"selected backend {backend} / {device}")
+        lines.append(f"detail           {detail}")
+    except UserError as exc:
+        lines.append(f"selection        error: {exc.message}")
+    console.print(
+        Panel(
+            Text("\n".join(lines), style="cyan"),
+            title="[bold cyan]worldllm doctor[/]",
+            border_style="cyan",
+            box=box.ROUNDED,
+        )
+    )
+    if TORCH_AVAILABLE and not torch.cuda.is_available() and shutil.which("nvidia-smi"):
+        console.print(
+            "[yellow]NVIDIA GPU present but CUDA is not available in torch.[/]\n"
+            "Install a CUDA wheel:\n"
+            "  uv pip install --python .venv-worldllm/bin/python torch "
+            "--index-url https://download.pytorch.org/whl/cu124 --force-reinstall"
+        )
+    if not TORCH_AVAILABLE and shutil.which("nvidia-smi"):
+        console.print(
+            "[yellow]NVIDIA GPU present but torch is missing.[/] Run a train command "
+            "once, or install torch manually as above."
+        )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="worldllm.py",
@@ -13135,6 +13255,9 @@ def build_parser() -> argparse.ArgumentParser:
     chk.add_argument("--data", default=None, help="data file (default: from run config)")
     chk.add_argument("--device", default="cpu", choices=["auto", "cpu", "cuda", "mps"], help="device (CPU-only backend)")
 
+    doctor = sub.add_parser("doctor", help="show Python / PyTorch / CUDA / backend diagnostics")
+    doctor.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda", "mps"], help="device mode to report")
+
     return parser
 
 
@@ -13168,6 +13291,8 @@ def main() -> None:
             run_eval(args)
         elif args.command == "check":
             run_check(args)
+        elif args.command == "doctor":
+            run_doctor(args)
         else:
             parser.print_help()
     except UserError as exc:

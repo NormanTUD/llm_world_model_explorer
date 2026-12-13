@@ -309,6 +309,10 @@ drove each change, not just the feature.
 - On CPU-only machines (including this one) the code path is exactly the old
   autograd + NumPy backend. `--device cpu` forces it.
 - Environment controls: `WORLDLLM_TORCH_INDEX`, `WORLDLLM_NO_GPU_BOOTSTRAP`.
+- Bootstrap bug fixed: GPU/PyTorch installation now also runs when the base
+  dependencies were already present (previously the early `_deps_available()`
+  return skipped it). `python3 worldllm.py doctor` prints torch/CUDA/backend
+  diagnostics.
 
 ## Open questions / risks
 

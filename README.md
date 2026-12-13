@@ -383,7 +383,15 @@ The percentage is also shown live in the dashboard after each sample interval. F
 - otherwise it falls back to the NumPy CPU backend.
 
 On a machine with `nvidia-smi`, the bootstrap installs PyTorch once if it is
-missing (large download). Override the wheel index or disable it with:
+missing (large download). Check the actual state with:
+
+```bash
+python3 worldllm.py doctor
+```
+
+It prints Python, `nvidia-smi`, torch version, CUDA availability, device count,
+VRAM and the selected backend. Override the wheel index or disable the
+auto-install with:
 
 ```bash
 WORLDLLM_TORCH_INDEX=https://download.pytorch.org/whl/cu124 ./start_test_run
