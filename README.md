@@ -401,11 +401,24 @@ WORLDLLM_TORCH_INDEX=https://download.pytorch.org/whl/cu124 ./start_test_run
 WORLDLLM_NO_GPU_BOOTSTRAP=1 ./start_test_run
 ```
 
-Force CPU-only training:
+A GPU machine is protected against silent CPU fallback: `start_test_run`
+automatically adds `--require-gpu` when `nvidia-smi` exists, so training stops
+with a clear error instead of quietly using CPU. Force CPU-only explicitly with:
 
 ```bash
 ./start_test_run --device cpu
 ```
+
+If you want the underlying command to fail on a missing GPU:
+
+```bash
+python3 worldllm.py train --require-gpu --device auto ...
+```
+
+When GPU training starts, the terminal prints the detected GPU/VRAM, verifies
+that every model parameter is on CUDA, runs a tensor smoke test, and after the
+first optimizer step prints `GPU ACTIVE` with loss, grad norm and allocated
+memory. The dashboard header/topbar also show the device and GPU memory.
 
 Resuming a GPU run on a CPU-only machine works: checkpoints remain NumPy, but
 the torch optimizer state is reset on resume.

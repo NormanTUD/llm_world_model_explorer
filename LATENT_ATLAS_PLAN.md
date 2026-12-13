@@ -313,6 +313,11 @@ drove each change, not just the feature.
   dependencies were already present (previously the early `_deps_available()`
   return skipped it). `python3 worldllm.py doctor` prints torch/CUDA/backend
   diagnostics.
+- GPU enforcement and verification: nvidia-smi enumeration, torch/CUDA device
+  count/name/VRAM/capability, GPU tensor smoke test, parameter-device assertion,
+  first-step loss/grad/memory verification, dashboard device/GPU-memory chips,
+  `GPU NOT ACTIVE` warning, and `--require-gpu` (auto-added by
+  `start_test_run` when nvidia-smi exists).
 
 ## Open questions / risks
 

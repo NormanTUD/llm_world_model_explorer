@@ -1011,7 +1011,19 @@ if TORCH_AVAILABLE:
                 model_config, device, dtype=getattr(train_config, "dtype", "float32")
             )
             self.model.load_numpy(params)
+            if self.device.type == "cuda":
+                wrong = [name for name, parameter in self.model.p.items() if not parameter.is_cuda]
+                if wrong:
+                    raise RuntimeError(
+                        "GPU verification failed: parameters not on CUDA: "
+                        + ", ".join(wrong[:5])
+                    )
+                probe = torch.randn(16, 16, device=self.device)
+                _ = probe @ probe
+                torch.cuda.synchronize()
             self.grad_accum = max(1, int(train_config.grad_accum))
+            self.steps_done = 0
+            self.first_step_verified = False
             self.optimizer = torch.optim.AdamW(
                 list(self.model.p.values()),
                 lr=float(train_config.lr),
@@ -1071,7 +1083,21 @@ if TORCH_AVAILABLE:
                 total_norm = torch.tensor(0.0, device=self.device)
             self.optimizer.step()
             self.last_loss = self._loss_sum / self.grad_accum
+            self.steps_done += 1
+            if self.device.type == "cuda":
+                self.first_step_verified = True
             return float(total_norm)
+
+        def telemetry(self) -> Dict[str, Any]:
+            data: Dict[str, Any] = {"device": str(self.device), "steps_done": self.steps_done}
+            if self.device.type == "cuda":
+                try:
+                    data["allocated_mb"] = round(torch.cuda.memory_allocated() / 1024**2, 1)
+                    data["reserved_mb"] = round(torch.cuda.memory_reserved() / 1024**2, 1)
+                    data["max_allocated_mb"] = round(torch.cuda.max_memory_allocated() / 1024**2, 1)
+                except Exception:
+                    pass
+            return data
 
         def sync_to_numpy(self, params: Dict[str, np.ndarray]) -> None:
             with torch.no_grad():
@@ -5275,6 +5301,9 @@ def _web_sections(state: Dict[str, Any]) -> Dict[str, str]:
     latest_lr = state["latest_lr"]
     latest_grad = state["latest_grad"]
     latest_tok_s = state["latest_tok_s"]
+    device_label = state.get("device_label", "CPU · autograd+numpy")
+    gpu_active = bool(state.get("gpu_active", False))
+    gpu_telemetry = state.get("gpu_telemetry") or {}
     best_val = state["best_val"]
     best_step = state["best_step"]
     elapsed = state["elapsed"]
@@ -5352,8 +5381,8 @@ def _web_sections(state: Dict[str, Any]) -> Dict[str, str]:
     header = (
         f'<div class="headline"><span class="run">run {html_escape(run_id)}</span> {live_badge}</div>'
         f'<div class="sub">data <b>{html_escape(data_label)}</b> · tokenizer '
-        f'<b>{html_escape(tokenizer_mode)}</b> · step <b>{step}</b> · epoch '
-        f'<b>{epoch:.2f}</b> · updated <b>{html_escape(updated)}</b></div>'
+        f'<b>{html_escape(tokenizer_mode)}</b> · device <b>{html_escape(device_label)}</b> · '
+        f'step <b>{step}</b> · epoch <b>{epoch:.2f}</b> · updated <b>{html_escape(updated)}</b></div>'
     )
     warm_info = state.get("warm_start")
     if warm_info:
@@ -5403,6 +5432,7 @@ def _web_sections(state: Dict[str, Any]) -> Dict[str, str]:
     topstats = '<div class="topstats">' + "".join([
         chip("step", f"{step}/{train_config.steps}"),
         chip("epoch", f"{epoch:.2f}"),
+        chip("device", device_label),
         chip("eta", format_duration(eta_total)),
         chip("train", fmt(latest_train), trend_text),
         chip("val", fmt(latest_val)),
@@ -5410,7 +5440,7 @@ def _web_sections(state: Dict[str, Any]) -> Dict[str, str]:
         chip("lr", f"{latest_lr:.2e}"),
         chip("semantic", f"{semantic_accuracy * 100:.1f}%"),
         chip("grad", fmt(latest_grad, 2)),
-    ]) + '</div>'
+    ] + ([chip("gpu mem", f"{gpu_telemetry.get('allocated_mb', '?')} MB")] if gpu_active else [])) + '</div>'
 
     def eta_card(label: str, value: str, detail: str, progress: float) -> str:
         width = max(0.0, min(100.0, progress * 100.0))
@@ -11693,6 +11723,66 @@ def maybe_recreate_ontology(
     )
 
 
+def gpu_diagnostics() -> Dict[str, Any]:
+    info: Dict[str, Any] = {
+        "nvidia_smi": shutil.which("nvidia-smi"),
+        "torch_available": TORCH_AVAILABLE,
+        "gpus": [],
+        "torch_gpus": [],
+    }
+    if info["nvidia_smi"]:
+        try:
+            result = subprocess.run(
+                [
+                    "nvidia-smi",
+                    "--query-gpu=index,name,driver_version,memory.total,memory.free,utilization.gpu",
+                    "--format=csv,noheader,nounits",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=4,
+            )
+            for line in result.stdout.splitlines():
+                parts = [part.strip() for part in line.split(",")]
+                if len(parts) >= 6:
+                    info["gpus"].append(
+                        {
+                            "index": parts[0],
+                            "name": parts[1],
+                            "driver": parts[2],
+                            "memory_total_mb": parts[3],
+                            "memory_free_mb": parts[4],
+                            "utilization": parts[5],
+                        }
+                    )
+        except Exception:
+            pass
+    if TORCH_AVAILABLE:
+        try:
+            info["torch_version"] = torch.__version__
+            info["cuda_available"] = torch.cuda.is_available()
+            info["device_count"] = torch.cuda.device_count()
+            if torch.cuda.is_available():
+                for index in range(torch.cuda.device_count()):
+                    free = total = None
+                    try:
+                        free, total = torch.cuda.mem_get_info(index)
+                    except Exception:
+                        pass
+                    info["torch_gpus"].append(
+                        {
+                            "index": index,
+                            "name": torch.cuda.get_device_name(index),
+                            "capability": torch.cuda.get_device_capability(index),
+                            "free_gb": round(free / 1024**3, 2) if free else None,
+                            "total_gb": round(total / 1024**3, 2) if total else None,
+                        }
+                    )
+        except Exception as exc:
+            info["torch_error"] = str(exc)
+    return info
+
+
 def select_training_backend(requested: str):
     requested = (requested or "auto").lower()
     if requested == "cpu":
@@ -12104,6 +12194,30 @@ def run_training(args: argparse.Namespace) -> None:
             torch_trainer = None
     if torch_trainer is None:
         console.print(f"[dim]Backend selected:[/] autograd + numpy (CPU) · {device_detail}")
+        if shutil.which("nvidia-smi") is not None:
+            console.print(
+                Panel(
+                    Text(
+                        "NVIDIA GPU detected but the GPU backend is NOT active.\n"
+                        f"Reason: {device_detail}\n\n"
+                        "Run: python3 worldllm.py doctor\n"
+                        "Install/fix PyTorch or pass --device cpu to acknowledge CPU training.",
+                        style="yellow",
+                    ),
+                    title="[bold yellow]GPU NOT ACTIVE[/]",
+                    border_style="yellow",
+                    box=box.ROUNDED,
+                )
+            )
+    if getattr(args, "require_gpu", False) and torch_trainer is None:
+        raise UserError(
+            "GPU training was required, but the GPU backend is not active.",
+            f"Reason: {device_detail}. Run `python3 worldllm.py doctor` and install a CUDA PyTorch wheel.",
+        )
+
+    device_label = (
+        device_detail if torch_trainer is not None else "CPU · autograd+numpy"
+    )
 
     if start_step >= train_config.steps:
         raise UserError(
@@ -12289,6 +12403,9 @@ def run_training(args: argparse.Namespace) -> None:
             elapsed=time.time() - dashboard.started,
             live=live_state,
             paused=bool(web.control.get("paused")),
+            device_label=device_label,
+            gpu_active=torch_trainer is not None,
+            gpu_telemetry=torch_trainer.telemetry() if torch_trainer is not None else {},
             warm_start=warm_stats,
         )
         report_path.parent.mkdir(parents=True, exist_ok=True)
@@ -12448,6 +12565,7 @@ def run_training(args: argparse.Namespace) -> None:
     smooth_grad = 0.0
     lr_multiplier = float(resume_payload.get("lr_multiplier", 1.0)) if resume_payload else 1.0
     plateau_bad = 0
+    gpu_step_reported = False
 
     try:
         with Live(
@@ -12490,6 +12608,25 @@ def run_training(args: argparse.Namespace) -> None:
                     torch_trainer.sync_to_numpy(params)
                     last_completed_step = step
                     last_loss_value = torch_trainer.last_loss
+                    if torch_trainer.steps_done == 1 and not gpu_step_reported:
+                        telemetry = torch_trainer.telemetry()
+                        console.print(
+                            Panel(
+                                Text(
+                                    f"GPU ACTIVE: {device_detail}\n"
+                                    f"first optimizer step verified · loss {last_loss_value:.4f} · "
+                                    f"grad norm {grad_norm:.4f}\n"
+                                    f"device {telemetry.get('device')} · "
+                                    f"memory {telemetry.get('allocated_mb', '?')} MB allocated / "
+                                    f"{telemetry.get('reserved_mb', '?')} MB reserved",
+                                    style="green",
+                                ),
+                                title="[bold green]GPU training verified[/]",
+                                border_style="green",
+                                box=box.ROUNDED,
+                            )
+                        )
+                        gpu_step_reported = True
                 else:
                     collected_grads = None
                     for micro in range(train_config.grad_accum):
@@ -13075,34 +13212,47 @@ def run_check(args: argparse.Namespace) -> None:
 
 
 def run_doctor(args: argparse.Namespace) -> None:
+    info = gpu_diagnostics()
     lines = [
-        f"python           {sys.executable}",
-        f"project          {PROJECT_ROOT}",
-        f"nvidia-smi       {shutil.which('nvidia-smi') or 'not found'}",
-        f"torch available  {TORCH_AVAILABLE}",
+        f"python               {sys.executable}",
+        f"project              {PROJECT_ROOT}",
+        f"nvidia-smi           {info.get('nvidia_smi') or 'not found'}",
+        f"torch available      {TORCH_AVAILABLE}",
     ]
     if TORCH_AVAILABLE:
+        lines.append(f"torch version        {info.get('torch_version', '?')}")
+        lines.append(f"cuda available       {info.get('cuda_available')}")
+        lines.append(f"cuda device count    {info.get('device_count')}")
+        for gpu in info.get("torch_gpus", []):
+            lines.append(
+                f"torch gpu {gpu['index']}          {gpu['name']} · "
+                f"cc {gpu['capability'][0]}.{gpu['capability'][1]} · "
+                f"{gpu['free_gb']} / {gpu['total_gb']} GB free"
+            )
+        if info.get("torch_error"):
+            lines.append(f"torch error          {info['torch_error']}")
+    for gpu in info.get("gpus", []):
+        lines.append(
+            f"nvidia-smi gpu {gpu['index']}     {gpu['name']} · driver "
+            f"{gpu['driver']} · {gpu['memory_free_mb']}/{gpu['memory_total_mb']} MB free · "
+            f"util {gpu['utilization']}%"
+        )
+    smoke = "not run"
+    if TORCH_AVAILABLE and info.get("cuda_available"):
         try:
-            lines.append(f"torch version    {torch.__version__}")
-            lines.append(f"cuda available   {torch.cuda.is_available()}")
-            lines.append(f"cuda devices     {torch.cuda.device_count()}")
-            if torch.cuda.is_available():
-                lines.append(f"gpu 0            {torch.cuda.get_device_name(0)}")
-                try:
-                    free, total = torch.cuda.mem_get_info()
-                    lines.append(
-                        f"vram             {free / 1024**3:.1f} GB free / {total / 1024**3:.1f} GB"
-                    )
-                except Exception:
-                    pass
+            a = torch.randn(32, 32, device="cuda")
+            b = a @ a
+            torch.cuda.synchronize()
+            smoke = f"ok ({b.device}, {torch.cuda.get_device_name(0)})"
         except Exception as exc:
-            lines.append(f"torch error      {exc}")
+            smoke = f"FAILED: {exc}"
+    lines.append(f"gpu tensor smoke test {smoke}")
     try:
         backend, device, detail = select_training_backend(getattr(args, "device", "auto"))
-        lines.append(f"selected backend {backend} / {device}")
-        lines.append(f"detail           {detail}")
+        lines.append(f"selected backend     {backend} / {device}")
+        lines.append(f"detail               {detail}")
     except UserError as exc:
-        lines.append(f"selection        error: {exc.message}")
+        lines.append(f"selection            error: {exc.message}")
     console.print(
         Panel(
             Text("\n".join(lines), style="cyan"),
@@ -13111,17 +13261,23 @@ def run_doctor(args: argparse.Namespace) -> None:
             box=box.ROUNDED,
         )
     )
-    if TORCH_AVAILABLE and not torch.cuda.is_available() and shutil.which("nvidia-smi"):
+    if TORCH_AVAILABLE and not info.get("cuda_available") and info.get("nvidia_smi"):
         console.print(
             "[yellow]NVIDIA GPU present but CUDA is not available in torch.[/]\n"
             "Install a CUDA wheel:\n"
             "  uv pip install --python .venv-worldllm/bin/python torch "
             "--index-url https://download.pytorch.org/whl/cu124 --force-reinstall"
         )
-    if not TORCH_AVAILABLE and shutil.which("nvidia-smi"):
+    if not TORCH_AVAILABLE and info.get("nvidia_smi"):
         console.print(
             "[yellow]NVIDIA GPU present but torch is missing.[/] Run a train command "
             "once, or install torch manually as above."
+        )
+    if info.get("nvidia_smi") and not info.get("torch_gpus"):
+        console.print(
+            "[yellow]nvidia-smi sees a GPU but torch does not. This usually means "
+            "a CPU-only torch wheel or a driver/CUDA mismatch. Use a CUDA wheel index "
+            "that matches your driver.[/]"
         )
 
 
@@ -13202,6 +13358,7 @@ def build_parser() -> argparse.ArgumentParser:
     train.add_argument("--save-interval", type=int, default=100, help="steps between checkpoints")
     train.add_argument("--seed", type=int, default=1337, help="random seed")
     train.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda", "mps"], help="auto uses CUDA/MPS via PyTorch when available, otherwise NumPy CPU")
+    train.add_argument("--require-gpu", action="store_true", help="fail instead of silently falling back to CPU when a GPU is expected")
     train.add_argument("--dtype", default="float32", choices=["float32", "float64"], help="numeric precision")
     train.add_argument("--no-plot", action="store_true", help="disable the live CLI loss plot")
     train.add_argument("--no-continue-prompt", action="store_true", help="do not ask to continue training when the run finishes")

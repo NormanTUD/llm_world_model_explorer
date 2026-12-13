@@ -56,6 +56,28 @@ defaults=(
 
 user_args=("$@")
 
+# On a machine with nvidia-smi, never silently fall back to CPU:
+# require the GPU unless the user explicitly asked for CPU.
+if command -v nvidia-smi >/dev/null 2>&1; then
+    user_cpu=false
+    user_require=false
+    for ((i = 0; i < ${#user_args[@]}; i++)); do
+        arg="${user_args[$i]}"
+        case "$arg" in
+            --device=cpu) user_cpu=true ;;
+            --device)
+                if [[ $((i + 1)) -lt ${#user_args[@]} && "${user_args[$((i + 1))]}" == "cpu" ]]; then
+                    user_cpu=true
+                fi
+                ;;
+            --require-gpu) user_require=true ;;
+        esac
+    done
+    if [[ "$user_cpu" != "true" && "$user_require" != "true" ]]; then
+        user_args+=(--require-gpu)
+    fi
+fi
+
 # If the user chooses steps or train-forever, drop the default --epochs.
 has_steps=false
 has_forever=false
