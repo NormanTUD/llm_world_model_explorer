@@ -29,6 +29,7 @@ import random
 import re
 import resource
 import shutil
+import socket
 import subprocess
 import sys
 import time
@@ -9849,6 +9850,25 @@ def _web_page(sections: Dict[str, str], live: bool, static: bool = False, atlas_
         + "</body></html>"
     )
 
+def _local_lan_urls(port: int) -> List[str]:
+    urls = set()
+    try:
+        hostname = socket.gethostname()
+        for info in socket.getaddrinfo(hostname, None, socket.AF_INET):
+            ip = info[4][0]
+            if ip and not ip.startswith("127."):
+                urls.add(f"http://{ip}:{port}/")
+    except Exception:
+        pass
+    try:
+        for ip in socket.gethostbyname_ex(socket.gethostname())[2]:
+            if ip and not ip.startswith("127."):
+                urls.add(f"http://{ip}:{port}/")
+    except Exception:
+        pass
+    return sorted(urls)
+
+
 class LiveWebDashboard:
     def __init__(
         self,
@@ -9893,6 +9913,8 @@ class LiveWebDashboard:
         self.server: Optional[ThreadingHTTPServer] = None
         self.port: Optional[int] = None
         self.url: Optional[str] = None
+        self.host: str = "0.0.0.0"
+        self.lan_urls: List[str] = []
 
     def update(self, **state: Any) -> None:
         full = {
@@ -10320,7 +10342,7 @@ class LiveWebDashboard:
             result["trace"] = trace
         return result
 
-    def start(self, port: int = 8765) -> str:
+    def start(self, port: int = 8765, host: str = "0.0.0.0") -> str:
         dashboard = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -10489,15 +10511,27 @@ class LiveWebDashboard:
                 return
 
         selected = port
+        bind_host = host or "0.0.0.0"
+        self.host = bind_host
         try:
-            server = ThreadingHTTPServer(("127.0.0.1", selected), Handler)
+            server = ThreadingHTTPServer((bind_host, selected), Handler)
         except OSError:
-            server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+            self.host = "127.0.0.1"
+            try:
+                server = ThreadingHTTPServer(("127.0.0.1", selected), Handler)
+            except OSError:
+                server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         server.daemon_threads = True
         server.dashboard = dashboard  # type: ignore[attr-defined]
         self.server = server
         self.port = int(server.server_address[1])
         self.url = f"http://127.0.0.1:{self.port}/"
+        if self.host in ("0.0.0.0", "::", ""):
+            self.lan_urls = _local_lan_urls(self.port)
+        elif self.host not in ("127.0.0.1", "localhost"):
+            self.lan_urls = [f"http://{self.host}:{self.port}/"]
+        else:
+            self.lan_urls = []
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         return self.url
@@ -11141,16 +11175,22 @@ def run_training(args: argparse.Namespace) -> None:
             params=params,
         )
         if not args.no_web:
-            web.start(args.web_port)
+            web.start(args.web_port, getattr(args, "web_host", "0.0.0.0"))
         _ACTIVE_WEB = web
     dashboard.web_url = web.url
     if web.url:
+        shown_urls = [web.url] + [url for url in (web.lan_urls or []) if url != web.url]
+        exposure = ""
+        if web.host in ("0.0.0.0", "::", ""):
+            exposure = "\nLAN exposure is enabled by default (no authentication). Use --web-host 127.0.0.1 for local-only."
         console.print(
             Panel(
                 Text(
-                    f"Live browser dashboard:\n{web.url}\n\n"
-                    "Open this URL in your browser. It updates live without reload.\n"
-                    f"Static report: {report_path}",
+                    "Live browser dashboard:\n"
+                    + "\n".join(f"  {url}" for url in shown_urls)
+                    + "\n\nOpen this URL in your browser. It updates live without reload."
+                    + exposure
+                    + f"\nStatic report: {report_path}",
                     style="cyan",
                 ),
                 title="[bold cyan]browser dashboard[/]",
@@ -12034,6 +12074,7 @@ def build_parser() -> argparse.ArgumentParser:
     train.add_argument("--no-continue-prompt", action="store_true", help="do not ask to continue training when the run finishes")
     train.add_argument("--no-web", action="store_true", help="do not start the local live browser dashboard")
     train.add_argument("--web-port", type=int, default=8765, help="port for the live browser dashboard (0 = auto)")
+    train.add_argument("--web-host", default="0.0.0.0", help="bind address for the live dashboard (default 0.0.0.0 = LAN-visible; use 127.0.0.1 for local-only)")
 
     sample = sub.add_parser("sample", help="sample from a saved run")
     sample.add_argument("--run", default="001", help="run id")

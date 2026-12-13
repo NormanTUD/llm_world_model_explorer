@@ -253,6 +253,15 @@ drove each change, not just the feature.
   `./start_test_run --data ontology_world_50.txt --epochs=1000
   --recreate_ontology_file=5mb` works as requested.
 
+## Stage 4 — LAN-visible dashboard
+
+- The live dashboard now binds to `0.0.0.0` by default (`--web-host`), prints
+  the localhost URL plus discovered LAN IPv4 URLs, and shows a security warning
+  because there is no authentication.
+- `--web-host 127.0.0.1` restores local-only behavior. Control endpoints
+  (pause, milestone save, resource caps, predictions) share the same binding,
+  so firewall/trusted-network caution is required.
+
 ## Open questions / risks
 
 - Tiny model may not encode much; be honest and show random-model baseline.

@@ -68,12 +68,22 @@ NO_CLEAR=1 ./start_test_run --steps 20
 
 ## Live browser dashboard
 
-Training starts a local web dashboard and prints:
+Training starts a web dashboard and prints its local and LAN URLs:
 
 ```text
-Live browser report: http://127.0.0.1:8765/
+Live browser dashboard:
+  http://127.0.0.1:8765/
+  http://192.168.1.42:8765/
 Static report: runs/run_001/report.html
 ```
+
+The server binds to **`0.0.0.0` by default**, so other machines on the same
+network can open it via the printed LAN address. Use
+`--web-host 127.0.0.1` to restrict it to the local machine.
+
+> **Security:** the dashboard has **no authentication** and also exposes the
+> control endpoints (pause, milestone save, resource caps, predictions). Only
+> expose it on a trusted network or firewall the port.
 
 Open the URL in your browser. The page updates live via `fetch` every second — **no reload needed**.
 
@@ -85,7 +95,7 @@ The interface uses a persistent left sidebar with a mini loss plot and grouped n
 - **Plots:** large loss plot, learning-rate plot and **semantic-accuracy-over-time plot**,
 - **Config:** complete model and training configuration,
 - **Semantic:** complete per-test correctness table with the step of the last check,
-- **Examples:** 12 varied live inference examples with ontology checks, clause breakdowns and the step at which they were generated (refreshed every 50 steps by default, or immediately via **Update now**),
+- **Examples:** 30 varied live inference examples by default with ontology checks, clause breakdowns and the step at which they were generated (refreshed every 50 steps by default, or immediately via **Update now**),
 - **Saved:** all named predictions you saved from the Playground (also included in the static report).
 
 Navigation is grouped as **Monitor** (Overview, Playground), **Model** (Model, Plots, Config) and **Data** (Semantic, Examples, Saved). On narrow screens the sidebar collapses above the content.
@@ -102,6 +112,12 @@ Use a custom port, or `0` for an automatic free port:
 
 ```bash
 python3 worldllm.py train --run 001 --web-port 9000
+```
+
+Bind only to localhost (not visible to other machines):
+
+```bash
+python3 worldllm.py train --run 001 --web-host 127.0.0.1
 ```
 
 ## Latent Atlas
