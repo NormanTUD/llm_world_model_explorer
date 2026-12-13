@@ -193,6 +193,153 @@ def betti_curve(
     }
 
 
+def _farthest_point_sample(points: np.ndarray, max_points: int) -> np.ndarray:
+    n = points.shape[0]
+    if n <= max_points:
+        return points
+    center = points.mean(axis=0)
+    selected = [int(np.argmin(((points - center) ** 2).sum(axis=1)))]
+    distances = ((points - points[selected[0]]) ** 2).sum(axis=1)
+    while len(selected) < max_points:
+        idx = int(np.argmax(distances))
+        if idx in selected:
+            break
+        selected.append(idx)
+        distances = np.minimum(distances, ((points - points[idx]) ** 2).sum(axis=1))
+    return points[selected]
+
+
+def rips_persistence(
+    points,
+    max_points: int = 64,
+    steps: int = 60,
+) -> Optional[Dict[str, Any]]:
+    """Exact Vietoris-Rips persistence for H0/H1 on a small point cloud.
+
+    H1 deaths are computed with all 2-simplices (triangles), so this is a real
+    boundary-matrix reduction, not a Betti-curve approximation.  Large clouds are
+    deterministically farthest-point subsampled to keep the boundary matrix small.
+    """
+    data = np.asarray(points, dtype=np.float64)
+    if data.ndim != 2 or data.shape[0] < 4:
+        return None
+    data = _farthest_point_sample(data, max(8, int(max_points)))
+    n = data.shape[0]
+    diff = data[:, None, :] - data[None, :, :]
+    distances = np.sqrt((diff * diff).sum(axis=-1))
+    finite = distances[~np.eye(n, dtype=bool)]
+    finite = finite[np.isfinite(finite)]
+    if finite.size == 0 or finite.max() <= 1e-12:
+        return None
+
+    # Build vertices, edges, triangles with filtration values.
+    simplices: List[Dict[str, Any]] = []
+    for i in range(n):
+        simplices.append({"dim": 0, "value": 0.0, "verts": (i,)})
+    for i in range(n):
+        for j in range(i + 1, n):
+            simplices.append({"dim": 1, "value": float(distances[i, j]), "verts": (i, j)})
+    for i in range(n):
+        for j in range(i + 1, n):
+            for k in range(j + 1, n):
+                value = float(max(distances[i, j], distances[i, k], distances[j, k]))
+                simplices.append({"dim": 2, "value": value, "verts": (i, j, k)})
+    simplices.sort(key=lambda item: (item["value"], item["dim"], item["verts"]))
+    for index, simplex in enumerate(simplices):
+        simplex["index"] = index
+    vertex_index = {simplex["verts"][0]: simplex["index"] for simplex in simplices if simplex["dim"] == 0}
+    edge_index = {
+        simplex["verts"]: simplex["index"] for simplex in simplices if simplex["dim"] == 1
+    }
+    columns: List[int] = []
+    for simplex in simplices:
+        verts = simplex["verts"]
+        if simplex["dim"] == 0:
+            columns.append(0)
+        elif simplex["dim"] == 1:
+            columns.append((1 << vertex_index[verts[0]]) | (1 << vertex_index[verts[1]]))
+        else:
+            a, b, c = verts
+            boundary = 0
+            for edge in ((a, b), (a, c), (b, c)):
+                boundary |= 1 << edge_index[edge]
+            columns.append(boundary)
+
+    # Standard GF(2) column reduction.
+    low_to_column: Dict[int, int] = {}
+    pairs: List[Tuple[int, int]] = []
+    for column_index, column in enumerate(columns):
+        while column:
+            pivot = column.bit_length() - 1
+            if pivot in low_to_column:
+                column ^= columns[low_to_column[pivot]]
+            else:
+                low_to_column[pivot] = column_index
+                break
+        if column:
+            pivot = column.bit_length() - 1
+            pairs.append((pivot, column_index))
+
+    max_threshold = float(finite.max())
+    intervals: Dict[int, List[Dict[str, Any]]] = {0: [], 1: []}
+    born_dead = {death for _birth, death in pairs}
+    for birth, death in pairs:
+        birth_dim = int(simplices[birth]["dim"])
+        if birth_dim not in (0, 1):
+            continue
+        birth_value = float(simplices[birth]["value"])
+        death_value = float(simplices[death]["value"])
+        if death_value <= birth_value + 1e-12:
+            continue
+        intervals[birth_dim].append({"birth": birth_value, "death": death_value})
+    for simplex in simplices:
+        if simplex["dim"] not in (0, 1):
+            continue
+        if simplex["index"] in born_dead:
+            continue
+        if simplex["index"] in {birth for birth, _death in pairs}:
+            continue
+        intervals[simplex["dim"]].append({
+            "birth": float(simplex["value"]),
+            "death": None,
+        })
+
+    thresholds = np.unique(np.quantile(finite, np.linspace(0.02, 0.98, max(8, steps))))
+    thresholds = np.concatenate([[0.0], thresholds])
+    betti0 = [
+        sum(1 for item in intervals[0] if item["birth"] <= t and (item["death"] is None or t < item["death"]))
+        for t in thresholds
+    ]
+    betti1 = [
+        sum(1 for item in intervals[1] if item["birth"] <= t and (item["death"] is None or t < item["death"]))
+        for t in thresholds
+    ]
+    finite_h1 = [item for item in intervals[1] if item["death"] is not None]
+    landscape_x = np.linspace(0.0, max_threshold, 80).tolist()
+    landscape = [
+        max((min(t - item["birth"], item["death"] - t) for item in finite_h1), default=0.0)
+        for t in landscape_x
+    ]
+    intervals[0].sort(key=lambda item: (item["birth"], item["death"] if item["death"] is not None else 1e300))
+    intervals[1].sort(key=lambda item: (item["birth"], item["death"] if item["death"] is not None else 1e300))
+    return {
+        "n": int(n),
+        "subsampled": bool(data.shape[0] < np.asarray(points).shape[0]),
+        "thresholds": [float(value) for value in thresholds],
+        "betti0": [int(value) for value in betti0],
+        "betti1": [int(value) for value in betti1],
+        "max_betti0": int(max(betti0) if betti0 else 0),
+        "max_betti1": int(max(betti1) if betti1 else 0),
+        "h0_intervals": intervals[0],
+        "h1_intervals": intervals[1],
+        "h1_landscape_x": landscape_x,
+        "h1_landscape": landscape,
+        "h1_finite_intervals": finite_h1,
+        "h0_infinite": sum(1 for item in intervals[0] if item["death"] is None),
+        "h1_infinite": sum(1 for item in intervals[1] if item["death"] is None),
+    }
+
+
 def tda_stats(atlas: Dict[str, Any]) -> Dict[str, Any]:
     vectors = atlas.get("concept_vectors") or []
     layers: List[Dict[str, Any]] = []

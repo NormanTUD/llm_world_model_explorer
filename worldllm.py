@@ -5828,6 +5828,145 @@ def _web_model_tree(params: Dict[str, np.ndarray], config: ModelConfig, device: 
     return "\n".join(lines)
 
 
+def _probe_relation_sets(
+    atlas: Dict[str, Any],
+    context: Optional[SemanticContext],
+    layer: int,
+) -> List[Dict[str, Any]]:
+    nodes = atlas.get("nodes") or []
+    vectors = atlas.get("concept_vectors") or []
+    if not nodes or layer >= len(vectors):
+        return []
+    layer_vectors = vectors[layer] or []
+    entries = []
+    for node, vector in zip(nodes, layer_vectors):
+        if vector:
+            entries.append((node, vector))
+    if len(entries) < 6:
+        return []
+    parents = {}
+    if context is not None and context.ontology is not None:
+        parents = {
+            name: info["parent"]
+            for name, info in context.ontology.nodes.items()
+            if info.get("parent")
+        }
+
+    def add(key: str, label: str, description: str, values: List[str]) -> None:
+        if len(values) != len(entries):
+            return
+        classes = set(values)
+        if len(classes) < 2:
+            return
+        counts = {name: values.count(name) for name in classes}
+        if min(counts.values()) < 2:
+            return
+        entries_out.append({
+            "key": key,
+            "label": label,
+            "description": description,
+            "vectors": [vector for _node, vector in entries],
+            "labels": values,
+        })
+
+    entries_out: List[Dict[str, Any]] = []
+    add(
+        "parent",
+        "direct is-a parent",
+        "Predict the immediate parent concept from the internal concept vector.",
+        [str(node.get("parent") or "") for node, _vector in entries],
+    )
+    add(
+        "depth",
+        "root depth",
+        "Predict how many is-a steps separate the concept from the root.",
+        [str(_node_depth(str(node.get("id")), parents)) for node, _vector in entries],
+    )
+    if context is not None and context.ontology is not None:
+        ontology = context.ontology
+        ancestor_candidates = ["thing", "animal", "mammal", "plant", "body", "star", "human", "bird"]
+        for ancestor in ancestor_candidates:
+            if ancestor not in ontology.nodes:
+                continue
+            values = []
+            for node, _vector in entries:
+                name = str(node.get("id"))
+                values.append("yes" if name == ancestor or ontology.is_ancestor(ancestor, name) else "no")
+            add(
+                f"is_{ancestor}",
+                f"is a descendant of {ancestor}",
+                f"Binary is-a relation: is the concept {ancestor} or below it in the graph?",
+                values,
+            )
+        verbs = sorted({verb for verbs in context.can_verbs.values() for verb in verbs})
+        for verb in verbs:
+            values = [
+                "yes" if verb in context.can_verbs.get(str(node.get("id")), set()) else "no"
+                for node, _vector in entries
+            ]
+            add(
+                f"can_{verb}",
+                f"can {verb}",
+                f"Binary capability relation: can the concept {verb}?",
+                values,
+            )
+        has_values = [
+            "yes" if any(subject == str(node.get("id")) for subject, _obj in context.has_facts) else "no"
+            for node, _vector in entries
+        ]
+        add(
+            "has_part",
+            "has a body part",
+            "Binary possession relation: does the concept have any stored body part?",
+            has_values,
+        )
+        adjectives = sorted({adj for _subject, adj in context.property_facts})
+        for adjective in adjectives:
+            values = [
+                "yes" if (str(node.get("id")), adjective) in context.property_facts else "no"
+                for node, _vector in entries
+            ]
+            add(
+                f"property_{adjective}",
+                f"property: {adjective}",
+                f"Binary property relation: is the concept described as {adjective}?",
+                values,
+            )
+    return entries_out
+
+
+def _probe_explanation(label: str, kind: str, result: Dict[str, Any]) -> str:
+    accuracy = float(result.get("accuracy") or 0.0)
+    baseline = float(result.get("baseline") or 0.0)
+    delta = (accuracy - baseline) * 100
+    kind_label = "Linear" if kind == "linear" else "Nonlinear MLP"
+    if delta >= 15:
+        judgement = "a strong readable signal"
+    elif delta >= 5:
+        judgement = "a moderate readable signal"
+    elif delta >= -5:
+        judgement = "roughly baseline performance, so this relation is not clearly readable"
+    else:
+        judgement = "below baseline, so this relation is not readable in this snapshot"
+    text = (
+        f"{kind_label} probe for {label}: {accuracy * 100:.0f}% test accuracy versus "
+        f"{baseline * 100:.0f}% majority baseline ({delta:+.0f} points). That is {judgement}."
+    )
+    confusion = result.get("confusion") or []
+    classes = result.get("classes") or []
+    best = None
+    for row, truth in enumerate(classes):
+        for col, predicted in enumerate(classes):
+            if row == col:
+                continue
+            count = int((confusion[row] or [])[col] or 0)
+            if count and (best is None or count > best[2]):
+                best = (truth, predicted, count)
+    if best:
+        text += f" Most confusion: true {best[0]} predicted as {best[1]} ({best[2]} cases)."
+    return text
+
+
 def _training_health(
     train_hist: Sequence[Tuple[int, float]],
     val_hist: Sequence[Tuple[int, float]],
@@ -6090,13 +6229,21 @@ def _grid_topology_data(
     dims: Sequence[int],
     resolution: int = 4,
     span: float = 1.0,
+    mode: str = "selected",
 ) -> Dict[str, Any]:
     vectors = (atlas.get("concept_vectors") or [[]])[0]
     base = _np.asarray([vector for vector in vectors if vector], dtype=_np.float64)
     if base.ndim != 2 or not len(base):
         return {"error": "no concept vectors for the grid base"}
     width = base.shape[1]
-    chosen = []
+    mean = base.mean(axis=0)
+    lo = base.min(axis=0)
+    hi = base.max(axis=0)
+    center = (lo + hi) / 2.0
+    half = (hi - lo) / 2.0 * max(0.1, min(3.0, float(span)))
+    resolution = max(2, min(7, int(resolution)))
+    mode = "all" if str(mode) == "all" else "selected"
+    chosen: List[int] = []
     for dim in dims:
         try:
             value = int(dim)
@@ -6104,52 +6251,103 @@ def _grid_topology_data(
             continue
         if 0 <= value < width and value not in chosen:
             chosen.append(value)
-    while len(chosen) < 3:
-        candidate = len(chosen)
-        while candidate in chosen or candidate >= width:
-            candidate += 1
-        chosen.append(candidate)
-    chosen = chosen[:3]
-    resolution = max(2, min(7, int(resolution)))
-    span = max(0.1, min(3.0, float(span)))
-    mean = base.mean(axis=0)
-    lo = base.min(axis=0)
-    hi = base.max(axis=0)
-    center = (lo + hi) / 2.0
-    half = (hi - lo) / 2.0 * span
-    axes = [_np.linspace(center[dim] - half[dim], center[dim] + half[dim], resolution) for dim in chosen]
-    mesh = _np.meshgrid(*axes, indexing="ij")
-    points = _np.tile(mean, (resolution ** 3, 1))
-    for axis_index, dim in enumerate(chosen):
-        points[:, dim] = mesh[axis_index].ravel()
+    if mode == "selected":
+        if len(chosen) < 2:
+            for candidate in range(width):
+                if candidate not in chosen:
+                    chosen.append(candidate)
+                if len(chosen) >= 2:
+                    break
+        chosen = chosen[:3]
+        if len(chosen) == 2:
+            axes = [
+                _np.linspace(center[dim] - half[dim], center[dim] + half[dim], resolution)
+                for dim in chosen
+            ]
+            mesh = _np.meshgrid(*axes, indexing="ij")
+            points = _np.tile(mean, (resolution ** 2, 1))
+            for axis_index, dim in enumerate(chosen):
+                points[:, dim] = mesh[axis_index].ravel()
+        else:
+            axes = [
+                _np.linspace(center[dim] - half[dim], center[dim] + half[dim], resolution)
+                for dim in chosen
+            ]
+            mesh = _np.meshgrid(*axes, indexing="ij")
+            points = _np.tile(mean, (resolution ** 3, 1))
+            for axis_index, dim in enumerate(chosen):
+                points[:, dim] = mesh[axis_index].ravel()
+        axis_labels = [f"dim {dim}" for dim in chosen]
+    else:
+        # "All dimensions": a coordinate sweep through every embedding dimension.
+        # A full Cartesian grid over all dims would be astronomically large.
+        rows = [mean.copy()]
+        for dim in range(width):
+            for value in _np.linspace(center[dim] - half[dim], center[dim] + half[dim], resolution):
+                point = mean.copy()
+                point[dim] = value
+                rows.append(point)
+        points = _np.asarray(rows, dtype=_np.float64)
+        axis_labels = ["PC1", "PC2", "PC3"]
     current = points
     results = []
     previous_layer = 0
+    layer_names = _atlas_layer_labels(config)
     for layer in sorted({max(0, min(int(item), config.n_layer)) for item in layers}):
         while previous_layer < layer:
             current = _push_points_through_block(params, config, current, previous_layer)
             previous_layer += 1
-        coords, explained, _ = _pca_fit(current, 3)
-        if coords.shape[1] < 3:
-            coords = _np.pad(coords, ((0, 0), (0, 3 - coords.shape[1])))
-        curve = atlas_analysis.betti_curve(current, steps=10)
-        if curve is None:
-            curve = {"thresholds": [], "betti0": [], "betti1": [], "max_betti1": 0, "max_betti0": 0, "h0_top_lifetimes": []}
-        extra = _betti_intervals(curve)
+        pca_coords, explained, _ = _pca_fit(current, 3)
+        if pca_coords.shape[1] < 3:
+            pca_coords = _np.pad(pca_coords, ((0, 0), (0, 3 - pca_coords.shape[1])))
+        if mode == "selected":
+            display = current[:, chosen]
+            display_kind = "selected_2d" if len(chosen) == 2 else "selected_3d"
+        else:
+            display = pca_coords
+            display_kind = "pca3d"
+        persistence = atlas_analysis.rips_persistence(current, max_points=64, steps=50)
+        if persistence is None:
+            persistence = {
+                "thresholds": [], "betti0": [], "betti1": [],
+                "max_betti0": 0, "max_betti1": 0, "h0_intervals": [],
+                "h1_intervals": [], "h1_landscape_x": [], "h1_landscape": [],
+                "h1_finite_intervals": [], "h0_infinite": 0, "h1_infinite": 0,
+                "n": 0, "subsampled": False,
+            }
         results.append({
             "layer": layer,
-            "layer_name": _atlas_layer_labels(config)[layer] if layer < len(_atlas_layer_labels(config)) else f"stream {layer}",
-            "points": _atlas_nested(coords, 4),
+            "layer_name": layer_names[layer] if layer < len(layer_names) else f"stream {layer}",
+            "points": _atlas_nested(pca_coords, 4),
+            "display": _atlas_nested(display, 4),
+            "display_kind": display_kind,
+            "axis_labels": axis_labels,
             "explained": [_atlas_clean(value, 4) for value in explained],
-            "betti": curve,
-            **extra,
+            "persistence": persistence,
+            "betti": persistence,
+            "h1_intervals": persistence.get("h1_intervals", []),
+            "h1_landscape_x": persistence.get("h1_landscape_x", []),
+            "h1_landscape": persistence.get("h1_landscape", []),
         })
+    tda_points = results[0]["persistence"].get("n", 0) if results else 0
+    note = (
+        "All embedding dimensions are swept one axis at a time (others at the concept mean) "
+        "and the result is shown in PCA. "
+        if mode == "all" else
+        "The grid spans the selected 2–3 dimensions; the plot shows those same output dimensions. "
+    )
+    note += (
+        f"Exact Rips persistence for H0/H1 is computed on a deterministic farthest-point sample "
+        f"of up to 64 points ({tda_points} used)."
+    )
     return {
+        "mode": mode,
         "dims": chosen,
         "resolution": resolution,
         "span": span,
         "layers": results,
-        "note": "Three chosen residual dimensions are swept over their observed min/max; all other dimensions stay at the concept mean. The grid is pushed through attention + MLP blocks cumulatively.",
+        "note": note,
+        "source": "grid",
     }
 
 
@@ -11788,7 +11986,11 @@ GRID_HTML = r"""
       <div id="grid-layers" class="grid-checks"><span class="muted">loading layers …</span></div>
     </div>
     <div class="grid-field">
-      <div class="grid-label">grid dimensions</div>
+      <label class="grid-label" for="grid-mode">grid mode</label>
+      <select id="grid-mode"><option value="selected">selected 2–3 dims</option><option value="all">all dims (coordinate sweep + PCA)</option></select>
+    </div>
+    <div class="grid-field">
+      <div class="grid-label">grid dimensions <span class="muted">(selected mode)</span></div>
       <div class="grid-dim-row">
         <select id="grid-dim-a"></select>
         <select id="grid-dim-b"></select>
@@ -11936,10 +12138,22 @@ async function initGridControls() {
     ['a', 'b', 'c'].forEach((suffix, slot) => {
       const select = document.getElementById('grid-dim-' + suffix);
       if (!select) return;
-      select.innerHTML = Array.from({ length: dims }, (_, index) =>
+      const options = Array.from({ length: dims }, (_, index) =>
         '<option value="' + index + '"' + (index === slot ? ' selected' : '') + '>dim ' + index + '</option>'
       ).join('');
+      select.innerHTML = (suffix === 'c' ? '<option value="">— 2D —</option>' : '') + options;
+      if (suffix === 'c' && dims > 2) select.value = '2';
     });
+    const modeSelect = document.getElementById('grid-mode');
+    function syncGridMode() {
+      const selected = !modeSelect || modeSelect.value === 'selected';
+      ['grid-dim-a', 'grid-dim-b', 'grid-dim-c'].forEach(controlId => {
+        const control = document.getElementById(controlId);
+        if (control) control.disabled = !selected;
+      });
+    }
+    if (modeSelect) modeSelect.addEventListener('change', syncGridMode);
+    syncGridMode();
   } catch (err) {
     layersHost.innerHTML = '<span class="muted">grid info unavailable: ' + gridEsc(err.message) + '</span>';
   }
@@ -12014,7 +12228,7 @@ function renderGridResults(items) {
   if (!host) return;
   if (!items.length) { host.innerHTML = '<div class="grid-empty">No result.</div>'; return; }
   const maxLayers = Math.max.apply(null, items.map(item => (item.layers || []).length).concat([0]));
-  let html = '<div class="grid-compare-note">Cloud colour is the third PCA coordinate. Betti/landscape x-axis is the Rips threshold; barcodes show the sampled H1 intervals (approximate persistence, not a full boundary-matrix reduction).</div>';
+  let html = '<div class="grid-compare-note">Cloud colour is the third display coordinate. Betti/landscape x-axis is the Rips threshold; barcodes are exact H0/H1 persistence intervals from a boundary-matrix reduction on a deterministic farthest-point sample (up to 64 points).</div>';
   for (let layerIndex = 0; layerIndex < maxLayers; layerIndex++) {
     const entries = gridSubset(items, layerIndex);
     if (!entries.length) continue;
@@ -12043,16 +12257,25 @@ function renderGridResults(items) {
   items.forEach((item, itemIndex) => {
     (item.layers || []).forEach((layer, layerIndex) => {
       const cloud = document.getElementById('grid-cloud-' + layerIndex + '-' + itemIndex);
-      if (cloud && window.Atlas && window.Atlas.draw3D) {
-        const points = layer.points || [];
+      if (cloud && window.Atlas) {
+        const points = layer.display || layer.points || [];
+        const kind = layer.display_kind || 'pca3d';
+        const labels = layer.axis_labels || ['PC1', 'PC2', 'PC3'];
         const zs = points.map(point => point[2] || 0);
         const lo = Math.min.apply(null, zs.concat([0]));
         const hi = Math.max.apply(null, zs.concat([0]));
-        window.Atlas.draw3D(cloud, { points: points.map(point => ({
+        const scenePoints = points.map(point => ({
           x: point[0], y: point[1], z: point[2],
           color: gridColor(point[2] || 0, lo, hi), r: 2.6,
-          html: '<b>grid point</b><br>PC1 ' + point[0].toFixed(2) + ' · PC2 ' + point[1].toFixed(2) + ' · PC3 ' + point[2].toFixed(2)
-        })) }, { height: 250, labels: false });
+          html: '<b>grid point</b><br>' + gridEsc(labels[0] || 'x') + ' ' + Number(point[0] || 0).toFixed(2) +
+            ' · ' + gridEsc(labels[1] || 'y') + ' ' + Number(point[1] || 0).toFixed(2) +
+            ' · ' + gridEsc(labels[2] || 'z') + ' ' + Number(point[2] || 0).toFixed(2)
+        }));
+        if (kind === 'selected_2d' && window.Atlas.draw2D) {
+          window.Atlas.draw2D(cloud, { points: scenePoints }, { height: 250, labels: false });
+        } else if (window.Atlas.draw3D) {
+          window.Atlas.draw3D(cloud, { points: scenePoints }, { height: 250, labels: false });
+        }
       }
       const curve = layer.betti || {};
       const threshold = curve.thresholds || [];
@@ -12065,7 +12288,7 @@ function renderGridResults(items) {
         ], { height: 180, xMin: threshold[0], xMax: threshold[threshold.length - 1], yMin: 0, yMax: yMax, xlabel: 'Rips threshold', ylabel: 'Betti' });
       }
       const bar = document.getElementById('grid-barcode-' + layerIndex + '-' + itemIndex);
-      drawGridBarcode(bar, layer.h1_intervals || [], 'H1 barcode (sampled)');
+      drawGridBarcode(bar, layer.h1_intervals || [], 'H1 barcode (exact Rips)');
       const land = document.getElementById('grid-landscape-' + layerIndex + '-' + itemIndex);
       if (land && window.Atlas && window.Atlas.drawLineChart && (layer.h1_landscape || []).length) {
         window.Atlas.drawLineChart(land, [
@@ -12079,17 +12302,19 @@ async function runGridTopology() {
   const status = document.getElementById('grid-status');
   const checked = Array.from(document.querySelectorAll('#grid-layers input:checked')).map(input => input.value);
   if (!checked.length) { if (status) status.textContent = 'select at least one layer'; return; }
+  const mode = (document.getElementById('grid-mode') || {}).value || 'selected';
   const dims = ['a', 'b', 'c'].map(suffix => {
     const select = document.getElementById('grid-dim-' + suffix);
     return select ? select.value : '0';
-  });
+  }).filter(value => value !== '');
   const resolution = (document.getElementById('grid-resolution') || {}).value || '3';
   const span = (document.getElementById('grid-span') || {}).value || '1';
   const milestone = (document.getElementById('grid-milestone') || {}).value || '';
   const query = 'layers=' + encodeURIComponent(checked.join(',')) +
     '&dims=' + encodeURIComponent(dims.join(',')) +
     '&resolution=' + encodeURIComponent(resolution) +
-    '&span=' + encodeURIComponent(span);
+    '&span=' + encodeURIComponent(span) +
+    '&mode=' + encodeURIComponent(mode);
   const host = document.getElementById('grid-results');
   if (host) host.innerHTML = '<div class="grid-empty">computing grid topology … this can take several seconds while training is running.</div>';
   const runButton = document.getElementById('grid-run');
@@ -13346,6 +13571,7 @@ class LiveWebDashboard:
         resolution: int = 4,
         span: float = 1.0,
         milestone: Optional[str] = None,
+        mode: str = "selected",
     ) -> Dict[str, Any]:
         if milestone:
             item = load_milestone(self.run_dir, milestone)
@@ -13360,10 +13586,71 @@ class LiveWebDashboard:
                 config = self.model_config
             atlas = self.atlas()
             label = "live"
-        result = _grid_topology_data(params, config, atlas, layers, dims, resolution, span)
+        result = _grid_topology_data(params, config, atlas, layers, dims, resolution, span, mode=mode)
         if "error" not in result:
             result["source"] = label
         return result
+
+    def probe_relations(
+        self,
+        layer: Optional[int] = None,
+        milestone: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        context = self.semantic_context
+        if milestone:
+            item = load_milestone(self.run_dir, milestone)
+            if item is None:
+                return {"error": "milestone not found"}
+            atlas = item.get("atlas") or {}
+            meta = item.get("meta") or {}
+            data_name = meta.get("data")
+            if data_name:
+                candidate = self.data_path.parent / str(data_name)
+                if candidate.exists():
+                    context = build_semantic_context(candidate)
+            layer_labels = (atlas.get("meta") or {}).get("layers") or []
+        else:
+            atlas = self.atlas()
+            layer_labels = _atlas_layer_labels(self.model_config)
+        layers = atlas.get("concept_vectors") or []
+        if not layers:
+            return {"error": "no concept vectors for this snapshot"}
+        layer_index = len(layers) - 1 if layer is None else max(0, min(int(layer), len(layers) - 1))
+        relation_sets = _probe_relation_sets(atlas, context, layer_index)
+        relations = []
+        for spec in relation_sets:
+            linear = atlas_analysis.train_probe(spec["vectors"], spec["labels"], kind="linear")
+            nonlinear = atlas_analysis.train_probe(spec["vectors"], spec["labels"], kind="mlp")
+            if "error" in linear or "error" in nonlinear:
+                continue
+            linear["explanation"] = _probe_explanation(spec["label"], "linear", linear)
+            nonlinear["explanation"] = _probe_explanation(spec["label"], "mlp", nonlinear)
+            acc_linear = float(linear.get("accuracy") or 0.0)
+            acc_mlp = float(nonlinear.get("accuracy") or 0.0)
+            if acc_mlp - acc_linear > 0.1:
+                summary = "The MLP is clearly better than the linear probe, so the relation is present but not one linear direction."
+            elif acc_linear - acc_mlp > 0.1:
+                summary = "The linear probe matches or beats the MLP, so the relation is close to linearly readable."
+            else:
+                summary = "Linear and nonlinear probes are similar; the signal is either weak or already close to linear."
+            relations.append({
+                "key": spec["key"],
+                "label": spec["label"],
+                "description": spec["description"],
+                "linear": linear,
+                "nonlinear": nonlinear,
+                "summary": summary,
+            })
+        relations.sort(key=lambda item: float(item["linear"].get("accuracy") or 0.0), reverse=True)
+        return {
+            "layer": layer_index,
+            "layer_name": layer_labels[layer_index] if layer_index < len(layer_labels) else f"stream {layer_index}",
+            "relations": relations,
+            "note": (
+                "Every probe uses the same standardized concept vectors at the selected stream. "
+                "Accuracy is measured on a deterministic 20% test split; compare it with the majority baseline."
+            ),
+        }
 
     def probe(
         self,
@@ -13613,8 +13900,9 @@ class LiveWebDashboard:
                     except ValueError:
                         span = 1.0
                     milestone = query.get("milestone", [""])[0] or None
+                    mode = query.get("mode", ["selected"])[0]
                     try:
-                        result = dashboard.grid_topology(layers, dims, resolution, span, milestone)
+                        result = dashboard.grid_topology(layers, dims, resolution, span, milestone, mode=mode)
                     except Exception as exc:
                         result = {"error": f"grid topology failed: {exc}"}
                     body = json.dumps(result, ensure_ascii=True)
