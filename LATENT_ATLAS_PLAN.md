@@ -405,6 +405,17 @@ drove each change, not just the feature.
   loading states, disabled run buttons while computing, faster grid default.
 - Verified no JS page errors in live model pages and regenerated static report.
 
+## Stage 16 — random ontology sequences
+
+- New `Random tests` tab and `worldllm.py random` command.
+- Targets are sampled from true ontology facts (is-a, not-a, can, cannot, has,
+  property), optionally joined with `and`, and re-validated before use.
+- Two checks per target: cloze top-1/top-5 validity and full sampled-generation
+  truth.
+- Fixed context parsing for `and`-joined corpus sentences, which previously
+  produced object phrases like “and a fish can see a plant”.
+- Fixed `test`/`random` data-path fallback to the run's saved config.
+
 ## Open questions / risks
 
 - Tiny model may not encode much; be honest and show random-model baseline.

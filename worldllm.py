@@ -15437,14 +15437,33 @@ def run_eval(args: argparse.Namespace) -> None:
     )
 
 
+def _resolve_run_data_path(
+    run_dir: pathlib.Path,
+    payload: Dict[str, Any],
+    explicit: Optional[str],
+) -> pathlib.Path:
+    if explicit:
+        return pathlib.Path(explicit).expanduser().resolve()
+    data_path = pathlib.Path(payload.get("data") or DEFAULT_DATA).expanduser()
+    config_path = run_dir / "config.json"
+    if config_path.exists():
+        try:
+            saved = safe_json_load(config_path).get("data")
+            if saved:
+                data_path = pathlib.Path(saved).expanduser()
+        except UserError:
+            pass
+    return data_path.resolve()
+
+
 def run_test_suite(args: argparse.Namespace) -> None:
     run_dir = resolve_run_dir(pathlib.Path(args.out).expanduser().resolve(), args.run)
     params, tokenizer, model_config, train_config, payload, ckpt_path = load_run(
         run_dir, args.checkpoint
     )
-    data_path = pathlib.Path(args.data).expanduser().resolve()
+    data_path = _resolve_run_data_path(run_dir, payload, args.data)
     if not data_path.exists():
-        data_path = pathlib.Path(payload.get("data", DEFAULT_DATA))
+        data_path = pathlib.Path(DEFAULT_DATA)
     context = build_semantic_context(data_path)
     tests = build_quality_tests(context, args.quality_count)
     results, accuracy = run_semantic_check(
@@ -15484,23 +15503,77 @@ def run_test_suite(args: argparse.Namespace) -> None:
             )
 
 
+def run_random_suite(args: argparse.Namespace) -> None:
+    run_dir = resolve_run_dir(pathlib.Path(args.out).expanduser().resolve(), args.run)
+    params, tokenizer, model_config, train_config, payload, ckpt_path = load_run(
+        run_dir, args.checkpoint
+    )
+    data_path = _resolve_run_data_path(run_dir, payload, args.data)
+    if not data_path.exists():
+        data_path = pathlib.Path(DEFAULT_DATA)
+    context = build_semantic_context(data_path)
+    if context is None or context.ontology is None:
+        die(
+            "Could not build the semantic context.",
+            "Use a data file generated together with its .ontology.json sidecar.",
+        )
+    result = run_random_sequence_check(
+        params,
+        model_config,
+        tokenizer,
+        context,
+        count=args.random_count,
+        seed=args.seed,
+        max_clauses=args.max_clauses,
+        max_words=args.max_words,
+        temperature=args.temperature,
+    )
+    console.print(f"[cyan]Checkpoint:[/] {ckpt_path}")
+    console.print(f"[cyan]Data:[/] {data_path}")
+    console.print(
+        f"[bold]random ontology tests[/] · {result['count']} sequences · "
+        f"top1 {result['top1_accuracy'] * 100:.1f}% · "
+        f"top5 {result['top5_accuracy'] * 100:.1f}% · "
+        f"generation {result['generation_accuracy'] * 100:.1f}%"
+    )
+    table = Table(title="random graph-true sequences", box=box.ROUNDED)
+    table.add_column("category", style="magenta")
+    table.add_column("target", style="white", overflow="fold")
+    table.add_column("prompt", style="cyan", overflow="fold")
+    table.add_column("expected", justify="right")
+    table.add_column("top1", justify="center")
+    table.add_column("top5", justify="center")
+    table.add_column("generated", justify="center")
+    for row in result["rows"]:
+        top1 = f"{row['top1']} " + ("✓" if row["top1_valid"] else "✗")
+        top5 = "✓" if row["top5_valid"] else "✗"
+        generated = "✓" if row["generated_correct"] else "✗"
+        table.add_row(
+            str(row.get("category", "?")),
+            str(row.get("target", "")),
+            str(row.get("prompt", "")),
+            str(row.get("expected", "")),
+            top1,
+            top5,
+            generated,
+        )
+    console.print(table)
+    failures = [row for row in result["rows"] if not row["generated_correct"]]
+    if failures:
+        console.print(f"[yellow]{len(failures)} generated sequences were not fully true[/]")
+        for row in failures[:12]:
+            console.print(
+                f"  [red]✗[/] {row['prompt']!r} -> {row['continuation']!r} "
+                f"({row['generated_summary']})"
+            )
+
+
 def run_check(args: argparse.Namespace) -> None:
     run_dir = resolve_run_dir(pathlib.Path(args.out).expanduser().resolve(), args.run)
     params, tokenizer, model_config, train_config, payload, ckpt_path = load_run(
         run_dir, args.checkpoint
     )
-    if args.data:
-        data_path = pathlib.Path(args.data).expanduser().resolve()
-    else:
-        config_path = run_dir / "config.json"
-        data_path = DEFAULT_DATA
-        if config_path.exists():
-            try:
-                saved = safe_json_load(config_path).get("data")
-                if saved:
-                    data_path = pathlib.Path(saved).expanduser().resolve()
-            except UserError:
-                pass
+    data_path = _resolve_run_data_path(run_dir, payload, args.data)
     context = build_semantic_context(data_path)
     if context is None:
         die(
@@ -15733,6 +15806,18 @@ def build_parser() -> argparse.ArgumentParser:
     tst.add_argument("--quality-count", type=int, default=100, help="number of test sentences")
     tst.add_argument("--device", default="cpu", choices=["auto", "cpu", "cuda", "mps"], help="accepted for compatibility")
 
+    rnd = sub.add_parser("random", help="generate random graph-true sequences and test a saved run")
+    rnd.add_argument("--run", default="001", help="run id")
+    rnd.add_argument("--out", default=str(DEFAULT_RUNS), help="runs directory")
+    rnd.add_argument("--checkpoint", choices=["last", "best"], default="best", help="which checkpoint")
+    rnd.add_argument("--data", default=None, help="data file (default: from run config)")
+    rnd.add_argument("--random-count", type=int, default=20, help="number of random sequences")
+    rnd.add_argument("--seed", type=int, default=1337, help="random seed")
+    rnd.add_argument("--max-clauses", type=int, default=2, help="max true clauses joined with 'and'")
+    rnd.add_argument("--max-words", type=int, default=4, help="max generated words per sequence")
+    rnd.add_argument("--temperature", type=float, default=0.7, help="sampling temperature")
+    rnd.add_argument("--device", default="cpu", choices=["auto", "cpu", "cuda", "mps"], help="accepted for compatibility")
+
     doctor = sub.add_parser("doctor", help="show Python / PyTorch / CUDA / backend diagnostics")
     doctor.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda", "mps"], help="device mode to report")
 
@@ -15771,6 +15856,8 @@ def main() -> None:
             run_check(args)
         elif args.command == "test":
             run_test_suite(args)
+        elif args.command == "random":
+            run_random_suite(args)
         elif args.command == "doctor":
             run_doctor(args)
         else:

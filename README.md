@@ -372,6 +372,25 @@ Examples of the rule logic:
   the subject, so “not every mammal is a nose” is true. `not every X is Y` is
   false only when Y is X or an ancestor of X (e.g. `not every dog is an animal`).
 
+### Random graph-true sequences
+
+Generate fresh test sequences directly from the ontology graph instead of using
+the fixed template list. Each target is validated by the ontology checker,
+then the final word is hidden and the model is tested in two ways:
+
+- **cloze:** is any of the top-5 next words a valid completion?
+- **generation:** does a sampled continuation keep the whole sentence true?
+
+Use the live dashboard tab **Random tests**, or the CLI:
+
+```bash
+python3 worldllm.py random --run 001 --checkpoint best --random-count 20 --seed 1337 --max-clauses 2 --max-words 4
+```
+
+`--max-clauses` controls how many true clauses are joined with `and`. The table
+shows the true target, the prompt, expected word, top-1/top-5 validity, the
+sampled continuation and the per-clause ontology verdict.
+
 Run the full content-quality suite on a saved model at any time:
 
 ```bash

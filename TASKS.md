@@ -117,3 +117,15 @@ with the opencode todo list.
   3 interactive charts with milestone labels, zoom, Atlas embedded data,
   reconstruction threshold 0.01, no JS page errors.
 - `worldllm.py test --quality-count 12` runs end-to-end on the new run.
+
+## 10. Random ontology sequences
+
+- [x] Generate fresh graph-true targets, validated clause by clause.
+- [x] Cloze mode: top-1/top-5 candidate validity against the ontology.
+- [x] Generation mode: sample a continuation and check the whole sentence.
+- [x] Live **Random tests** tab with seed, count, clause count and result table.
+- [x] CLI `worldllm.py random ...` for saved runs.
+- [x] Fixed semantic-context parsing so `and`-joined training sentences no
+      longer leak whole clauses into `can_objects` / `property_facts`.
+- [x] Fixed `test --run` data resolution to read the run's `config.json` when
+      `--data` is omitted.
