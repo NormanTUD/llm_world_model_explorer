@@ -153,6 +153,45 @@ def _bootstrap() -> None:
             )
             raise SystemExit(1)
 
+    device_requested = None
+    argv = list(sys.argv[1:])
+    for index, arg in enumerate(argv):
+        if arg == "--device" and index + 1 < len(argv):
+            device_requested = argv[index + 1]
+        elif arg.startswith("--device="):
+            device_requested = arg.split("=", 1)[1]
+
+    if (
+        device_requested != "cpu"
+        and os.environ.get("WORLDLLM_NO_GPU_BOOTSTRAP") != "1"
+        and (shutil.which("nvidia-smi") is not None or sys.platform == "darwin")
+    ):
+        torch_check = subprocess.run(
+            [str(vpy), "-c", "import torch"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        if torch_check.returncode != 0:
+            print(
+                "[bootstrap] GPU detected; installing PyTorch (one-time, large download) ..."
+            )
+            torch_command = [uv, "pip", "install", "--python", str(vpy), "torch"]
+            if shutil.which("nvidia-smi") is not None:
+                index_url = os.environ.get(
+                    "WORLDLLM_TORCH_INDEX",
+                    "https://download.pytorch.org/whl/cu124",
+                )
+                torch_command += ["--index-url", index_url]
+            try:
+                subprocess.run(torch_command, check=True)
+            except subprocess.CalledProcessError:
+                print(
+                    "[bootstrap] PyTorch installation failed; continuing with the "
+                    "NumPy CPU backend. Set WORLDLLM_TORCH_INDEX if you need a "
+                    "different wheel index.",
+                    file=sys.stderr,
+                )
+
     env = os.environ.copy()
     env[BOOTSTRAP_ENV] = "1"
     print("[bootstrap] restarting with the project environment ...")
@@ -2680,10 +2719,10 @@ def validate_train_args(args: argparse.Namespace) -> None:
         raise UserError("--save-interval must be at least 1.")
     if not (0 <= args.web_port <= 65535):
         raise UserError("--web-port must be between 0 and 65535.")
-    if args.device not in ("auto", "cpu"):
+    if args.device not in ("auto", "cpu", "cuda", "mps"):
         raise UserError(
-            f"Device {args.device!r} is not supported by the autograd backend.",
-            "This build runs on CPU. Use --device cpu or --device auto.",
+            f"Unknown device: {args.device!r}",
+            "Use --device auto, cpu, cuda or mps.",
         )
 
 
@@ -11406,6 +11445,43 @@ def maybe_recreate_ontology(
     )
 
 
+def select_training_backend(requested: str):
+    requested = (requested or "auto").lower()
+    if requested == "cpu":
+        return "numpy", "cpu", "CPU requested"
+    try:
+        import torch
+    except Exception:
+        if requested in ("cuda", "mps"):
+            raise UserError(
+                "PyTorch is not installed in this environment.",
+                "Install it with: uv pip install torch --index-url https://download.pytorch.org/whl/cu124",
+            )
+        return "numpy", "cpu", "PyTorch not installed; using CPU"
+    if requested in ("auto", "cuda"):
+        if torch.cuda.is_available():
+            name = torch.cuda.get_device_name(0)
+            try:
+                free, total = torch.cuda.mem_get_info()
+                vram = f"{free / 1024**3:.1f} GB free / {total / 1024**3:.1f} GB"
+            except Exception:
+                vram = "VRAM info unavailable"
+            return "torch", "cuda", f"{name} · {vram}"
+        if requested == "cuda":
+            raise UserError(
+                "CUDA was requested but no CUDA device is available.",
+                "Use --device cpu, or check the NVIDIA driver / PyTorch CUDA build.",
+            )
+    if requested == "mps":
+        if getattr(torch.backends, "mps", None) and torch.backends.mps.is_available():
+            return "torch", "mps", "Apple MPS device"
+        raise UserError(
+            "MPS was requested but is not available.",
+            "Use --device cpu or --device auto.",
+        )
+    return "numpy", "cpu", "No CUDA device found; using CPU"
+
+
 def make_train_config(args: argparse.Namespace, dtype_name: str) -> TrainConfig:
     return TrainConfig(
         batch_size=args.batch_size,
@@ -11453,6 +11529,9 @@ def run_training(args: argparse.Namespace) -> None:
     global _ACTIVE_WEB
     dtype = np.float64 if args.dtype == "float64" else np.float32
     dtype_name = "float64" if dtype is np.float64 else "float32"
+    backend, device_name, device_detail = select_training_backend(
+        getattr(args, "device", "auto")
+    )
     out_dir = pathlib.Path(args.out).expanduser().resolve()
     if getattr(args, "recreate_ontology_file", None):
         target_data = pathlib.Path(args.data).expanduser().resolve()
@@ -11603,7 +11682,7 @@ def run_training(args: argparse.Namespace) -> None:
         )
         train_config = make_train_config(args, dtype_name)
 
-    train_config.device = "cpu"
+    train_config.device = device_name
     train_config.dtype = dtype_name
     train_config.no_plot = args.no_plot
     token_weights = token_weight_vector(tokenizer) if train_config.content_loss else None
@@ -11748,6 +11827,27 @@ def run_training(args: argparse.Namespace) -> None:
         extra=extra_config,
     )
 
+    torch_trainer = None
+    if backend == "torch":
+        try:
+            import worldllm_torch
+            torch_trainer = worldllm_torch.TorchTrainer(
+                params, model_config, train_config, device_name
+            )
+            console.print(
+                f"[green]GPU backend:[/] {device_detail} · torch training active"
+            )
+        except Exception as exc:
+            console.print(
+                f"[yellow]GPU backend could not start ({exc}); falling back to CPU.[/]"
+            )
+            backend = "numpy"
+            device_name = "cpu"
+            train_config.device = "cpu"
+            torch_trainer = None
+    if torch_trainer is None:
+        console.print(f"[dim]Backend selected:[/] autograd + numpy (CPU) · {device_detail}")
+
     if start_step >= train_config.steps:
         raise UserError(
             f"Training is already at step {start_step - 1}, but --steps is {train_config.steps}.",
@@ -11758,7 +11858,8 @@ def run_training(args: argparse.Namespace) -> None:
     console.print(
         f"[bold cyan]Run:[/] {run_dir}\n"
         f"[bold cyan]Data:[/] {data_path} ({human_int(len(train_data) + len(val_data))} tokens)\n"
-        f"[bold cyan]Backend:[/] autograd + numpy (CPU)   [bold cyan]Dtype:[/] {dtype_name}   "
+        f"[bold cyan]Backend:[/] {('torch ' + device_name) if torch_trainer is not None else 'autograd + numpy (CPU)'}   "
+        f"[bold cyan]Dtype:[/] {dtype_name}   "
         f"[bold cyan]Tokenizer:[/] {tokenizer.mode}\n"
         f"[bold cyan]Epochs:[/] {train_config.epochs}   "
         f"[bold cyan]Steps/epoch:[/] {train_config.steps_per_epoch}   "
@@ -12120,39 +12221,49 @@ def run_training(args: argparse.Namespace) -> None:
                     live.update(dashboard.render())
                 dashboard.status = "training"
                 step_start = time.time()
-                collected_grads = None
                 last_loss_value = None
-
-                for micro in range(train_config.grad_accum):
-                    x, y = training_batch(step)
-                    loss_fn = loss_fn_for_batch(
-                        model_config,
-                        x,
-                        y,
-                        train=True,
-                        rng=rng,
-                        l1_lambda=train_config.l1_lambda,
-                        l2_lambda=train_config.l2_lambda,
-                        token_weights=token_weights,
-                    )
-                    flat = pack_params(params)
-                    loss = loss_fn(flat)
-                    grads_flat = grad(loss_fn)(flat)
-                    grads = {name: g for name, g in zip(PARAM_NAMES, grads_flat)}
-                    if collected_grads is None:
-                        collected_grads = {k: v / train_config.grad_accum for k, v in grads.items()}
-                    else:
-                        for key in collected_grads:
-                            collected_grads[key] += grads[key] / train_config.grad_accum
-                    last_loss_value = float(loss)
-
-                if collected_grads is None:
-                    raise UserError("No gradients were produced.")
-
-                grad_norm = clip_grads(collected_grads, train_config.grad_clip)
                 lr_now = train_config.lr * lr_scale(step, train_config) * lr_multiplier
-                optimizer.step(params, collected_grads, lr_now, train_config.weight_decay)
-                last_completed_step = step
+
+                if torch_trainer is not None:
+                    torch_trainer.begin_step()
+                    for micro in range(train_config.grad_accum):
+                        x, y = training_batch(step)
+                        torch_trainer.accumulate(x, y, token_weights=token_weights)
+                    grad_norm = torch_trainer.finish_step(lr_now, train_config.grad_clip)
+                    torch_trainer.sync_to_numpy(params)
+                    last_completed_step = step
+                    last_loss_value = torch_trainer.last_loss
+                else:
+                    collected_grads = None
+                    for micro in range(train_config.grad_accum):
+                        x, y = training_batch(step)
+                        loss_fn = loss_fn_for_batch(
+                            model_config,
+                            x,
+                            y,
+                            train=True,
+                            rng=rng,
+                            l1_lambda=train_config.l1_lambda,
+                            l2_lambda=train_config.l2_lambda,
+                            token_weights=token_weights,
+                        )
+                        flat = pack_params(params)
+                        loss = loss_fn(flat)
+                        grads_flat = grad(loss_fn)(flat)
+                        grads = {name: g for name, g in zip(PARAM_NAMES, grads_flat)}
+                        if collected_grads is None:
+                            collected_grads = {k: v / train_config.grad_accum for k, v in grads.items()}
+                        else:
+                            for key in collected_grads:
+                                collected_grads[key] += grads[key] / train_config.grad_accum
+                        last_loss_value = float(loss)
+
+                    if collected_grads is None:
+                        raise UserError("No gradients were produced.")
+
+                    grad_norm = clip_grads(collected_grads, train_config.grad_clip)
+                    optimizer.step(params, collected_grads, lr_now, train_config.weight_decay)
+                    last_completed_step = step
 
                 step_time = max(1e-9, time.time() - step_start)
                 tok_s = tokens_per_step / step_time
@@ -12782,7 +12893,7 @@ def build_parser() -> argparse.ArgumentParser:
     train.add_argument("--log-interval", type=int, default=5, help="steps between dashboard updates")
     train.add_argument("--save-interval", type=int, default=100, help="steps between checkpoints")
     train.add_argument("--seed", type=int, default=1337, help="random seed")
-    train.add_argument("--device", default="cpu", choices=["auto", "cpu", "cuda", "mps"], help="device (autograd backend is CPU-only)")
+    train.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda", "mps"], help="auto uses CUDA/MPS via PyTorch when available, otherwise NumPy CPU")
     train.add_argument("--dtype", default="float32", choices=["float32", "float64"], help="numeric precision")
     train.add_argument("--no-plot", action="store_true", help="disable the live CLI loss plot")
     train.add_argument("--no-continue-prompt", action="store_true", help="do not ask to continue training when the run finishes")
