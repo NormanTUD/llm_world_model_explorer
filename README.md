@@ -140,8 +140,10 @@ scientific instrument for the internals of the current model snapshot:
 - **World-model lab** — internal k-nearest-neighbour graph overlaid on the
   ontology, a counterfactual relation matrix `p(target | “subject is a/an”)`,
   a **model-only ontology reconstruction** next to the real graph (green =
-  inferred edge matches, rose = different parent), a **linear vs nonlinear
-  parent-probe lab**,
+  inferred edge matches, rose = different parent), a **relation-probe lab**
+  that trains linear and nonlinear probes for direct parent, root depth,
+  transitive is-a membership, can-verbs, possession and properties, with
+  plain-English explanations and confusion matrices,
   precision@k of internal neighbours against graph distance, graph margins
   (edge vs sibling vs unrelated), causal layer/head ablation for a target
   prediction, effective rank and TwoNN intrinsic dimension per stream,
@@ -197,7 +199,12 @@ scientific instrument for the internals of the current model snapshot:
   “Update now” also writes `dashboard_state.json` and a full
   `latest_snapshot.json` (atlas + parameter/activation/TDA stats) to the run.
 
-The **Grid topology** tab (sidebar *Interpret*) samples a 3-D residual grid, pushes it through selected attention + MLP blocks, and shows the resulting 3-D cloud, Rips β0/β1 curves, approximate H1 barcodes and persistence landscapes. Choose layer checkboxes, grid dimensions, resolution and span; pick a stored milestone to compare live vs milestone side by side.
+The **Grid topology** tab (sidebar *Interpret*) pushes a residual grid through selected attention + MLP blocks and shows the resulting cloud, Rips β0/β1 curves, **exact H0/H1 barcodes** and persistence landscapes. Two modes:
+
+- **selected 2–3 dims** — a Cartesian grid over the chosen dimensions; the plot shows those same output dimensions directly.
+- **all dims** — a coordinate sweep over every embedding dimension (others held at the concept mean); the result is shown in PCA.
+
+Choose layer checkboxes, resolution, span and an optional stored milestone for a live-vs-milestone comparison. Persistence is computed with a real GF(2) boundary-matrix reduction on a deterministic farthest-point sample of up to 64 points.
 
 Every method card states its idea and shows a KaTeX-rendered formula.
 Right-click a formula to see and copy the exact raw LaTeX. If KaTeX cannot be

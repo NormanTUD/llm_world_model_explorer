@@ -129,3 +129,17 @@ with the opencode todo list.
       longer leak whole clauses into `can_objects` / `property_facts`.
 - [x] Fixed `test --run` data resolution to read the run's `config.json` when
       `--data` is omitted.
+
+## 11. Grid modes, exact persistence, all-relation probes
+
+- [x] Grid topology supports **selected 2–3 dims** and **all dims**.
+- [x] Selected mode plots the selected output dimensions directly (2D or 3D).
+- [x] All-dims mode uses a coordinate sweep over every embedding dimension and
+      displays the result in PCA.
+- [x] Replaced approximate Betti intervals with exact H0/H1 Rips persistence
+      from a GF(2) boundary-matrix reduction (farthest-point sample ≤ 64).
+- [x] Barcodes and landscapes now come from the real persistence intervals.
+- [x] Probe lab trains every valid ontology relation: parent, depth, transitive
+      is-a membership, can-verbs, possession and properties.
+- [x] Each relation gets linear + nonlinear probes, stratified test split,
+      English explanation, verdict and expandable confusion matrices.

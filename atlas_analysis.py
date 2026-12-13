@@ -520,7 +520,21 @@ def _confusion(labels: Sequence[str], predictions: Sequence[str], classes: Seque
     return matrix
 
 
-def _probe_split(n: int):
+def _probe_split(n: int, labels: Optional[Sequence[str]] = None):
+    if labels:
+        groups: Dict[str, List[int]] = {}
+        for index, label in enumerate(labels):
+            groups.setdefault(str(label), []).append(index)
+        test: List[int] = []
+        for indexes in groups.values():
+            take = max(1, int(round(len(indexes) * 0.2))) if len(indexes) >= 2 else 1
+            test.extend(indexes[-take:])
+        test = sorted(set(test))
+        train = [index for index in range(n) if index not in set(test)]
+        if len(test) < 2 or not train:
+            test = list(range(n))
+            train = list(range(n))
+        return train, test
     test = [i for i in range(n) if i % 5 == 0]
     train = [i for i in range(n) if i % 5 != 0]
     if len(test) < 2:
@@ -543,7 +557,7 @@ def train_probe(
     classes = sorted(set(labels))
     if len(classes) < 2:
         return {"error": "need at least two parent classes"}
-    train_idx, test_idx = _probe_split(len(xs))
+    train_idx, test_idx = _probe_split(len(xs), labels)
     x_train, x_test = xs[train_idx], xs[test_idx]
     y_train_labels = [labels[i] for i in train_idx]
     y_test_labels = [labels[i] for i in test_idx]

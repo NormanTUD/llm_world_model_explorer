@@ -7677,6 +7677,23 @@ ATLAS_CSS = r"""
 .atlas-node { cursor:pointer; }
 .atlas-node circle { transition:r .15s ease, fill .15s ease; }
 .atlas-node:hover circle { r:9; }
+.rel-probe-list { display:grid; gap:11px; margin-top:10px; }
+.rel-probe-card { border:1px solid rgba(148,163,184,.15); border-radius:12px; padding:13px 14px; background:rgba(2,6,23,.36); }
+.rel-probe-head { display:flex; justify-content:space-between; align-items:flex-start; gap:12px; flex-wrap:wrap; }
+.rel-probe-head b { display:block; font-size:13px; color:#f8fafc; }
+.rel-probe-head span { display:block; margin-top:3px; font-size:11px; color:var(--muted); }
+.rel-probe-verdict { font-family:var(--mono); font-size:8.5px; letter-spacing:.08em; text-transform:uppercase; padding:3px 8px; border-radius:999px; border:1px solid rgba(148,163,184,.22); color:#94a3b8; }
+.rel-probe-verdict.good { color:#86efac; border-color:rgba(74,222,128,.35); background:rgba(34,197,94,.07); }
+.rel-probe-verdict.bad { color:#fda4af; border-color:rgba(251,113,133,.35); background:rgba(244,63,94,.06); }
+.rel-probe-stats { display:grid; grid-template-columns:repeat(3,minmax(90px,1fr)); gap:8px; margin:11px 0; }
+.rel-probe-stats > div { padding:8px 10px; border:1px solid rgba(148,163,184,.12); border-radius:9px; background:rgba(15,23,42,.45); }
+.rel-probe-stats span { display:block; font-family:var(--mono); font-size:8px; letter-spacing:.09em; text-transform:uppercase; color:var(--muted); }
+.rel-probe-stats b { display:block; margin-top:2px; font-size:17px; color:#f8fafc; }
+.rel-probe-stats small { font-family:var(--mono); font-size:8px; color:#7dd3fc; }
+.rel-probe-text { margin:5px 0; font-size:12px; line-height:1.55; color:#cbd5e1; }
+.rel-probe-summary { margin:8px 0 0; padding:8px 10px; border-left:2px solid #38bdf8; background:rgba(56,189,248,.055); font-size:11.5px; line-height:1.55; color:#e2e8f0; }
+.rel-probe-details { margin-top:7px; font-size:10.5px; color:var(--muted); }
+.rel-probe-details summary { cursor:pointer; color:#7dd3fc; font-family:var(--mono); font-size:9px; letter-spacing:.06em; }
 .probe-score { display:flex; align-items:baseline; gap:9px; margin:4px 0 3px; }
 .probe-score b { font-size:22px; color:#f8fafc; }
 .probe-score span { font-size:10px; color:var(--muted); }
@@ -9442,6 +9459,11 @@ const Atlas = (function () {
         '<div class="atlas-controls"><label>stream <select id="atlas-probe-layer">' + layerOptions + '</select></label><button class="ghost small" data-probe-kind="linear">Train linear probe</button><button class="ghost small" data-probe-kind="mlp">Train nonlinear probe</button><span id="atlas-probe-status" class="muted"></span></div>' +
         '<div id="atlas-probe-result" class="atlas-grid two"></div>' +
       '</div>' +
+      '<div class="atlas-card wide"><h3>Relation probe lab · all ontology relations</h3>' +
+        '<div class="atlas-caption">Train both probes for every relation that has enough positive and negative examples in this ontology: direct parent, root depth, transitive is-a membership, can-verbs, possession and properties. Each row explains the score in plain English and exposes the confusion matrix.</div>' +
+        '<div class="atlas-controls"><label>stream <select id="atlas-relprobe-layer">' + layerOptions + '</select></label><button id="atlas-relprobe-run" class="primary small">Train all relations</button><span id="atlas-relprobe-status" class="muted">not run yet</span></div>' +
+        '<div id="atlas-relprobe-results"><div class="muted">Press “Train all relations” to probe every relation.</div></div>' +
+      '</div>' +
       '<div class="atlas-card wide"><h3>Reconstruct the ontology from the model only</h3>' +
         '<div class="atlas-caption">This is the inverse direction: instead of asking whether the model matches the known graph, we read the model’s own relation matrix and infer a parent for every concept. Green = the inferred edge matches the real ontology; rose = the model proposes a different parent. The real ontology is shown next to it so you can see what the model internally believes.</div>' +
         '<div class="atlas-controls"><label>confidence threshold <input id="atlas-recon-threshold" type="range" min="0" max="1" step="0.01" value="0.01"></label><span id="atlas-recon-status" class="atlas-badge">threshold 0.01</span></div>' +
@@ -9555,6 +9577,14 @@ const Atlas = (function () {
       renderProbeResults();
       refocus('atlas-probe-layer');
     });
+    const relationRun = id('atlas-relprobe-run');
+    if (relationRun) relationRun.addEventListener('click', runRelationProbes);
+    const relationLayer = id('atlas-relprobe-layer');
+    if (relationLayer) relationLayer.addEventListener('change', () => {
+      const host = id('atlas-relprobe-results');
+      if (host) host.innerHTML = '<div class="muted">Stream changed. Press “Train all relations” to probe again.</div>';
+      refocus('atlas-relprobe-layer');
+    });
     drawRelationMatrix();
     drawPrecision();
     drawMargins();
@@ -9625,6 +9655,70 @@ const Atlas = (function () {
     return inferred;
   }
 
+  function probeConfusionTable(result) {
+    if (!result || !result.classes || !result.confusion) return '';
+    const classes = result.classes || [];
+    const rows = classes.map((truth, row) => {
+      const counts = result.confusion[row] || [];
+      return '<tr><td><code>' + h(truth) + '</code></td>' +
+        counts.map((count, col) => '<td class="num ' + (row === col && count ? 'good' : '') + '">' + count + '</td>').join('') +
+        '</tr>';
+    }).join('');
+    return '<div style="overflow:auto;margin-top:6px"><table class="atlas-table"><thead><tr><th>true ↓ / pred →</th>' +
+      classes.map(label => '<th>' + h(label) + '</th>').join('') + '</tr></thead><tbody>' + rows + '</tbody></table></div>';
+  }
+  function relationProbeCard(relation) {
+    const linear = relation.linear || {};
+    const nonlinear = relation.nonlinear || {};
+    const linearAcc = Number(linear.accuracy || 0) * 100;
+    const mlpAcc = Number(nonlinear.accuracy || 0) * 100;
+    const base = Number(linear.baseline || 0) * 100;
+    const verdict = linearAcc > base + 5 ? 'readable' : linearAcc < base - 5 ? 'not readable' : 'near baseline';
+    return '<div class="rel-probe-card">' +
+      '<div class="rel-probe-head"><div><b>' + h(relation.label) + '</b><span>' + h(relation.description || '') + '</span></div>' +
+      '<span class="rel-probe-verdict ' + (linearAcc > base + 5 ? 'good' : linearAcc < base - 5 ? 'bad' : 'neutral') + '">' + verdict + '</span></div>' +
+      '<div class="rel-probe-stats">' +
+        '<div><span>linear</span><b>' + linearAcc.toFixed(0) + '%</b><small>baseline ' + base.toFixed(0) + '%</small></div>' +
+        '<div><span>nonlinear MLP</span><b>' + mlpAcc.toFixed(0) + '%</b><small>baseline ' + base.toFixed(0) + '%</small></div>' +
+        '<div><span>test samples</span><b>' + (linear.n_test || 0) + '</b><small>train ' + (linear.n_train || 0) + '</small></div>' +
+      '</div>' +
+      '<p class="rel-probe-text">' + h(linear.explanation || '') + '</p>' +
+      '<p class="rel-probe-text">' + h(nonlinear.explanation || '') + '</p>' +
+      '<p class="rel-probe-summary">' + h(relation.summary || '') + '</p>' +
+      '<details class="rel-probe-details"><summary>linear confusion matrix</summary>' + probeConfusionTable(linear) + '</details>' +
+      '<details class="rel-probe-details"><summary>nonlinear confusion matrix</summary>' + probeConfusionTable(nonlinear) + '</details>' +
+    '</div>';
+  }
+  function renderRelationProbes(data) {
+    const host = id('atlas-relprobe-results');
+    if (!host) return;
+    if (data.error) { host.innerHTML = '<div class="atlas-empty">' + h(data.error) + '</div>'; return; }
+    const relations = data.relations || [];
+    if (!relations.length) { host.innerHTML = '<div class="atlas-empty">No relation had enough positive and negative examples for a probe.</div>'; return; }
+    host.innerHTML = '<div class="grid-compare-note">' + h(data.note || '') + '</div>' +
+      '<div class="rel-probe-list">' + relations.map(relationProbeCard).join('') + '</div>';
+  }
+  async function runRelationProbes() {
+    const layerSelect = id('atlas-relprobe-layer');
+    const status = id('atlas-relprobe-status');
+    const button = id('atlas-relprobe-run');
+    const host = id('atlas-relprobe-results');
+    const layer = layerSelect ? layerSelect.value : String(state.layer);
+    if (host) host.innerHTML = '<div class="atlas-empty">training probes for every relation …</div>';
+    if (button) { button.disabled = true; button.textContent = 'Training …'; }
+    if (status) status.textContent = 'training all relation probes …';
+    try {
+      const res = await fetch('/probe_relations?layer=' + encodeURIComponent(layer), { cache: 'no-store' });
+      const data = await res.json();
+      renderRelationProbes(data);
+      if (status) status.textContent = data.error ? data.error : 'done · ' + new Date().toLocaleTimeString();
+    } catch (err) {
+      if (host) host.innerHTML = '<div class="atlas-empty">relation probe request failed: ' + h(String(err)) + '</div>';
+      if (status) status.textContent = 'relation probe request failed';
+    } finally {
+      if (button) { button.disabled = false; button.textContent = 'Train all relations'; }
+    }
+  }
   function renderProbeResults() {
     const host = id('atlas-probe-result');
     if (!host) return;
@@ -13905,6 +13999,20 @@ class LiveWebDashboard:
                         result = dashboard.grid_topology(layers, dims, resolution, span, milestone, mode=mode)
                     except Exception as exc:
                         result = {"error": f"grid topology failed: {exc}"}
+                    body = json.dumps(result, ensure_ascii=True)
+                    ctype = "application/json"
+                elif parsed.path == "/probe_relations":
+                    query = parse_qs(parsed.query)
+                    raw_layer = query.get("layer", [""])[0]
+                    try:
+                        layer = int(raw_layer) if raw_layer != "" else None
+                    except ValueError:
+                        layer = None
+                    milestone = query.get("milestone", [""])[0] or None
+                    try:
+                        result = dashboard.probe_relations(layer=layer, milestone=milestone)
+                    except Exception as exc:
+                        result = {"error": f"relation probe failed: {exc}"}
                     body = json.dumps(result, ensure_ascii=True)
                     ctype = "application/json"
                 elif parsed.path == "/probe":

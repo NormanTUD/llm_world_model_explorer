@@ -416,6 +416,15 @@ drove each change, not just the feature.
   produced object phrases like “and a fish can see a plant”.
 - Fixed `test`/`random` data-path fallback to the run's saved config.
 
+## Stage 17 — all-dims grids and full relation probes
+
+- Grid topology has two modes: selected 2–3 dimensions (direct output plot) and
+  all embedding dimensions (coordinate sweep, PCA display).
+- Replaced approximate H1 intervals with exact Rips persistence (H0/H1) using a
+  GF(2) boundary-matrix reduction on a deterministic farthest-point sample.
+- Probe lab now trains linear and nonlinear probes for all usable ontology
+  relations, with human-readable explanations and confusion matrices.
+
 ## Open questions / risks
 
 - Tiny model may not encode much; be honest and show random-model baseline.
