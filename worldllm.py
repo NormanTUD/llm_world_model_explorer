@@ -2645,7 +2645,20 @@ def _web_svg_chart(
         return top + plot_h - (y - ymin) / (ymax - ymin) * plot_h
 
     parts = [f'<svg viewBox="0 0 {width} {height}" class="chart" role="img">']
+    parts.append('<defs>')
+    for index, (_name, color, _pts) in enumerate(prepared):
+        parts.append(
+            f'<linearGradient id="chart-fill-{index}" x1="0" y1="0" x2="0" y2="1">'
+            f'<stop offset="0%" stop-color="{color}" stop-opacity="0.20"/>'
+            f'<stop offset="100%" stop-color="{color}" stop-opacity="0"/>'
+            '</linearGradient>'
+        )
+    parts.append('</defs>')
     parts.append(f'<rect x="0" y="0" width="{width}" height="{height}" rx="14" fill="#0b1220"/>')
+    parts.append(
+        f'<rect x="{left}" y="{top}" width="{plot_w}" height="{plot_h}" rx="8" '
+        'fill="rgba(2,6,23,.38)" stroke="rgba(148,163,184,.08)"/>'
+    )
     grid_n = 2 if compact else 6
     for i in range(grid_n + 1):
         y = top + plot_h * i / grid_n
@@ -2675,13 +2688,25 @@ def _web_svg_chart(
             f'text-anchor="middle" font-size="{10 if compact else 11}" fill="#94a3b8">'
             f'{val:.0f}</text>'
         )
-    for name, color, pts in prepared:
+    base_y = sy(0) if ymin < 0 < ymax else top + plot_h
+    for index, (name, color, pts) in enumerate(prepared):
         if not pts:
             continue
         coords = " ".join(f"{sx(x):.1f},{sy(y):.1f}" for x, y in pts)
+        area = " ".join(
+            [f"{sx(pts[0][0]):.1f},{base_y:.1f}"]
+            + [f"{sx(x):.1f},{sy(y):.1f}" for x, y in pts]
+            + [f"{sx(pts[-1][0]):.1f},{base_y:.1f}"]
+        )
+        parts.append(f'<polygon fill="url(#chart-fill-{index})" points="{area}"/>')
         parts.append(
-            f'<polyline fill="none" stroke="{color}" stroke-width="{2.0 if compact else 2.4}" '
+            f'<polyline fill="none" stroke="{color}" stroke-width="{2.2 if compact else 2.6}" '
             f'stroke-linejoin="round" stroke-linecap="round" points="{coords}"/>'
+        )
+        last_x, last_y = pts[-1]
+        parts.append(
+            f'<circle cx="{sx(last_x):.1f}" cy="{sy(last_y):.1f}" r="{3.2 if compact else 3.8}" '
+            f'fill="#0b1220" stroke="{color}" stroke-width="2"/>'
         )
     lx = left
     legend_y = 12 if compact else 22
@@ -2698,6 +2723,10 @@ def _web_svg_chart(
     if not compact:
         parts.append(
             f'<text x="{left}" y="14" font-size="13" fill="#cbd5e1">{html_escape(title)}</text>'
+        )
+        parts.append(
+            f'<text x="{left + plot_w / 2:.1f}" y="{height - 12}" text-anchor="middle" '
+            'font-size="10" fill="#64748b">step</text>'
         )
         parts.append(
             f'<text x="16" y="{top + plot_h / 2}" font-size="11" fill="#94a3b8" '
@@ -5856,6 +5885,13 @@ const Atlas = (function () {
     const i = Math.min(stops.length - 2, Math.floor(x));
     return mix(stops[i], stops[i + 1], x - i);
   }
+  function withAlpha(color, alpha) {
+    if (typeof color === 'string' && color.startsWith('#')) {
+      const [r, g, b] = parseHex(color);
+      return 'rgba(' + r + ',' + g + ',' + b + ',' + alpha + ')';
+    }
+    return color;
+  }
   function diverging(value, maxAbs) {
     const m = Math.max(1e-9, maxAbs);
     const t = clamp(value / m, -1, 1);
@@ -6137,14 +6173,22 @@ const Atlas = (function () {
       if (value == null || Number.isNaN(Number(value))) return '#0b1220';
       return kind === 'diverging' ? diverging(value, maxAbs) : sequential(value, lo, hi, opts.from, opts.to);
     }
+    ctx.save();
+    ctx.fillStyle = 'rgba(2,6,23,.72)';
+    ctx.beginPath(); ctx.roundRect(left, top, plotW, plotH, 8); ctx.fill();
+    ctx.restore();
+    const gap = cw > 2.4 && ch > 2.4 ? 0.7 : 0;
     for (let r = 0; r < rows; r++) {
       for (let c = 0; c < cols; c++) {
         ctx.fillStyle = color(matrix[r][c]);
-        ctx.fillRect(left + c * cw, top + r * ch, Math.ceil(cw + 0.4), Math.ceil(ch + 0.4));
+        ctx.fillRect(left + c * cw + gap / 2, top + r * ch + gap / 2, Math.max(0.6, cw - gap), Math.max(0.6, ch - gap));
       }
     }
-    ctx.strokeStyle = 'rgba(148,163,184,.18)';
-    ctx.strokeRect(left, top, plotW, plotH);
+    ctx.save();
+    ctx.strokeStyle = 'rgba(148,163,184,.24)';
+    ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.roundRect(left, top, plotW, plotH, 8); ctx.stroke();
+    ctx.restore();
     ctx.font = '9px ui-monospace, monospace';
     ctx.fillStyle = '#94a3b8';
     ctx.textAlign = 'right';
@@ -6175,12 +6219,19 @@ const Atlas = (function () {
     } else {
       grad.addColorStop(0, opts.from || '#0b1220'); grad.addColorStop(1, opts.to || '#38bdf8');
     }
+    ctx.save();
     ctx.fillStyle = grad;
-    ctx.fillRect(bx, by, barW, barH);
+    ctx.beginPath(); ctx.roundRect(bx, by, barW, barH, 3); ctx.fill();
+    ctx.strokeStyle = 'rgba(148,163,184,.3)';
+    ctx.lineWidth = 0.8;
+    ctx.beginPath(); ctx.roundRect(bx, by, barW, barH, 3); ctx.stroke();
+    ctx.restore();
     ctx.font = '8px ui-monospace, monospace';
     ctx.fillStyle = '#94a3b8';
     ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
     ctx.fillText(fmt(lo, 2), bx - 18, by + barH / 2);
+    ctx.textAlign = 'center';
+    ctx.fillText(fmt((lo + hi) / 2, 2), bx + barW / 2, by + barH + 8);
     ctx.textAlign = 'right';
     ctx.fillText(fmt(hi, 2), bx + barW + 18, by + barH / 2);
     const hits = [];
@@ -6197,7 +6248,7 @@ const Atlas = (function () {
           if (r >= 0 && r < info.rows && c >= 0 && c < info.cols) {
             const row = opts.rowLabels ? shortToken(opts.rowLabels[r]) : 'row ' + r;
             const col = opts.colLabels ? shortToken(opts.colLabels[c]) : 'col ' + c;
-            showTooltip(event, '<b>' + h(row) + '</b> × <b>' + h(col) + '</b><br>' + h(fmt(info.matrix[r][c], 4)));
+            showTooltip(event, '<b>' + esc(row) + '</b> × <b>' + esc(col) + '</b><br>' + esc(fmt(info.matrix[r][c], 4)));
           } else hideTooltip();
         });
         canvas.addEventListener('mouseleave', hideTooltip);
@@ -6206,11 +6257,12 @@ const Atlas = (function () {
   }
 
   function drawLineChart(canvas, series, opts) {
+    if (canvas) canvas.style.cursor = 'crosshair';
     opts = opts || {};
     const { ctx, w, h } = prep(canvas, opts.height || 260);
     backgroundGrid(ctx, w, h);
-    const left = 46, right = 16, top = 18, bottom = 32;
-    const plotW = w - left - right, plotH = h - top - bottom;
+    const left = 54, right = 18, top = 24, bottom = 38;
+    const plotW = Math.max(10, w - left - right), plotH = Math.max(10, h - top - bottom);
     const points = series.flatMap(item => item.points);
     if (!points.length) return;
     let xMin = opts.xMin == null ? Math.min.apply(null, points.map(p => p[0])) : opts.xMin;
@@ -6219,46 +6271,125 @@ const Atlas = (function () {
     let yMax = opts.yMax == null ? Math.max.apply(null, points.map(p => p[1])) : opts.yMax;
     if (xMax - xMin < 1e-9) xMax = xMin + 1;
     if (yMax - yMin < 1e-9) { yMin -= 0.5; yMax += 0.5; }
+    if (opts.yMin == null) { const pad = (yMax - yMin) * 0.08; yMin -= pad; }
+    if (opts.yMax == null) { const pad = (yMax - yMin) * 0.08; yMax += pad; }
     const sx = x => left + (x - xMin) / (xMax - xMin) * plotW;
     const sy = y => top + plotH - (y - yMin) / (yMax - yMin) * plotH;
+    // grid, axes, y ticks
     ctx.save();
-    ctx.strokeStyle = 'rgba(148,163,184,.22)';
+    ctx.strokeStyle = 'rgba(148,163,184,.10)';
     ctx.lineWidth = 1;
-    ctx.beginPath(); ctx.moveTo(left, top); ctx.lineTo(left, top + plotH); ctx.lineTo(left + plotW, top + plotH); ctx.stroke();
-    ctx.restore();
     for (let i = 0; i <= 4; i++) {
       const y = top + plotH * i / 4;
       const value = yMax - (yMax - yMin) * i / 4;
-      ctx.save();
-      ctx.strokeStyle = 'rgba(148,163,184,.08)';
       ctx.beginPath(); ctx.moveTo(left, y); ctx.lineTo(left + plotW, y); ctx.stroke();
-      ctx.fillStyle = '#64748b'; ctx.font = '8px ui-monospace, monospace'; ctx.textAlign = 'right'; ctx.textBaseline = 'middle';
-      ctx.fillText(fmt(value, 2), left - 6, y);
-      ctx.restore();
+      ctx.fillStyle = '#64748b'; ctx.font = '8px ui-monospace, monospace';
+      ctx.textAlign = 'right'; ctx.textBaseline = 'middle';
+      ctx.fillText(fmt(value, 2), left - 7, y);
     }
+    ctx.strokeStyle = 'rgba(148,163,184,.28)';
+    ctx.beginPath(); ctx.moveTo(left, top); ctx.lineTo(left, top + plotH); ctx.lineTo(left + plotW, top + plotH); ctx.stroke();
+    if (yMin < 0 && yMax > 0) {
+      ctx.strokeStyle = 'rgba(251,191,36,.20)';
+      ctx.setLineDash([3, 5]);
+      const zy = sy(0);
+      ctx.beginPath(); ctx.moveTo(left, zy); ctx.lineTo(left + plotW, zy); ctx.stroke();
+      ctx.setLineDash([]);
+    }
+    ctx.restore();
+    // area fills
+    if (opts.fill !== false) {
+      const baselineY = yMin >= 0 ? top + plotH : (yMax <= 0 ? top : sy(0));
+      series.forEach(item => {
+        if (!item.points.length) return;
+        const color = item.color || '#38bdf8';
+        const grad = ctx.createLinearGradient(0, top, 0, baselineY);
+        grad.addColorStop(0, withAlpha(color, 0.16));
+        grad.addColorStop(1, withAlpha(color, 0));
+        ctx.save();
+        ctx.beginPath();
+        item.points.forEach((p, i) => { const x = sx(p[0]), y = sy(p[1]); if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); });
+        ctx.lineTo(sx(item.points[item.points.length - 1][0]), baselineY);
+        ctx.lineTo(sx(item.points[0][0]), baselineY);
+        ctx.closePath();
+        ctx.fillStyle = grad;
+        ctx.fill();
+        ctx.restore();
+      });
+    }
+    // lines + dots
     series.forEach(item => {
+      if (!item.points.length) return;
+      const color = item.color || '#38bdf8';
       ctx.save();
-      ctx.strokeStyle = item.color; ctx.lineWidth = item.width || 1.8; ctx.globalAlpha = item.alpha == null ? 1 : item.alpha;
+      ctx.strokeStyle = color; ctx.lineWidth = item.width || 1.8;
+      ctx.globalAlpha = item.alpha == null ? 1 : item.alpha;
+      ctx.lineJoin = 'round'; ctx.lineCap = 'round';
+      ctx.shadowColor = withAlpha(color, 0.45); ctx.shadowBlur = 7;
       ctx.beginPath();
       item.points.forEach((p, i) => { const x = sx(p[0]), y = sy(p[1]); if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); });
       ctx.stroke();
       ctx.restore();
+      if (opts.dots !== false && item.points.length <= 60) {
+        item.points.forEach(p => {
+          const x = sx(p[0]), y = sy(p[1]);
+          dot(ctx, x, y, 2.6, '#0b1220', 0.9);
+          ctx.save();
+          ctx.fillStyle = color; ctx.globalAlpha = item.alpha == null ? 1 : item.alpha;
+          ctx.beginPath(); ctx.arc(x, y, 2.0, 0, Math.PI * 2); ctx.fill();
+          ctx.restore();
+        });
+      }
     });
-    ctx.fillStyle = '#64748b'; ctx.font = '9px ui-monospace, monospace'; ctx.textAlign = 'center'; ctx.textBaseline = 'top';
+    // x ticks
+    ctx.fillStyle = '#64748b'; ctx.font = '8px ui-monospace, monospace';
+    ctx.textAlign = 'center'; ctx.textBaseline = 'top';
     for (let i = 0; i <= 4; i++) {
       const x = left + plotW * i / 4;
       const value = xMin + (xMax - xMin) * i / 4;
-      ctx.fillText(fmt(value, 2), x, top + plotH + 7);
+      ctx.fillText(fmt(value, Math.abs(value) >= 10 ? 0 : 2), x, top + plotH + 7);
     }
-    if (opts.xlabel) { ctx.fillStyle = '#94a3b8'; ctx.fillText(opts.xlabel, left + plotW / 2, h - 12); }
+    if (opts.xlabel) { ctx.fillStyle = '#94a3b8'; ctx.fillText(opts.xlabel, left + plotW / 2, h - 13); }
+    if (opts.ylabel) {
+      ctx.save();
+      ctx.translate(13, top + plotH / 2);
+      ctx.rotate(-Math.PI / 2);
+      ctx.fillStyle = '#94a3b8'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.fillText(opts.ylabel, 0, 0);
+      ctx.restore();
+    }
+    // hover
+    const hitPoints = [];
+    series.forEach(item => {
+      item.points.forEach(p => {
+        hitPoints.push({ x: sx(p[0]), y: sy(p[1]), label: item.label, value: p[1], xval: p[0], color: item.color });
+      });
+    });
+    canvas._atlasLine = hitPoints;
+    if (!canvas._atlasLineBound) {
+      canvas._atlasLineBound = true;
+      canvas.addEventListener('mousemove', event => {
+        const rect = canvas.getBoundingClientRect();
+        const x = event.clientX - rect.left, y = event.clientY - rect.top;
+        let best = null, bestDist = 260;
+        for (const point of canvas._atlasLine || []) {
+          const dist = (point.x - x) ** 2 + (point.y - y) ** 2;
+          if (dist < bestDist) { best = point; bestDist = dist; }
+        }
+        if (best) showTooltip(event, '<b>' + esc(best.label || 'value') + '</b><br>x ' + esc(fmt(best.xval, 2)) + ' · y ' + esc(fmt(best.value, 3)));
+        else hideTooltip();
+      });
+      canvas.addEventListener('mouseleave', hideTooltip);
+    }
   }
 
   function drawGroupedBars(canvas, labels, series, opts) {
+    if (canvas) canvas.style.cursor = 'crosshair';
     opts = opts || {};
     const { ctx, w, h } = prep(canvas, opts.height || 260);
     backgroundGrid(ctx, w, h);
-    const left = 46, right = 16, top = 18, bottom = 42;
-    const plotW = w - left - right, plotH = h - top - bottom;
+    const left = 52, right = 16, top = 22, bottom = 44;
+    const plotW = Math.max(10, w - left - right), plotH = Math.max(10, h - top - bottom);
     let hi = opts.max;
     if (hi == null) {
       hi = 0;
@@ -6266,73 +6397,139 @@ const Atlas = (function () {
       hi = Math.max(0.01, hi * 1.12);
     }
     const groupW = plotW / Math.max(1, labels.length);
-    const barW = Math.max(2, (groupW * 0.72) / Math.max(1, series.length));
+    const barW = Math.max(3, (groupW * 0.7) / Math.max(1, series.length));
+    ctx.save();
+    ctx.strokeStyle = 'rgba(148,163,184,.10)';
+    ctx.lineWidth = 1;
+    for (let i = 0; i <= 4; i++) {
+      const y = top + plotH - plotH * i / 4;
+      ctx.beginPath(); ctx.moveTo(left, y); ctx.lineTo(left + plotW, y); ctx.stroke();
+      ctx.fillStyle = '#64748b'; ctx.font = '8px ui-monospace, monospace';
+      ctx.textAlign = 'right'; ctx.textBaseline = 'middle';
+      ctx.fillText(fmt(hi * i / 4, 2), left - 7, y);
+    }
+    ctx.strokeStyle = 'rgba(148,163,184,.28)';
+    ctx.beginPath(); ctx.moveTo(left, top); ctx.lineTo(left, top + plotH); ctx.lineTo(left + plotW, top + plotH); ctx.stroke();
+    ctx.restore();
+    const hits = [];
     labels.forEach((text, gi) => {
       series.forEach((item, si) => {
         const value = item.values[gi];
         if (value == null || Number.isNaN(Number(value))) return;
-        const x = left + gi * groupW + groupW * 0.14 + si * barW;
-        const bh = (value / hi) * plotH;
+        const x = left + gi * groupW + groupW * 0.15 + si * barW;
+        const bh = Math.max(1, (value / hi) * plotH);
+        const y = top + plotH - bh;
+        ctx.save();
         ctx.fillStyle = item.color;
-        ctx.fillRect(x, top + plotH - bh, Math.max(1, barW - 2), bh);
+        ctx.shadowColor = withAlpha(item.color, 0.35); ctx.shadowBlur = 6;
+        const radius = Math.min(4, barW / 2);
+        ctx.beginPath(); ctx.roundRect(x, y, Math.max(1, barW - 2), bh, [radius, radius, 0, 0]); ctx.fill();
+        ctx.restore();
+        if (labels.length * series.length <= 24) {
+          ctx.fillStyle = '#cbd5e1'; ctx.font = '7.5px ui-monospace, monospace';
+          ctx.textAlign = 'center'; ctx.textBaseline = 'bottom';
+          ctx.fillText(fmt(value, 1), x + barW / 2, y - 3);
+        }
+        hits.push({ x: x + barW / 2, y: top + plotH - bh / 2, html: '<b>' + esc(text) + '</b><br>' + esc(fmt(value, 3)) });
       });
       ctx.save();
-      ctx.translate(left + gi * groupW + groupW / 2, top + plotH + 6);
-      ctx.rotate(-0.6);
-      ctx.fillStyle = '#94a3b8'; ctx.font = '8px ui-monospace, monospace'; ctx.textAlign = 'right'; ctx.textBaseline = 'middle';
+      ctx.translate(left + gi * groupW + groupW / 2, top + plotH + 7);
+      if (labels.length > 7) ctx.rotate(-0.6);
+      ctx.fillStyle = '#94a3b8'; ctx.font = '8px ui-monospace, monospace';
+      ctx.textAlign = labels.length > 7 ? 'right' : 'center'; ctx.textBaseline = labels.length > 7 ? 'middle' : 'top';
       ctx.fillText(text, 0, 0);
       ctx.restore();
     });
-    ctx.save();
-    ctx.strokeStyle = 'rgba(148,163,184,.22)';
-    ctx.beginPath(); ctx.moveTo(left, top); ctx.lineTo(left, top + plotH); ctx.lineTo(left + plotW, top + plotH); ctx.stroke();
-    ctx.fillStyle = '#64748b'; ctx.font = '8px ui-monospace, monospace'; ctx.textAlign = 'right'; ctx.textBaseline = 'middle';
-    for (let i = 0; i <= 4; i++) {
-      const y = top + plotH - plotH * i / 4;
-      ctx.fillText(fmt(hi * i / 4, 2), left - 6, y);
+    canvas._atlasBars = hits;
+    if (!canvas._atlasBarsBound) {
+      canvas._atlasBarsBound = true;
+      canvas.addEventListener('mousemove', event => {
+        const rect = canvas.getBoundingClientRect();
+        const x = event.clientX - rect.left, y = event.clientY - rect.top;
+        let best = null, bestDist = 400;
+        for (const hit of canvas._atlasBars || []) {
+          const dist = (hit.x - x) ** 2 + (hit.y - y) ** 2;
+          if (dist < bestDist) { best = hit; bestDist = dist; }
+        }
+        if (best) showTooltip(event, best.html); else hideTooltip();
+      });
+      canvas.addEventListener('mouseleave', hideTooltip);
     }
-    ctx.restore();
   }
 
   function drawSignedBars(canvas, labels, values, opts) {
+    if (canvas) canvas.style.cursor = 'crosshair';
     opts = opts || {};
     const { ctx, w, h } = prep(canvas, opts.height || 260);
     backgroundGrid(ctx, w, h);
-    const left = 46, right = 14, top = 18, bottom = 42;
-    const plotW = w - left - right, plotH = h - top - bottom;
+    const left = 52, right = 14, top = 22, bottom = 46;
+    const plotW = Math.max(10, w - left - right), plotH = Math.max(10, h - top - bottom);
     let hi = Math.max.apply(null, values.concat([0]));
     let lo = Math.min.apply(null, values.concat([0]));
     if (hi - lo < 1e-9) { hi = 1; lo = -1; }
-    const pad = (hi - lo) * 0.1;
+    const pad = (hi - lo) * 0.12;
     hi += pad; lo -= pad;
     const zeroY = top + plotH - (0 - lo) / (hi - lo) * plotH;
     const groupW = plotW / Math.max(1, labels.length);
     const barW = Math.max(3, groupW * 0.58);
     ctx.save();
-    ctx.strokeStyle = 'rgba(148,163,184,.35)';
+    ctx.strokeStyle = 'rgba(148,163,184,.10)';
+    for (let i = 0; i <= 4; i++) {
+      const value = lo + (hi - lo) * i / 4;
+      const y = top + plotH - (value - lo) / (hi - lo) * plotH;
+      ctx.beginPath(); ctx.moveTo(left, y); ctx.lineTo(left + plotW, y); ctx.stroke();
+      ctx.fillStyle = '#64748b'; ctx.font = '8px ui-monospace, monospace';
+      ctx.textAlign = 'right'; ctx.textBaseline = 'middle';
+      ctx.fillText(fmt(value, 2), left - 7, y);
+    }
+    ctx.strokeStyle = 'rgba(251,191,36,.38)';
     ctx.beginPath(); ctx.moveTo(left, zeroY); ctx.lineTo(left + plotW, zeroY); ctx.stroke();
+    ctx.strokeStyle = 'rgba(148,163,184,.28)';
+    ctx.beginPath(); ctx.moveTo(left, top); ctx.lineTo(left, top + plotH); ctx.lineTo(left + plotW, top + plotH); ctx.stroke();
+    ctx.restore();
+    const hits = [];
     values.forEach((value, i) => {
       if (value == null || Number.isNaN(Number(value))) return;
       const x = left + i * groupW + (groupW - barW) / 2;
       const y = top + plotH - (value - lo) / (hi - lo) * plotH;
-      ctx.fillStyle = opts.colors ? opts.colors[i % opts.colors.length] : (value >= 0 ? '#fb7185' : '#38bdf8');
-      ctx.globalAlpha = 0.9;
-      ctx.fillRect(x, Math.min(y, zeroY), barW, Math.max(1, Math.abs(zeroY - y)));
-      ctx.globalAlpha = 1;
+      const color = opts.colors ? opts.colors[i % opts.colors.length] : (value >= 0 ? '#fb7185' : '#38bdf8');
       ctx.save();
-      ctx.translate(left + i * groupW + groupW / 2, top + plotH + 6);
-      ctx.rotate(-0.6);
-      ctx.fillStyle = '#94a3b8'; ctx.font = '8px ui-monospace, monospace'; ctx.textAlign = 'right'; ctx.textBaseline = 'middle';
+      ctx.fillStyle = color;
+      ctx.shadowColor = withAlpha(color, 0.35); ctx.shadowBlur = 6;
+      const radius = Math.min(4, barW / 2);
+      const topY = Math.min(y, zeroY);
+      const height = Math.max(1, Math.abs(zeroY - y));
+      ctx.beginPath(); ctx.roundRect(x, topY, barW, height, [radius, radius, radius, radius]); ctx.fill();
+      ctx.restore();
+      if (values.length <= 18) {
+        ctx.fillStyle = '#cbd5e1'; ctx.font = '7.5px ui-monospace, monospace';
+        ctx.textAlign = 'center'; ctx.textBaseline = value >= 0 ? 'bottom' : 'top';
+        ctx.fillText(fmt(value, 2), x + barW / 2, value >= 0 ? y - 3 : y + 3);
+      }
+      ctx.save();
+      ctx.translate(left + i * groupW + groupW / 2, top + plotH + 7);
+      if (labels.length > 7) ctx.rotate(-0.6);
+      ctx.fillStyle = '#94a3b8'; ctx.font = '8px ui-monospace, monospace';
+      ctx.textAlign = labels.length > 7 ? 'right' : 'center'; ctx.textBaseline = labels.length > 7 ? 'middle' : 'top';
       ctx.fillText(labels[i], 0, 0);
       ctx.restore();
+      hits.push({ x: x + barW / 2, y: value >= 0 ? zeroY - height / 2 : zeroY + height / 2, html: '<b>' + esc(labels[i]) + '</b><br>' + esc(fmt(value, 3)) });
     });
-    ctx.fillStyle = '#64748b'; ctx.font = '8px ui-monospace, monospace'; ctx.textAlign = 'right'; ctx.textBaseline = 'middle';
-    for (let i = 0; i <= 4; i++) {
-      const value = lo + (hi - lo) * i / 4;
-      const y = top + plotH - (value - lo) / (hi - lo) * plotH;
-      ctx.fillText(fmt(value, 2), left - 6, y);
+    canvas._atlasBars = hits;
+    if (!canvas._atlasBarsBound) {
+      canvas._atlasBarsBound = true;
+      canvas.addEventListener('mousemove', event => {
+        const rect = canvas.getBoundingClientRect();
+        const x = event.clientX - rect.left, y = event.clientY - rect.top;
+        let best = null, bestDist = 400;
+        for (const hit of canvas._atlasBars || []) {
+          const dist = (hit.x - x) ** 2 + (hit.y - y) ** 2;
+          if (dist < bestDist) { best = hit; bestDist = dist; }
+        }
+        if (best) showTooltip(event, best.html); else hideTooltip();
+      });
+      canvas.addEventListener('mouseleave', hideTooltip);
     }
-    ctx.restore();
   }
 
   function pca2Rows(rows) {
@@ -9710,6 +9907,76 @@ setInterval(loadMilestones, 4000);
 """
 
 
+POLISH_CSS = r"""
+/* ------------------------------------------------------------------ */
+/* Final visual polish                                                 */
+/* ------------------------------------------------------------------ */
+html { scroll-behavior:smooth; }
+body {
+  font-feature-settings:"kern" 1,"liga" 1,"tnum" 1;
+  text-rendering:optimizeLegibility;
+}
+.sidebar {
+  background:linear-gradient(180deg,rgba(5,10,22,.96),rgba(2,6,17,.9));
+  border-right-color:rgba(56,189,248,.10);
+  box-shadow:inset -1px 0 0 rgba(255,255,255,.02),18px 0 60px rgba(0,0,0,.18);
+}
+.brand-mark { text-shadow:0 0 22px rgba(97,247,232,.22); }
+.tab-button { transition:background .2s ease,border-color .2s ease,color .2s ease,transform .2s ease; }
+.tab-button:hover { transform:translateX(2px); }
+.tab-button.active { box-shadow:inset 0 0 22px rgba(56,189,248,.06),0 6px 18px rgba(0,0,0,.18); }
+.topbar { box-shadow:0 18px 50px rgba(0,0,0,.24); }
+.panel, .atlas-card {
+  border-radius:18px;
+  box-shadow:0 18px 46px rgba(0,0,0,.22),inset 0 1px 0 rgba(255,255,255,.04);
+  transition:border-color .25s ease,box-shadow .25s ease,transform .25s ease;
+}
+.panel:hover, .atlas-card:hover {
+  border-color:rgba(56,189,248,.20);
+  box-shadow:0 22px 56px rgba(0,0,0,.26),inset 0 1px 0 rgba(255,255,255,.05);
+}
+.atlas-card h3 {
+  display:flex; align-items:center; gap:9px;
+  letter-spacing:.09em;
+}
+.atlas-card h3::before {
+  content:""; flex:0 0 auto; width:4px; height:12px; border-radius:2px;
+  background:linear-gradient(180deg,#38bdf8,#a78bfa);
+  box-shadow:0 0 12px rgba(56,189,248,.42);
+}
+.atlas-canvas {
+  border:1px solid rgba(148,163,184,.13);
+  box-shadow:inset 0 0 46px rgba(0,0,0,.38),0 10px 28px rgba(0,0,0,.16);
+}
+.atlas-canvas:hover { border-color:rgba(56,189,248,.22); }
+.atlas-kpi { transition:transform .2s ease,border-color .2s ease,background .2s ease; }
+.atlas-kpi:hover {
+  transform:translateY(-2px);
+  border-color:rgba(56,189,248,.28);
+  background:rgba(56,189,248,.045);
+}
+.atlas-table tbody tr { transition:background .15s ease; }
+.atlas-table tbody tr:hover td { background:rgba(56,189,248,.045); }
+.atlas-badge { backdrop-filter:blur(5px); }
+.atlas-graph-scroll svg { filter:drop-shadow(0 10px 26px rgba(0,0,0,.24)); }
+.chart { filter:drop-shadow(0 8px 22px rgba(0,0,0,.22)); }
+.primary {
+  background:linear-gradient(135deg,#5eead4,#38bdf8 55%,#818cf8);
+  box-shadow:0 10px 28px rgba(56,189,248,.22),inset 0 1px 0 rgba(255,255,255,.35);
+}
+.primary:hover { box-shadow:0 12px 34px rgba(56,189,248,.3),inset 0 1px 0 rgba(255,255,255,.4); }
+.ghost { transition:border-color .2s ease,color .2s ease,background .2s ease,transform .2s ease; }
+.ghost:hover { transform:translateY(-1px); }
+:focus-visible { outline:2px solid rgba(56,189,248,.7); outline-offset:2px; }
+.milestone-chip { box-shadow:inset 0 1px 0 rgba(255,255,255,.03); }
+.narr-word { transition:background .15s ease,color .15s ease,box-shadow .15s ease; }
+.narr-word:hover { box-shadow:0 0 0 1px rgba(56,189,248,.25); }
+.milestone-drawer { backdrop-filter:blur(16px); }
+.control-row input[type=range] { accent-color:#38bdf8; }
+
+"""
+
+
 def _web_page(sections: Dict[str, str], live: bool, static: bool = False, atlas_data: Optional[Dict[str, Any]] = None) -> str:
     def sec(section_id: str) -> str:
         return sections.get(section_id, "")
@@ -9839,7 +10106,7 @@ def _web_page(sections: Dict[str, str], live: bool, static: bool = False, atlas_
         "<link rel='stylesheet' href='https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.css'>"
         "<script defer src='https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.js'></script>"
         f"<title>{'worldllm report' if static else 'worldllm live'}</title>"
-        f"<style>{WEB_CSS}{ATLAS_CSS}{EXTRA_CSS}</style></head><body>"
+        f"<style>{WEB_CSS}{ATLAS_CSS}{EXTRA_CSS}{POLISH_CSS}</style></head><body>"
         '<div class="app">'
         + sidebar
         + '<div class="main">'

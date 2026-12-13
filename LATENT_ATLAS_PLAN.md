@@ -262,6 +262,19 @@ drove each change, not just the feature.
   (pause, milestone save, resource caps, predictions) share the same binding,
   so firewall/trusted-network caution is required.
 
+## Stage 5 — visual polish
+
+- Global theme pass: softer panel shadows, accent bars on card headings, hover
+  lift on KPI/cards/milestone chips, consistent focus rings, refined sidebar,
+  topbar and button gradients.
+- Plot pass: line charts now have gradient area fills, glow, dots, zero lines,
+  y-axis labels and hover tooltips; bar charts have rounded bars, value labels
+  and hover; heatmaps have cell gaps, rounded frames and mid-point colorbar
+  labels; the loss/accuracy SVGs have area fills, last-point markers and cleaner
+  axes.
+- `esc` alias avoids the classic `h` shadowing bug between the HTML escaper and
+  canvas height in all plotting functions.
+
 ## Open questions / risks
 
 - Tiny model may not encode much; be honest and show random-model baseline.
