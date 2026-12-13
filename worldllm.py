@@ -162,7 +162,9 @@ def _bootstrap() -> None:
             device_requested = arg.split("=", 1)[1]
 
     if (
-        device_requested != "cpu"
+        argv
+        and argv[0] == "train"
+        and device_requested != "cpu"
         and os.environ.get("WORLDLLM_NO_GPU_BOOTSTRAP") != "1"
         and (shutil.which("nvidia-smi") is not None or sys.platform == "darwin")
     ):
@@ -209,6 +211,15 @@ import autograd.numpy as np  # noqa: E402
 from autograd import grad  # noqa: E402
 import numpy as _np  # noqa: E402  (plain numpy for analysis / linear algebra)
 import atlas_analysis  # noqa: E402
+
+try:  # optional GPU backend, still in this file
+    import torch  # noqa: E402
+    import torch.nn.functional as torch_F  # noqa: E402
+    TORCH_AVAILABLE = True
+except Exception:
+    torch = None
+    torch_F = None
+    TORCH_AVAILABLE = False
 from rich import box  # noqa: E402
 from rich.console import Console, Group  # noqa: E402
 from rich.live import Live  # noqa: E402
@@ -846,6 +857,176 @@ def clip_grads(grads: Dict[str, np.ndarray], clip: float) -> float:
     return norm
 
 
+
+
+# ---------------------------------------------------------------------------
+# optional GPU backend (same file, auto-detected)
+# ---------------------------------------------------------------------------
+if TORCH_AVAILABLE:
+    class TorchWorldModel:
+        def __init__(self, config, device: str, dtype: str = "float32"):
+            self.config = config
+            self.device = torch.device(device)
+            self.dtype = torch.float64 if dtype == "float64" else torch.float32
+            self.p: Dict[str, torch.nn.Parameter] = {}
+
+        def _make(self, name: str, value, dtype=None):
+            if isinstance(value, torch.Tensor):
+                tensor = value.to(
+                    device=self.device, dtype=dtype or self.dtype
+                ).clone()
+            else:
+                array = _np.asarray(value)
+                tensor = torch.as_tensor(
+                    array, dtype=dtype or self.dtype, device=self.device
+                ).clone()
+            self.p[name] = torch.nn.Parameter(tensor)
+
+        def load_numpy(self, params: Dict[str, np.ndarray]) -> None:
+            with torch.no_grad():
+                for name, value in params.items():
+                    tensor = torch.as_tensor(_np.asarray(value), dtype=self.dtype, device=self.device)
+                    if name in self.p:
+                        self.p[name].copy_(tensor)
+                    else:
+                        self._make(name, tensor)
+
+        def forward(self, idx: torch.Tensor, train: bool = False) -> torch.Tensor:
+            config = self.config
+            B, T = idx.shape
+            C = config.n_embd
+            H = config.n_head
+            D = C // H
+            x = self.p["token_embedding"][idx] + self.p["position_embedding"][:T].unsqueeze(0)
+            dropout = float(getattr(config, "dropout", 0.0))
+            if train and dropout > 0:
+                x = torch_F.dropout(x, p=dropout, training=True)
+            for i in range(config.n_layer):
+                prefix = f"blocks.{i}"
+                ln1 = torch_F.layer_norm(
+                    x, (C,), weight=self.p.get(f"{prefix}.ln1.g"), bias=self.p.get(f"{prefix}.ln1.b")
+                )
+                qkv = ln1 @ self.p[f"{prefix}.attn.wqkv"]
+                if config.bias:
+                    qkv = qkv + self.p[f"{prefix}.attn.bqkv"]
+                q, k, v = qkv[..., :C], qkv[..., C : 2 * C], qkv[..., 2 * C :]
+                q = q.reshape(B, T, H, D).transpose(1, 2)
+                k = k.reshape(B, T, H, D).transpose(1, 2)
+                v = v.reshape(B, T, H, D).transpose(1, 2)
+                scores = (q @ k.transpose(-1, -2)) * (1.0 / math.sqrt(D))
+                mask = torch.tril(torch.ones(T, T, dtype=torch.bool, device=idx.device))
+                scores = scores.masked_fill(~mask, -1e9)
+                att = torch.softmax(scores, dim=-1)
+                if train and dropout > 0:
+                    att = torch_F.dropout(att, p=dropout, training=True)
+                y = (att @ v).transpose(1, 2).reshape(B, T, C)
+                y = y @ self.p[f"{prefix}.attn.wproj"]
+                if config.bias:
+                    y = y + self.p[f"{prefix}.attn.bproj"]
+                x = x + y
+                ln2 = torch_F.layer_norm(
+                    x, (C,), weight=self.p.get(f"{prefix}.ln2.g"), bias=self.p.get(f"{prefix}.ln2.b")
+                )
+                h = ln2 @ self.p[f"{prefix}.mlp.w1"]
+                if config.bias:
+                    h = h + self.p[f"{prefix}.mlp.b1"]
+                h = torch_F.gelu(h, approximate="tanh")
+                h = h @ self.p[f"{prefix}.mlp.w2"]
+                if config.bias:
+                    h = h + self.p[f"{prefix}.mlp.b2"]
+                if train and dropout > 0:
+                    h = torch_F.dropout(h, p=dropout, training=True)
+                x = x + h
+            x = torch_F.layer_norm(
+                x, (C,), weight=self.p.get("lnf.g"), bias=self.p.get("lnf.b")
+            )
+            if config.tie_weights:
+                return x @ self.p["token_embedding"].T
+            return x @ self.p["lm_head"]
+
+
+    class TorchTrainer:
+        def __init__(self, params: Dict[str, np.ndarray], model_config, train_config, device: str):
+            self.config = model_config
+            self.train_config = train_config
+            self.device = torch.device(device)
+            self.model = TorchWorldModel(
+                model_config, device, dtype=getattr(train_config, "dtype", "float32")
+            )
+            self.model.load_numpy(params)
+            self.grad_accum = max(1, int(train_config.grad_accum))
+            self.optimizer = torch.optim.AdamW(
+                list(self.model.p.values()),
+                lr=float(train_config.lr),
+                betas=(float(train_config.beta1), float(train_config.beta2)),
+                eps=1e-8,
+                weight_decay=float(train_config.weight_decay),
+            )
+            self.last_loss = 0.0
+            self._loss_sum = 0.0
+            if self.device.type == "cuda":
+                try:
+                    torch.backends.cuda.matmul.allow_tf32 = True
+                    torch.backends.cudnn.allow_tf32 = True
+                except Exception:
+                    pass
+
+        def begin_step(self) -> None:
+            self.optimizer.zero_grad(set_to_none=True)
+            self._loss_sum = 0.0
+
+        def accumulate(self, x: np.ndarray, y: np.ndarray, token_weights=None) -> None:
+            xb = torch.as_tensor(x, dtype=torch.long, device=self.device)
+            yb = torch.as_tensor(y, dtype=torch.long, device=self.device)
+            logits = self.model.forward(xb, train=True)
+            flat_logits = logits.reshape(-1, self.config.vocab_size)
+            target = yb.reshape(-1)
+            loss = torch_F.cross_entropy(flat_logits, target, reduction="none")
+            if token_weights is not None:
+                weight_tensor = torch.as_tensor(
+                    _np.asarray(token_weights), dtype=loss.dtype, device=self.device
+                )
+                weights = weight_tensor[target]
+                loss = (loss * weights).sum() / torch.clamp(weights.sum(), min=1e-8)
+            else:
+                loss = loss.mean()
+            if self.train_config.l1_lambda:
+                for parameter in self.model.p.values():
+                    if parameter.ndim >= 2:
+                        loss = loss + float(self.train_config.l1_lambda) * torch.abs(parameter).sum()
+            if self.train_config.l2_lambda:
+                for parameter in self.model.p.values():
+                    if parameter.ndim >= 2:
+                        loss = loss + float(self.train_config.l2_lambda) * (parameter * parameter).sum()
+            self._loss_sum += float(loss.detach())
+            (loss / self.grad_accum).backward()
+
+        def finish_step(self, lr: float, grad_clip: float) -> float:
+            for group in self.optimizer.param_groups:
+                group["lr"] = float(lr)
+            parameters = [p for p in self.model.p.values() if p.grad is not None]
+            if parameters:
+                total_norm = torch.sqrt(
+                    torch.sum(torch.stack([p.grad.detach().norm(2) ** 2 for p in parameters]))
+                )
+                torch.nn.utils.clip_grad_norm_(parameters, float(grad_clip))
+            else:
+                total_norm = torch.tensor(0.0, device=self.device)
+            self.optimizer.step()
+            self.last_loss = self._loss_sum / self.grad_accum
+            return float(total_norm)
+
+        def sync_to_numpy(self, params: Dict[str, np.ndarray]) -> None:
+            with torch.no_grad():
+                for name, parameter in self.model.p.items():
+                    if name not in params:
+                        continue
+                    target = _np.asarray(params[name])
+                    source = parameter.detach().to("cpu").numpy()
+                    if target.shape != source.shape:
+                        continue
+                    target[...] = source.astype(target.dtype, copy=False)
+
 def lr_scale(step: int, config: TrainConfig) -> float:
     if config.warmup > 0 and step < config.warmup:
         return float(step + 1) / float(config.warmup)
@@ -901,9 +1082,14 @@ def print_model_summary(
     summary = Table(title="Model summary", box=box.ROUNDED, show_header=False)
     summary.add_column("Key", style="cyan", no_wrap=True)
     summary.add_column("Value", style="white")
+    backend_label = (
+        f"torch {train_config.device}"
+        if str(train_config.device).startswith(("cuda", "mps"))
+        else "autograd + numpy (CPU)"
+    )
     rows = [
         ("architecture", "decoder-only transformer"),
-        ("backend", "autograd + numpy (CPU)"),
+        ("backend", backend_label),
         ("tokenizer", tokenizer.mode),
         ("vocab_size", human_int(vocab)),
         ("block_size / context", str(block)),
@@ -4956,7 +5142,7 @@ def _trace_prediction(
     }
 
 
-def _web_model_tree(params: Dict[str, np.ndarray], config: ModelConfig) -> str:
+def _web_model_tree(params: Dict[str, np.ndarray], config: ModelConfig, device: str = "cpu") -> str:
     dims = config.n_embd
     heads = config.n_head
     head_dim = dims // heads
@@ -5276,9 +5462,14 @@ def _web_sections(state: Dict[str, Any]) -> Dict[str, str]:
     block_params = sum(int(p.size) for name, p in params.items() if name.startswith("blocks."))
     lnf_params = sum(int(p.size) for name, p in params.items() if name.startswith("lnf."))
     lm_head_params = 0 if config.tie_weights else int(params["lm_head"].size)
+    backend_label = (
+        f"torch {train_config.device}"
+        if str(train_config.device).startswith(("cuda", "mps"))
+        else "autograd + numpy (CPU)"
+    )
     summary_rows = [
         ("architecture", "decoder-only transformer"),
-        ("backend", "autograd + numpy (CPU)"),
+        ("backend", backend_label),
         ("tokenizer", tokenizer_mode),
         ("vocab_size", human_int(config.vocab_size)),
         ("block_size", str(config.block_size)),
@@ -5343,7 +5534,7 @@ def _web_sections(state: Dict[str, Any]) -> Dict[str, str]:
     )
     model_summary = (
         '<div class="grid2"><div>' + summary_table + '</div>'
-        '<pre class="tree">' + html_escape(_web_model_tree(params, config)) + '</pre></div>'
+        '<pre class="tree">' + html_escape(_web_model_tree(params, config, str(train_config.device))) + '</pre></div>'
         + layer_table
     )
 
@@ -10418,7 +10609,7 @@ def _web_page(sections: Dict[str, str], live: bool, static: bool = False, atlas_
         '</section>'
         + ('' if static else (
             '<section class="tab-pane" id="pane-control">'
-            '<div class="page-head"><h1>Training control</h1><p>Pause training, save milestones, and cap CPU / memory. GPU caps are disabled because this backend is CPU-only.</p></div>'
+            '<div class="page-head"><h1>Training control</h1><p>Pause training, save milestones, and cap CPU / memory. GPU training is used automatically when PyTorch + CUDA/MPS are available; GPU caps are not exposed.</p></div>'
             + CONTROL_HTML +
             '</section>'
         )) +
@@ -11449,9 +11640,7 @@ def select_training_backend(requested: str):
     requested = (requested or "auto").lower()
     if requested == "cpu":
         return "numpy", "cpu", "CPU requested"
-    try:
-        import torch
-    except Exception:
+    if not TORCH_AVAILABLE:
         if requested in ("cuda", "mps"):
             raise UserError(
                 "PyTorch is not installed in this environment.",
@@ -11830,8 +12019,7 @@ def run_training(args: argparse.Namespace) -> None:
     torch_trainer = None
     if backend == "torch":
         try:
-            import worldllm_torch
-            torch_trainer = worldllm_torch.TorchTrainer(
+            torch_trainer = TorchTrainer(
                 params, model_config, train_config, device_name
             )
             console.print(

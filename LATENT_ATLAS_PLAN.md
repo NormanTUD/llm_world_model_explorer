@@ -298,6 +298,18 @@ drove each change, not just the feature.
 - This is wired both for live updates and “Update now”; static reports keep the
   markers from the last snapshot.
 
+## Stage 8 — in-file GPU backend
+
+- No separate backend file: `TorchWorldModel` / `TorchTrainer` live inside
+  `worldllm.py`, wrapped in an optional `TORCH_AVAILABLE` block.
+- `--device auto` detects CUDA/MPS through PyTorch; if a GPU is present but
+  PyTorch is missing, the bootstrap installs it once. The NumPy parameters are
+  mirrored after every step, so dashboards, Atlas, sampling and checkpoints are
+  unchanged.
+- On CPU-only machines (including this one) the code path is exactly the old
+  autograd + NumPy backend. `--device cpu` forces it.
+- Environment controls: `WORLDLLM_TORCH_INDEX`, `WORLDLLM_NO_GPU_BOOTSTRAP`.
+
 ## Open questions / risks
 
 - Tiny model may not encode much; be honest and show random-model baseline.

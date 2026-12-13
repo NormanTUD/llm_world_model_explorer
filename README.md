@@ -2,7 +2,7 @@
 
 A small, self-bootstrapping world-model trainer for `world.txt`.
 
-It uses a decoder-only transformer implemented with **autograd + NumPy** (CPU-only), so it runs on Alpine/musl and other systems without a glibc PyTorch build. On the first run it creates `.venv-worldllm` with **uv**, installs the dependencies, and transparently restarts itself.
+It uses a decoder-only transformer implemented with **autograd + NumPy** and runs on Alpine/musl and other systems without a glibc PyTorch build. If a GPU is available, the same script can automatically switch to an optional **PyTorch CUDA/MPS** backend; otherwise it stays on the NumPy CPU path. On the first run it creates `.venv-worldllm` with **uv**, installs the dependencies, and transparently restarts itself.
 
 ## Quick start
 
@@ -32,7 +32,7 @@ If you omit `--run`, the trainer automatically picks the next free run number: `
 
 ## One-command start script
 
-`./start_test_run` clears the terminal and starts the 8-layer / 16-head / 256-dim run on `ontology_world.txt` with plateau LR. It passes `--run auto` by default, so every invocation creates the next free run; pass `--run <id>` to choose a run explicitly, or `--resume` to continue one.
+`./start_test_run` clears the terminal and starts a tuned 3-layer / 4-head / 128-dim run on `ontology_world_50.txt`, with a ~500 KB curriculum corpus, content-weighted loss, simple-to-complex curriculum, cosine LR and automatic GPU detection. It passes `--run auto` by default, so every invocation creates the next free run; pass `--run <id>` to choose a run explicitly, or `--resume` to continue one.
 
 ```bash
 ./start_test_run
@@ -374,6 +374,34 @@ python3 worldllm.py check --run 001 --checkpoint last --data ontology_world.txt
 
 The percentage is also shown live in the dashboard after each sample interval. For data files without a `.ontology.json` sidecar, the ontology-based tests are skipped; the `can` tests still use facts parsed from the text.
 
+## GPU training
+
+`--device auto` is the default for training. It checks for PyTorch + CUDA/MPS:
+
+- if available, training runs on the GPU and weights are mirrored to the NumPy
+  dictionaries after every step, so sampling, Atlas and checkpoints are unchanged;
+- otherwise it falls back to the NumPy CPU backend.
+
+On a machine with `nvidia-smi`, the bootstrap installs PyTorch once if it is
+missing (large download). Override the wheel index or disable it with:
+
+```bash
+WORLDLLM_TORCH_INDEX=https://download.pytorch.org/whl/cu124 ./start_test_run
+```
+
+```bash
+WORLDLLM_NO_GPU_BOOTSTRAP=1 ./start_test_run
+```
+
+Force CPU-only training:
+
+```bash
+./start_test_run --device cpu
+```
+
+Resuming a GPU run on a CPU-only machine works: checkpoints remain NumPy, but
+the torch optimizer state is reset on resume.
+
 ## Hyperparameters
 
 ### Model
@@ -417,7 +445,7 @@ The MLP hidden size defaults to **4 x dims** (`--mlp-mult 4`). Set it explicitly
 | `--grad-clip` | gradient norm clip | `1.0` |
 | `--seed` | random seed | `1337` |
 | `--dtype` | `float32` or `float64` | `float32` |
-| `--device` | `auto` or `cpu` (backend is CPU-only) | `cpu` |
+| `--device` | `auto`, `cpu`, `cuda` or `mps`; `auto` uses GPU via PyTorch when available | `auto` |
 | `--train-forever` | keep training until early stopping | off |
 | `--early-stop-patience` | stop after N epochs without val improvement | `0` (off) |
 | `--no-continue-prompt` | don't ask to continue when a run finishes | off |
@@ -732,7 +760,7 @@ The trainer validates arguments before doing expensive work. Typical fixes:
 | `Use either --resume or --init-from/--init-run` | `--resume` continues a run; `--init-*` starts a new one |
 | `--warmup ... exceeds the total number of steps` | lower `--warmup`, or increase `--epochs` / `--steps` |
 | `n_embd (...) must be divisible by n_head (...)` | use e.g. `--dims 128 --heads 4` |
-| `CUDA was requested ...` | use `--device cpu` (this backend is CPU-only) |
+| `CUDA was requested ...` | use `--device cpu`, or install a CUDA-enabled PyTorch build |
 | `Training data not found` | create `world.txt` or pass `--data PATH` |
 | `Out of memory` | lower `--batch-size`, `--block-size`, `--dims` or `--layers`; use `--grad-accum` |
 | plot unavailable | use `--no-plot`, or reinstall with `plotext==5.3.2` (bootstrap does this) |
@@ -766,7 +794,7 @@ WORLDLLM_PYTHON=/usr/bin/python3
 
 ## Notes
 
-- Backend: **autograd + NumPy**, CPU-only. This is deliberate for this Alpine/musl environment, where PyTorch is not reliable.
+- Backend: **autograd + NumPy** by default. If PyTorch and a CUDA/MPS device are available, `--device auto` switches training to the in-file PyTorch GPU backend and mirrors weights back to NumPy for the dashboard, Atlas and checkpoints.
 - Early live examples are expected to be random. Watch the loss and examples improve together.
 - `world.txt` is about 1 MB. The automatic default is roughly half an epoch; use `--epochs` for full passes or `--steps` for an exact budget.
 - `--sample-interval 0` disables live examples if they slow training too much.
