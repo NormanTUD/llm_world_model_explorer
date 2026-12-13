@@ -184,8 +184,11 @@ scientific instrument for the internals of the current model snapshot:
 - **Milestones** — automatic and manual snapshots with stored atlas, weight /
   activation distributions, TwoNN / Vietoris-Rips Betti curves, a big-picture
   timeline, A/B comparison, joint-PCA or raw-dimension milestone geometry with
-  A→B arrows, an English narrative whose words are clickable and open the
-  supporting tools, and a prompt playground that runs against a chosen milestone.
+  A→B arrows, a plain-language comparison report, and a prompt playground that
+  runs against a chosen milestone. The report explains **why the milestone
+  exists**, lists **likely drivers** (LR decay, loss movement, spacing/quality
+  coupling, local-vs-parent reorganization, graph alignment), and gives every
+  claim an **evidence** button for the raw charts and metrics.
 - **Control** — pause/resume training, save a milestone immediately, cap CPU
   affinity and process memory, and inspect current CPU/RSS/GPU availability.
   “Update now” also writes `dashboard_state.json` and a full

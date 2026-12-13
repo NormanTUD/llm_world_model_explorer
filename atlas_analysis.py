@@ -221,91 +221,669 @@ def summarize(atlas: Dict[str, Any], params: Dict[str, np.ndarray]) -> Dict[str,
     }
 
 
-def compare_narratives(
+def _as_float(value: Any) -> Optional[float]:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        result = float(value)
+    except (TypeError, ValueError):
+        return None
+    return result if math.isfinite(result) else None
+
+
+def _duration(seconds: Optional[float]) -> str:
+    value = _as_float(seconds)
+    if value is None:
+        return ""
+    value = max(0, int(round(value)))
+    if value < 60:
+        return f"{value}s"
+    minutes, secs = divmod(value, 60)
+    if minutes < 60:
+        return f"{minutes}m {secs:02d}s"
+    hours, minutes = divmod(minutes, 60)
+    if hours < 24:
+        return f"{hours}h {minutes:02d}m"
+    days, hours = divmod(hours, 24)
+    return f"{days}d {hours:02d}h"
+
+
+def _seconds_between(created_a: Any, created_b: Any) -> Optional[float]:
+    from datetime import datetime
+
+    try:
+        a = datetime.strptime(str(created_a), "%Y-%m-%d %H:%M:%S")
+        b = datetime.strptime(str(created_b), "%Y-%m-%d %H:%M:%S")
+    except (TypeError, ValueError):
+        return None
+    return (b - a).total_seconds()
+
+
+def _flat_meta(item: Dict[str, Any]) -> Dict[str, Any]:
+    meta = item.get("meta") or {}
+    return {**meta, **(meta.get("metrics") or {})}
+
+
+def _best_parent(metrics: Sequence[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    best = None
+    for metric in metrics:
+        score = _as_float(metric.get("parent_accuracy"))
+        if score is None:
+            continue
+        if best is None or score > _as_float(best.get("parent_accuracy")):
+            best = metric
+    return best
+
+
+def _fmt_value(value: Any, kind: str) -> str:
+    number = _as_float(value)
+    if number is None:
+        return "—"
+    if kind == "percent":
+        return f"{number * 100:.0f}%"
+    if kind == "lr":
+        return f"{number:.2e}"
+    if kind == "int":
+        return f"{int(round(number))}"
+    if kind == "rank":
+        return f"{number:.2f}"
+    return f"{number:.3f}"
+
+
+def _delta_entry(
+    label: str,
+    before: Any,
+    after: Any,
+    kind: str,
+    *,
+    lower_is_better: Optional[bool] = None,
+    evidence: Sequence[str] = (),
+) -> Optional[Dict[str, Any]]:
+    before_value = _as_float(before)
+    after_value = _as_float(after)
+    if before_value is None or after_value is None:
+        return None
+    delta = after_value - before_value
+    if kind == "percent":
+        delta_text = f"{delta * 100:+.0f} pp"
+        significant = abs(delta) >= 0.005
+    elif kind == "lr":
+        delta_text = f"{delta:+.2e}"
+        significant = abs(delta) > max(abs(before_value), 1e-12) * 0.05
+    elif kind == "int":
+        delta_text = f"{delta:+.0f}"
+        significant = abs(delta) >= 1
+    elif kind == "rank":
+        delta_text = f"{delta:+.2f}"
+        significant = abs(delta) >= 0.05
+    else:
+        delta_text = f"{delta:+.3f}"
+        significant = abs(delta) >= 0.005
+    tone = "neutral"
+    if lower_is_better is not None and significant:
+        better = (delta < 0) if lower_is_better else (delta > 0)
+        tone = "good" if better else "bad"
+    return {
+        "label": label,
+        "before": _fmt_value(before_value, kind),
+        "after": _fmt_value(after_value, kind),
+        "delta": delta_text,
+        "tone": tone,
+        "kind": kind,
+        "evidence": list(evidence),
+    }
+
+
+def _claim(
+    claim_id: str,
+    title: str,
+    text: str,
+    evidence: Sequence[str],
+    entry: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    payload = {
+        "id": claim_id,
+        "title": title,
+        "text": " ".join(text.split()),
+        "evidence": list(evidence),
+        "tone": (entry or {}).get("tone", "neutral"),
+    }
+    if entry:
+        payload.update({
+            "before": entry.get("before"),
+            "after": entry.get("after"),
+            "delta": entry.get("delta"),
+        })
+    return payload
+
+
+def compare_milestone_report(
     a: Dict[str, Any],
     b: Dict[str, Any],
-) -> List[Dict[str, Any]]:
-    """Return sentence-level English claims with clickable evidence groups."""
+) -> Dict[str, Any]:
+    """Build a readable, evidence-linked comparison of two milestones."""
+    a_meta = a.get("meta") or {}
+    b_meta = b.get("meta") or {}
+    a_flat = _flat_meta(a)
+    b_flat = _flat_meta(b)
+    a_atlas = a.get("atlas") or {}
+    b_atlas = b.get("atlas") or {}
+    a_world = a_atlas.get("world_model") or {}
+    b_world = b_atlas.get("world_model") or {}
+    a_deep = a_atlas.get("deep") or {}
+    b_deep = b_atlas.get("deep") or {}
+
     claims: List[Dict[str, Any]] = []
+    deltas: List[Dict[str, Any]] = []
+    triggers: List[Dict[str, Any]] = []
 
-    def metric(atlas: Dict[str, Any], key: str, default=None):
-        return (atlas.get("meta") or {}).get(key, default)
+    def add_delta(entry: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        if entry:
+            deltas.append(entry)
+        return entry
 
-    a_meta = a.get("meta", {})
-    b_meta = b.get("meta", {})
-    a_metrics = a.get("metrics", [])
-    b_metrics = b.get("metrics", [])
+    a_parent = _best_parent(a_atlas.get("metrics") or [])
+    b_parent = _best_parent(b_atlas.get("metrics") or [])
+    if a_parent and b_parent:
+        entry = add_delta(_delta_entry(
+            "Parent probe",
+            a_parent.get("parent_accuracy"),
+            b_parent.get("parent_accuracy"),
+            "percent",
+            lower_is_better=False,
+            evidence=("metrics", "objects", "world"),
+        ))
+        if entry:
+            a_score = _as_float(a_parent.get("parent_accuracy")) or 0
+            b_score = _as_float(b_parent.get("parent_accuracy")) or 0
+            change = "gain" if b_score >= a_score else "drop"
+            claims.append(_claim(
+                "probe",
+                "Parent probe",
+                f"Parent-probe accuracy was {entry['before']} at its best layer in A "
+                f"and {entry['after']} in B. That is a {abs(b_score - a_score) * 100:.0f}-point "
+                f"{change}; the best layer moved from {a_parent.get('layer')} to {b_parent.get('layer')}.",
+                ("metrics", "objects", "world"),
+                entry,
+            ))
 
-    def best_parent(metrics):
-        best = None
-        for item in metrics:
-            if item.get("parent_accuracy") is None:
-                continue
-            if best is None or item["parent_accuracy"] > best["parent_accuracy"]:
-                best = item
-        return best
-
-    a_best = best_parent(a_metrics)
-    b_best = best_parent(b_metrics)
-    if a_best and b_best:
-        delta = (b_best["parent_accuracy"] or 0) - (a_best["parent_accuracy"] or 0)
-        claims.append({
-            "id": "probe",
-            "text": f"Parent-probe accuracy moved from {a_best['parent_accuracy'] * 100:.0f}% at {a_best['layer']} to {b_best['parent_accuracy'] * 100:.0f}% at {b_best['layer']} ({delta * 100:+.0f} points).",
-            "evidence": ["metrics", "objects", "world"],
-        })
-
-    a_world = a.get("world_model") or {}
-    b_world = b.get("world_model") or {}
     a_prec = (a_world.get("precision_related") or [[]])[-1]
     b_prec = (b_world.get("precision_related") or [[]])[-1]
-    if len(a_prec) > 2 and len(b_prec) > 2 and a_prec[2] is not None and b_prec[2] is not None:
-        claims.append({
-            "id": "graph",
-            "text": f"Internal 3-nearest-neighbour precision against the ontology changed from {a_prec[2] * 100:.0f}% to {b_prec[2] * 100:.0f}%.",
-            "evidence": ["world", "arrows", "objects"],
-        })
+    a_prec_value = a_prec[2] if len(a_prec) > 2 else None
+    b_prec_value = b_prec[2] if len(b_prec) > 2 else None
+    if a_prec_value is not None and b_prec_value is not None:
+        entry = add_delta(_delta_entry(
+            "3-NN precision",
+            a_prec_value,
+            b_prec_value,
+            "percent",
+            lower_is_better=False,
+            evidence=("world", "arrows", "objects"),
+        ))
+        if entry:
+            a_v = _as_float(a_prec_value) or 0
+            b_v = _as_float(b_prec_value) or 0
+            change = "gain" if b_v >= a_v else "drop"
+            claims.append(_claim(
+                "graph",
+                "Ontology neighbourhoods",
+                f"Ontology-aware 3-nearest-neighbour precision moved from {entry['before']} "
+                f"to {entry['after']}, a {abs(b_v - a_v) * 100:.0f}-point {change}. "
+                "This measures whether nearby concepts in the model share the same ontology neighbourhood.",
+                ("world", "arrows", "objects"),
+                entry,
+            ))
 
-    a_deep = a.get("deep") or {}
-    b_deep = b.get("deep") or {}
-    if a_deep.get("graph_procrustes") and b_deep.get("graph_procrustes"):
-        a_val = a_deep["graph_procrustes"][-1] or 0
-        b_val = b_deep["graph_procrustes"][-1] or 0
-        claims.append({
-            "id": "topology_alignment",
-            "text": f"Graph-spectrum Procrustes alignment at the final stream changed from {a_val:.3f} to {b_val:.3f}; a value closer to one means the ontology is recoverable as graph geometry.",
-            "evidence": ["world", "topology", "arrows"],
-        })
+    a_proc = (a_deep.get("graph_procrustes") or [None])[-1]
+    b_proc = (b_deep.get("graph_procrustes") or [None])[-1]
+    if a_proc is not None and b_proc is not None:
+        entry = add_delta(_delta_entry(
+            "Graph Procrustes",
+            a_proc,
+            b_proc,
+            "number",
+            lower_is_better=False,
+            evidence=("world", "topology", "arrows"),
+        ))
+        if entry:
+            a_v = _as_float(a_proc) or 0
+            b_v = _as_float(b_proc) or 0
+            direction = "weakened" if b_v < a_v else "strengthened"
+            claims.append(_claim(
+                "topology_alignment",
+                "Graph geometry",
+                f"Graph-spectrum Procrustes alignment at the final layer {direction} "
+                f"from {entry['before']} to {entry['after']}. Values closer to one mean "
+                "the ontology is easier to recover as graph geometry.",
+                ("world", "topology", "arrows"),
+                entry,
+            ))
 
-    a_metrics = a.get("_milestone_meta") or {}
-    b_metrics = b.get("_milestone_meta") or {}
-    if a_metrics.get("semantic_accuracy") is not None and b_metrics.get("semantic_accuracy") is not None:
-        claims.append({
-            "id": "semantic",
-            "text": f"Semantic accuracy went from {a_metrics['semantic_accuracy'] * 100:.0f}% to {b_metrics['semantic_accuracy'] * 100:.0f}%.",
-            "evidence": ["semantic", "examples", "milestones"],
-        })
-    if a_metrics.get("space_rate") is not None and b_metrics.get("space_rate") is not None:
-        claims.append({
-            "id": "spacing",
-            "text": f"Word-separation score went from {a_metrics['space_rate'] * 100:.0f}% to {b_metrics['space_rate'] * 100:.0f}%.",
-            "evidence": ["examples", "milestones", "stats"],
-        })
+    a_sem = a_flat.get("semantic_accuracy")
+    b_sem = b_flat.get("semantic_accuracy")
+    if a_sem is not None and b_sem is not None:
+        entry = add_delta(_delta_entry(
+            "Semantic accuracy",
+            a_sem,
+            b_sem,
+            "percent",
+            lower_is_better=False,
+            evidence=("semantic", "examples", "milestones"),
+        ))
+        if entry:
+            a_v = _as_float(a_sem) or 0
+            b_v = _as_float(b_sem) or 0
+            change = "gain" if b_v >= a_v else "drop"
+            claims.append(_claim(
+                "semantic",
+                "Semantic accuracy",
+                f"Semantic accuracy moved from {entry['before']} to {entry['after']}, "
+                f"a {abs(b_v - a_v) * 100:.0f}-point {change}.",
+                ("semantic", "examples", "milestones"),
+                entry,
+            ))
 
-    a_tda = ((a.get("_stats") or {}).get("topology") or {}).get("layers") or []
-    b_tda = ((b.get("_stats") or {}).get("topology") or {}).get("layers") or []
+    a_space = a_flat.get("space_rate")
+    b_space = b_flat.get("space_rate")
+    if a_space is not None and b_space is not None:
+        entry = add_delta(_delta_entry(
+            "Word separation",
+            a_space,
+            b_space,
+            "percent",
+            lower_is_better=False,
+            evidence=("examples", "milestones", "stats"),
+        ))
+        if entry:
+            a_v = _as_float(a_space) or 0
+            b_v = _as_float(b_space) or 0
+            change = "gain" if b_v >= a_v else "drop"
+            claims.append(_claim(
+                "spacing",
+                "Word separation",
+                f"Word separation moved from {entry['before']} to {entry['after']}, "
+                f"a {abs(b_v - a_v) * 100:.0f}-point {change}. The score is the share of "
+                "generated samples that keep at least one space between words.",
+                ("examples", "milestones", "stats"),
+                entry,
+            ))
+
+    a_val = a_flat.get("val_loss")
+    b_val = b_flat.get("val_loss")
+    if a_val is not None and b_val is not None:
+        entry = add_delta(_delta_entry(
+            "Validation loss",
+            a_val,
+            b_val,
+            "number",
+            lower_is_better=True,
+            evidence=("metrics", "milestones", "stats"),
+        ))
+        if entry:
+            a_v = _as_float(a_val) or 0
+            b_v = _as_float(b_val) or 0
+            direction = "fell" if b_v < a_v else "rose"
+            claims.append(_claim(
+                "val_loss",
+                "Validation loss",
+                f"Validation loss {direction} from {entry['before']} to {entry['after']}, "
+                f"a change of {abs(b_v - a_v):.3f}. Lower validation loss means the model "
+                "predicts held-out text better.",
+                ("metrics", "milestones", "stats"),
+                entry,
+            ))
+
+    a_train = a_flat.get("train_loss")
+    b_train = b_flat.get("train_loss")
+    if a_train is not None and b_train is not None:
+        entry = add_delta(_delta_entry(
+            "Training loss",
+            a_train,
+            b_train,
+            "number",
+            lower_is_better=True,
+            evidence=("metrics", "milestones", "stats"),
+        ))
+        if entry:
+            a_v = _as_float(a_train) or 0
+            b_v = _as_float(b_train) or 0
+            direction = "fell" if b_v < a_v else "rose"
+            claims.append(_claim(
+                "train_loss",
+                "Training loss",
+                f"Training loss {direction} from {entry['before']} to {entry['after']}, "
+                f"a change of {abs(b_v - a_v):.3f}.",
+                ("metrics", "milestones", "stats"),
+                entry,
+            ))
+
+    a_lr = a_flat.get("lr")
+    b_lr = b_flat.get("lr")
+    if a_lr is not None and b_lr is not None:
+        entry = add_delta(_delta_entry(
+            "Learning rate",
+            a_lr,
+            b_lr,
+            "lr",
+            evidence=("metrics", "milestones", "stats"),
+        ))
+        if entry:
+            a_v = _as_float(a_lr) or 0
+            b_v = _as_float(b_lr) or 0
+            if a_v > 0:
+                ratio = (b_v - a_v) / a_v * 100
+                direction = "lower" if b_v < a_v else "higher"
+                claims.append(_claim(
+                    "lr",
+                    "Learning rate",
+                    f"The learning rate moved from {entry['before']} to {entry['after']}, "
+                    f"about {abs(ratio):.0f}% {direction}.",
+                    ("metrics", "milestones", "stats"),
+                    entry,
+                ))
+
+    a_tda = ((a.get("stats") or {}).get("topology") or {}).get("layers") or []
+    b_tda = ((b.get("stats") or {}).get("topology") or {}).get("layers") or []
     if a_tda and b_tda:
-        a_b1 = max((layer.get("max_betti1", 0) for layer in a_tda), default=0)
-        b_b1 = max((layer.get("max_betti1", 0) for layer in b_tda), default=0)
-        claims.append({
-            "id": "betti",
-            "text": f"The maximum first Betti number of the concept manifold changed from {a_b1} to {b_b1}; loops are internal clusters that close up under the Rips filtration.",
-            "evidence": ["topology", "world", "stats"],
-        })
+        a_b1 = max((int(layer.get("max_betti1", 0)) for layer in a_tda), default=0)
+        b_b1 = max((int(layer.get("max_betti1", 0)) for layer in b_tda), default=0)
+        entry = add_delta(_delta_entry(
+            "Max beta1",
+            a_b1,
+            b_b1,
+            "int",
+            evidence=("topology", "world", "stats"),
+        ))
+        if entry:
+            direction = "fell" if b_b1 < a_b1 else "rose"
+            if b_b1 < a_b1:
+                meaning = ("Fewer loops mean the concept manifold closes into fewer internal "
+                           "clusters under the Rips filtration.")
+            elif b_b1 > a_b1:
+                meaning = ("More loops can mean new separated clusters, but can also be a "
+                           "sign of noisier geometry.")
+            else:
+                meaning = "The loop count stayed the same."
+            claims.append(_claim(
+                "betti",
+                "Concept-manifold loops",
+                f"The largest first Betti number {direction} from {a_b1} to {b_b1}. {meaning}",
+                ("topology", "world", "stats"),
+                entry,
+            ))
+
+    a_rank = a_flat.get("effective_rank")
+    if a_rank is None:
+        a_rank = (a_world.get("effective_rank") or [None])[-1]
+    b_rank = b_flat.get("effective_rank")
+    if b_rank is None:
+        b_rank = (b_world.get("effective_rank") or [None])[-1]
+    if a_rank is not None and b_rank is not None:
+        entry = add_delta(_delta_entry(
+            "Effective rank",
+            a_rank,
+            b_rank,
+            "rank",
+            evidence=("world", "stats", "metrics"),
+        ))
+        if entry:
+            a_v = _as_float(a_rank) or 0
+            b_v = _as_float(b_rank) or 0
+            direction = "rose" if b_v > a_v else "fell"
+            claims.append(_claim(
+                "rank",
+                "Effective rank",
+                f"Effective rank {direction} from {entry['before']} to {entry['after']}. "
+                "A larger value means the representation uses more independent directions.",
+                ("world", "stats", "metrics"),
+                entry,
+            ))
+
+    a_correct = a_flat.get("correct_count")
+    b_correct = b_flat.get("correct_count")
+    a_total = a_flat.get("sample_count")
+    b_total = b_flat.get("sample_count")
+    if a_correct is not None and b_correct is not None:
+        entry = add_delta(_delta_entry(
+            "Correct samples",
+            a_correct,
+            b_correct,
+            "int",
+            lower_is_better=False,
+            evidence=("examples", "milestones", "stats"),
+        ))
+        if entry:
+            a_text = f"{int(a_correct)}/" + (f"{int(a_total)}" if a_total else "?")
+            b_text = f"{int(b_correct)}/" + (f"{int(b_total)}" if b_total else "?")
+            claims.append(_claim(
+                "samples",
+                "Correct live samples",
+                f"Correct live samples moved from {a_text} to {b_text}.",
+                ("examples", "milestones", "stats"),
+                entry,
+            ))
+
     if not claims:
         claims.append({
             "id": "empty",
+            "title": "Not enough data",
             "text": "Not enough comparable analysis data is stored for these two milestones yet.",
             "evidence": ["milestones"],
+            "tone": "neutral",
         })
-    return claims
+
+    # Why the later milestone exists.
+    b_kind = str(b_meta.get("kind") or "").lower()
+    b_label = b_meta.get("label") or b_meta.get("key") or b_meta.get("name")
+    if b_kind == "auto":
+        triggers.append({
+            "kind": "trigger",
+            "title": "Automatic milestone",
+            "text": f"This snapshot was saved automatically because its condition was met: {b_label}.",
+            "evidence": ["milestones", "stats"],
+            "confidence": "high",
+        })
+    elif b_kind == "manual":
+        triggers.append({
+            "kind": "trigger",
+            "title": "Manual snapshot",
+            "text": f"This snapshot was saved manually as “{b_label}”, so it marks a chosen point rather than a threshold crossing.",
+            "evidence": ["milestones"],
+            "confidence": "high",
+        })
+    else:
+        triggers.append({
+            "kind": "trigger",
+            "title": "Stored snapshot",
+            "text": f"The later snapshot is labelled “{b_label}”.",
+            "evidence": ["milestones"],
+            "confidence": "medium",
+        })
+
+    b_keys = b_flat.get("keys")
+    b_labels = b_flat.get("labels")
+    if isinstance(b_keys, list) and len(b_keys) > 1:
+        label_text = ", ".join(str(item) for item in (b_labels or b_keys))
+        triggers.append({
+            "kind": "trigger",
+            "title": "Several conditions met",
+            "text": f"More than one milestone condition fired at this step: {label_text}.",
+            "evidence": ["milestones", "stats"],
+            "confidence": "high",
+        })
+
+    a_step = _as_float(a_meta.get("step"))
+    b_step = _as_float(b_meta.get("step"))
+    a_created = a_meta.get("created")
+    b_created = b_meta.get("created")
+    gap_seconds = _seconds_between(a_created, b_created)
+    if a_step is not None and b_step is not None and b_step > a_step:
+        gap_text = f"Training advanced {int(b_step - a_step)} steps between the snapshots"
+        if gap_seconds is not None and gap_seconds > 0:
+            gap_text += f" in about {_duration(gap_seconds)}"
+        triggers.append({
+            "kind": "context",
+            "title": "Time between snapshots",
+            "text": gap_text + ". A longer gap means accumulated optimisation is a more likely cause than a single event.",
+            "evidence": ["milestones", "metrics"],
+            "confidence": "medium",
+        })
+
+    if a_lr is not None and b_lr is not None:
+        a_lr_value = _as_float(a_lr) or 0
+        b_lr_value = _as_float(b_lr) or 0
+        if a_lr_value > 0:
+            change = (b_lr_value - a_lr_value) / a_lr_value
+            if change <= -0.15:
+                triggers.append({
+                    "kind": "driver",
+                    "title": "Learning-rate decay",
+                    "text": f"The learning rate fell from {_fmt_value(a_lr_value, 'lr')} to {_fmt_value(b_lr_value, 'lr')} "
+                            f"({abs(change) * 100:.0f}% lower). Smaller updates can make later changes calmer and more local, "
+                            "especially during the decay phase of a one-cycle schedule.",
+                    "evidence": ["metrics", "milestones", "stats"],
+                    "confidence": "medium",
+                })
+            elif change >= 0.15:
+                triggers.append({
+                    "kind": "driver",
+                    "title": "Learning-rate increase",
+                    "text": f"The learning rate rose from {_fmt_value(a_lr_value, 'lr')} to {_fmt_value(b_lr_value, 'lr')} "
+                            f"({abs(change) * 100:.0f}% higher). Larger updates can increase exploration and may explain "
+                            "a sudden reorganisation.",
+                    "evidence": ["metrics", "milestones", "stats"],
+                    "confidence": "medium",
+                })
+
+    if a_val is not None and b_val is not None:
+        a_val_value = _as_float(a_val) or 0
+        b_val_value = _as_float(b_val) or 0
+        if b_val_value < a_val_value - 0.02:
+            triggers.append({
+                "kind": "driver",
+                "title": "Validation loss improved",
+                "text": f"Validation loss fell by {abs(b_val_value - a_val_value):.3f}. Additional optimisation is a plausible driver "
+                        "of the later snapshot, rather than a change in the ontology itself.",
+                "evidence": ["metrics", "milestones", "stats"],
+                "confidence": "medium",
+            })
+        elif b_val_value > a_val_value + 0.02:
+            triggers.append({
+                "kind": "warning",
+                "title": "Validation loss got worse",
+                "text": f"Validation loss rose by {abs(b_val_value - a_val_value):.3f}. The later snapshot may capture a noisier phase "
+                        "or the start of overfitting.",
+                "evidence": ["metrics", "milestones", "stats"],
+                "confidence": "medium",
+            })
+
+    if a_parent and b_parent and a_prec_value is not None and b_prec_value is not None:
+        a_parent_value = _as_float(a_parent.get("parent_accuracy")) or 0
+        b_parent_value = _as_float(b_parent.get("parent_accuracy")) or 0
+        a_prec_value_f = _as_float(a_prec_value) or 0
+        b_prec_value_f = _as_float(b_prec_value) or 0
+        if b_parent_value < a_parent_value and b_prec_value_f > a_prec_value_f:
+            triggers.append({
+                "kind": "pattern",
+                "title": "Local structure improved while the parent axis weakened",
+                "text": "Parent-probe accuracy fell while 3-NN precision rose. That pattern suggests the representation reorganised "
+                        "toward local ontology neighbourhoods even though a single linear parent direction became weaker.",
+                "evidence": ["world", "objects", "arrows"],
+                "confidence": "medium",
+            })
+        elif b_parent_value > a_parent_value and b_prec_value_f < a_prec_value_f:
+            triggers.append({
+                "kind": "pattern",
+                "title": "Parent axis improved while local neighbours got worse",
+                "text": "Parent-probe accuracy rose while 3-NN precision fell. The model may have strengthened a global parent direction "
+                        "at the cost of fine-grained ontology neighbourhoods.",
+                "evidence": ["world", "objects", "arrows"],
+                "confidence": "medium",
+            })
+
+    if a_sem is not None and b_sem is not None and a_space is not None and b_space is not None:
+        a_sem_value = _as_float(a_sem) or 0
+        b_sem_value = _as_float(b_sem) or 0
+        a_space_value = _as_float(a_space) or 0
+        b_space_value = _as_float(b_space) or 0
+        if b_sem_value > a_sem_value and b_space_value > a_space_value:
+            triggers.append({
+                "kind": "pattern",
+                "title": "Quality and spacing moved together",
+                "text": "Semantic accuracy and word separation improved together. The quality gain may therefore come partly from "
+                        "cleaner token boundaries, not only from new ontology knowledge.",
+                "evidence": ["semantic", "examples", "milestones"],
+                "confidence": "medium",
+            })
+
+    if a_tda and b_tda and a_prec_value is not None and b_prec_value is not None:
+        a_b1_value = max((int(layer.get("max_betti1", 0)) for layer in a_tda), default=0)
+        b_b1_value = max((int(layer.get("max_betti1", 0)) for layer in b_tda), default=0)
+        a_prec_value_f = _as_float(a_prec_value) or 0
+        b_prec_value_f = _as_float(b_prec_value) or 0
+        if b_b1_value < a_b1_value and b_prec_value_f > a_prec_value_f:
+            triggers.append({
+                "kind": "pattern",
+                "title": "Manifold simplified as neighbours tightened",
+                "text": "The loop count fell while local precision rose. Fewer loops can reflect tighter, better separated clusters.",
+                "evidence": ["topology", "world", "arrows"],
+                "confidence": "medium",
+            })
+
+    if a_proc is not None and b_proc is not None:
+        a_proc_value = _as_float(a_proc) or 0
+        b_proc_value = _as_float(b_proc) or 0
+        if b_proc_value < a_proc_value - 0.005:
+            triggers.append({
+                "kind": "warning",
+                "title": "Graph alignment weakened",
+                "text": "Graph-spectrum alignment fell. The ontology may be less recoverable as a single graph geometry in the later snapshot.",
+                "evidence": ["world", "topology", "arrows"],
+                "confidence": "medium",
+            })
+        elif b_proc_value > a_proc_value + 0.005:
+            triggers.append({
+                "kind": "driver",
+                "title": "Graph alignment improved",
+                "text": "Graph-spectrum alignment rose, so the later concept geometry is easier to match to the ontology graph.",
+                "evidence": ["world", "topology", "arrows"],
+                "confidence": "medium",
+            })
+
+    triggers.append({
+        "kind": "caveat",
+        "title": "What these snapshots do not record",
+        "text": "The milestones do not store the exact data order, curriculum stage or hyperparameter edits between them. "
+                "If you changed any of those, treat the metric pattern as a hint rather than proof.",
+        "evidence": ["milestones", "stats"],
+        "confidence": "info",
+    })
+
+    overview = {
+        "a": {
+            "step": _as_float(a_meta.get("step")),
+            "label": a_meta.get("label") or a_meta.get("name"),
+            "kind": a_meta.get("kind"),
+            "created": a_meta.get("created"),
+        },
+        "b": {
+            "step": _as_float(b_meta.get("step")),
+            "label": b_meta.get("label") or b_meta.get("name"),
+            "kind": b_meta.get("kind"),
+            "created": b_meta.get("created"),
+        },
+        "step_delta": (int(b_step - a_step) if a_step is not None and b_step is not None else None),
+        "time_delta": gap_seconds,
+        "time_text": _duration(gap_seconds) if gap_seconds is not None and gap_seconds > 0 else "",
+    }
+    return {
+        "overview": overview,
+        "deltas": deltas,
+        "claims": claims,
+        "triggers": triggers,
+    }
+
+
+def compare_narratives(a: Dict[str, Any], b: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Backward-compatible sentence list for older callers."""
+    return compare_milestone_report(a, b)["claims"]

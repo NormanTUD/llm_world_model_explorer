@@ -354,6 +354,21 @@ drove each change, not just the feature.
 - Other schedules (`cosine`, `linear`, `constant`, `step`, `plateau`) remain
   available and use the fixed `--warmup` argument.
 
+## Stage 12 — readable milestone comparison
+
+- Replaced the word-by-word clickable narrative (which produced uneven visual
+  spacing) with normal prose cards and an explicit **evidence** button.
+- Added a comparison-window overview: A/B step, label, kind and elapsed time.
+- Added a **why this milestone exists** section: automatic threshold, manual
+  snapshot, multiple simultaneous conditions, and time between snapshots.
+- Added **likely drivers** heuristics: LR decay/increase, validation-loss
+  movement, parent-axis vs local-neighbour reorganisation, quality↔spacing
+  coupling, manifold simplification, and graph-alignment changes.
+- Added a caveat that milestones do not store data order, curriculum stage or
+  hyperparameter edits, so the report never overclaims causality.
+- The metric table now renders the report's formatted deltas (percentages,
+  points, LR, loss, β1, effective rank) with green/rose tone badges.
+
 ## Open questions / risks
 
 - Tiny model may not encode much; be honest and show random-model baseline.

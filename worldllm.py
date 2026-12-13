@@ -5274,12 +5274,7 @@ def milestone_compare(
         )
     a_atlas = a["atlas"]
     b_atlas = b["atlas"]
-    a_flat_meta = {**a["meta"], **(a["meta"].get("metrics") or {})}
-    b_flat_meta = {**b["meta"], **(b["meta"].get("metrics") or {})}
-    narrative = atlas_analysis.compare_narratives(
-        {**a_atlas, "_milestone_meta": a_flat_meta, "_stats": a["stats"]},
-        {**b_atlas, "_milestone_meta": b_flat_meta, "_stats": b["stats"]},
-    )
+    report = atlas_analysis.compare_milestone_report(a, b)
     def summary(item):
         atlas = item["atlas"]
         meta = item["meta"]
@@ -5298,7 +5293,10 @@ def milestone_compare(
     return {
         "a": summary(a),
         "b": summary(b),
-        "narrative": narrative,
+        "narrative": report["claims"],
+        "triggers": report["triggers"],
+        "overview": report["overview"],
+        "deltas": report["deltas"],
         "geometry": _joint_milestone_geometry(a, b),
     }
 
@@ -10205,11 +10203,35 @@ EXTRA_CSS = r"""
 .milestone-chip:hover { border-color:rgba(56,189,248,.38); background:rgba(56,189,248,.06); transform:translateY(-1px); }
 .ms-name { font-size:11.5px; font-weight:700; color:#f8fafc; }
 .ms-meta { margin-top:3px; font-family:var(--mono); font-size:8.5px; color:var(--dim); line-height:1.5; }
-.milestone-narrative { margin:14px 0; padding:14px 16px; border:1px solid var(--line); border-radius:14px; background:linear-gradient(180deg,rgba(15,23,42,.75),rgba(8,14,26,.6)); }
-.narr-sentence { margin:0 0 10px; line-height:1.95; color:#cbd5e1; font-size:13px; }
-.narr-sentence:last-child { margin-bottom:0; }
-.narr-word { cursor:pointer; border-radius:4px; padding:1px 2px; transition:background .15s ease,color .15s ease; }
-.narr-word:hover { background:rgba(56,189,248,.18); color:#f8fafc; }
+.milestone-narrative { margin:14px 0; padding:16px; border:1px solid var(--line); border-radius:14px; background:linear-gradient(180deg,rgba(15,23,42,.75),rgba(8,14,26,.6)); }
+.narr-overview { padding:14px 16px; margin-bottom:14px; border:1px solid rgba(56,189,248,.22); border-radius:12px; background:rgba(14,165,233,.07); }
+.narr-kicker { font-family:var(--mono); font-size:9px; letter-spacing:.14em; text-transform:uppercase; color:#7dd3fc; }
+.narr-overview-title { margin-top:5px; font-size:15px; font-weight:750; color:#f8fafc; }
+.narr-overview-sub { margin-top:4px; font-size:12px; line-height:1.55; color:#94a3b8; }
+.narr-section-title { margin:18px 0 9px; font-family:var(--mono); font-size:9px; letter-spacing:.14em; text-transform:uppercase; color:#94a3b8; }
+.narr-trigger-list, .narr-claim-list { display:grid; gap:9px; }
+.narr-trigger, .narr-card { border:1px solid rgba(148,163,184,.16); border-radius:11px; padding:12px 13px; background:rgba(2,6,23,.42); }
+.narr-trigger.trigger { border-color:rgba(74,222,128,.28); background:rgba(34,197,94,.055); }
+.narr-trigger.driver { border-color:rgba(56,189,248,.25); background:rgba(14,165,233,.05); }
+.narr-trigger.pattern { border-color:rgba(167,139,250,.26); background:rgba(139,92,246,.05); }
+.narr-trigger.warning { border-color:rgba(251,113,133,.25); background:rgba(244,63,94,.045); }
+.narr-trigger.caveat { border-color:rgba(148,163,184,.13); opacity:.88; }
+.narr-head { display:flex; align-items:baseline; justify-content:space-between; gap:12px; flex-wrap:wrap; }
+.narr-title { font-size:12.5px; font-weight:700; color:#e2e8f0; }
+.narr-tag { font-family:var(--mono); font-size:8px; letter-spacing:.1em; text-transform:uppercase; padding:2px 6px; border-radius:999px; border:1px solid rgba(148,163,184,.25); color:#94a3b8; }
+.narr-trigger.trigger .narr-tag { color:#86efac; border-color:rgba(74,222,128,.35); }
+.narr-trigger.driver .narr-tag { color:#7dd3fc; border-color:rgba(56,189,248,.35); }
+.narr-trigger.pattern .narr-tag { color:#c4b5fd; border-color:rgba(167,139,250,.35); }
+.narr-trigger.warning .narr-tag { color:#fda4af; border-color:rgba(251,113,133,.35); }
+.narr-values { display:inline-flex; align-items:center; gap:6px; margin-left:auto; font-family:var(--mono); font-size:10px; color:#cbd5e1; white-space:nowrap; }
+.narr-values b { color:#f8fafc; font-weight:650; }
+.narr-delta { font-family:var(--mono); font-size:9px; font-weight:700; padding:2px 6px; border-radius:6px; background:rgba(148,163,184,.13); color:#94a3b8; }
+.narr-delta.good { color:#4ade80; background:rgba(34,197,94,.12); }
+.narr-delta.bad { color:#fb7185; background:rgba(244,63,94,.12); }
+.narr-delta.neutral { color:#93c5fd; background:rgba(59,130,246,.12); }
+.narr-text { margin:7px 0 0; font-size:12.5px; line-height:1.65; color:#cbd5e1; }
+.narr-evidence { margin-top:9px; font-size:9.5px; padding:3px 8px; }
+.narr-empty { color:#94a3b8; font-size:12px; }
 .milestone-drawer { position:fixed; right:18px; bottom:18px; z-index:9999; width:min(430px,calc(100vw - 36px)); max-height:62vh; overflow:auto; padding:16px; border:1px solid #334155; border-radius:16px; background:#0b1220; box-shadow:0 24px 70px rgba(0,0,0,.6); display:none; }
 .milestone-drawer.open { display:block; }
 .milestone-drawer .lbl { margin-bottom:8px; font-family:var(--mono); font-size:9px; letter-spacing:.14em; text-transform:uppercase; color:#94a3b8; }
@@ -10517,8 +10539,8 @@ function showMilestoneEvidence(claim) {
   const text = document.getElementById('milestone-evidence-text');
   const tools = document.getElementById('milestone-evidence-tools');
   if (!drawer || !text || !tools) return;
-  text.innerHTML = '<b>claim</b><br>' + escMilestone(claim.text) +
-    '<br><br><b>why this claim exists</b><br>The claim was computed from the stored milestone analyses. Open the supporting tools to inspect the raw arrays, metrics and charts.';
+  text.innerHTML = '<b>' + escMilestone(claim.title || 'comparison item') + '</b><br>' + escMilestone(claim.text) +
+    '<br><br><b>why this item exists</b><br>It was inferred from the stored milestone analyses and the metric change from A to B. Open the supporting tools to inspect the raw arrays, metrics and charts.';
   const evidence = claim.evidence || [];
   tools.innerHTML = evidence.map(name => {
     const labels = {
@@ -10533,18 +10555,55 @@ function showMilestoneEvidence(claim) {
     btn.addEventListener('click', () => openAtlasTool(btn.dataset.atlasTool));
   });
 }
-function renderMilestoneNarrative(claims) {
+function renderMilestoneNarrative(report) {
   const el = document.getElementById('milestone-narrative');
   if (!el) return;
-  el.innerHTML = claims.map((claim, i) => {
-    const words = String(claim.text).split(/(\s+)/).map(part => {
-      if (!part.trim()) return part;
-      return '<span class="narr-word" data-claim="' + i + '">' + escMilestone(part) + '</span>';
-    }).join('');
-    return '<p class="narr-sentence">' + words + '</p>';
-  }).join('');
-  el.querySelectorAll('.narr-word').forEach(span => {
-    span.addEventListener('click', () => showMilestoneEvidence(claims[Number(span.dataset.claim)]));
+  const claims = Array.isArray(report) ? report : (report.narrative || report.claims || []);
+  const triggers = Array.isArray(report) ? [] : (report.triggers || []);
+  const overview = Array.isArray(report) ? null : (report.overview || null);
+  let html = '';
+  if (overview && overview.a && overview.b) {
+    const delta = overview.step_delta == null ? '' :
+      (overview.step_delta >= 0 ? '+' : '') + overview.step_delta + ' steps';
+    html += '<div class="narr-overview">' +
+      '<div class="narr-kicker">comparison window</div>' +
+      '<div class="narr-overview-title">Step ' + escMilestone(overview.a.step) + ' → ' + escMilestone(overview.b.step) +
+      (delta ? ' <span class="narr-delta neutral">' + escMilestone(delta) + '</span>' : '') + '</div>' +
+      '<div class="narr-overview-sub"><b>A</b> ' + escMilestone(overview.a.label || 'earlier') +
+      ' · <b>B</b> ' + escMilestone(overview.b.label || 'later') +
+      (overview.time_text ? ' · about ' + escMilestone(overview.time_text) + ' apart' : '') + '</div>' +
+      '</div>';
+  }
+  if (triggers.length) {
+    html += '<div class="narr-section-title">why this milestone exists · likely drivers</div><div class="narr-trigger-list">' +
+      triggers.map((item, i) =>
+        '<article class="narr-trigger ' + escMilestone(item.kind || 'context') + '">' +
+          '<div class="narr-head"><span class="narr-title">' + escMilestone(item.title || 'context') + '</span>' +
+          '<span class="narr-tag">' + escMilestone(item.kind || item.confidence || 'context') + '</span></div>' +
+          '<p class="narr-text">' + escMilestone(item.text || '') + '</p>' +
+          '<button class="ghost small narr-evidence" data-trigger="' + i + '">evidence</button>' +
+        '</article>'
+      ).join('') + '</div>';
+  }
+  html += '<div class="narr-section-title">what changed</div><div class="narr-claim-list">' +
+    claims.map((claim, i) => {
+      const before = claim.before != null && claim.after != null ?
+        '<span class="narr-values"><b>' + escMilestone(claim.before) + '</b> → <b>' + escMilestone(claim.after) + '</b>' +
+        (claim.delta ? '<span class="narr-delta ' + escMilestone(claim.tone || 'neutral') + '">' + escMilestone(claim.delta) + '</span>' : '') +
+        '</span>' : '';
+      return '<article class="narr-card">' +
+        '<div class="narr-head"><span class="narr-title">' + escMilestone(claim.title || 'metric') + '</span>' + before + '</div>' +
+        '<p class="narr-text">' + escMilestone(claim.text || '') + '</p>' +
+        '<button class="ghost small narr-evidence" data-claim="' + i + '">evidence</button>' +
+        '</article>';
+    }).join('') + '</div>';
+  if (!html) html = '<div class="narr-empty">No comparison data is available yet.</div>';
+  el.innerHTML = html;
+  el.querySelectorAll('[data-claim]').forEach(btn => {
+    btn.addEventListener('click', () => showMilestoneEvidence(claims[Number(btn.dataset.claim)]));
+  });
+  el.querySelectorAll('[data-trigger]').forEach(btn => {
+    btn.addEventListener('click', () => showMilestoneEvidence(triggers[Number(btn.dataset.trigger)]));
   });
 }
 function openAtlasTool(name) {
@@ -10557,23 +10616,16 @@ function openAtlasTool(name) {
 }
 function milestoneMetricRows() {
   if (!milestoneComparison) return '';
-  const a = milestoneComparison.a, b = milestoneComparison.b;
-  const aBest = (a.metrics || []).reduce((best, item) => item.parent_accuracy != null && (!best || item.parent_accuracy > best.parent_accuracy) ? item : best, null);
-  const bBest = (b.metrics || []).reduce((best, item) => item.parent_accuracy != null && (!best || item.parent_accuracy > best.parent_accuracy) ? item : best, null);
-  const aTop = ((a.topology || {}).layers || []).reduce((best, layer) => Math.max(best, layer.max_betti1 || 0), 0);
-  const bTop = ((b.topology || {}).layers || []).reduce((best, layer) => Math.max(best, layer.max_betti1 || 0), 0);
-  const rows = [
-    ['step', a.meta.step, b.meta.step, b.meta.step - a.meta.step],
-    ['semantic accuracy', fmtMilestone((a.meta.metrics || {}).semantic_accuracy, 3), fmtMilestone((b.meta.metrics || {}).semantic_accuracy, 3), fmtMilestone(((b.meta.metrics || {}).semantic_accuracy || 0) - ((a.meta.metrics || {}).semantic_accuracy || 0), 3)],
-    ['word spacing', fmtMilestone((a.meta.metrics || {}).space_rate, 3), fmtMilestone((b.meta.metrics || {}).space_rate, 3), fmtMilestone(((b.meta.metrics || {}).space_rate || 0) - ((a.meta.metrics || {}).space_rate || 0), 3)],
-    ['val loss', fmtMilestone((a.meta.metrics || {}).val_loss, 3), fmtMilestone((b.meta.metrics || {}).val_loss, 3), fmtMilestone(((b.meta.metrics || {}).val_loss || 0) - ((a.meta.metrics || {}).val_loss || 0), 3)],
-    ['best parent probe', aBest ? (aBest.parent_accuracy * 100).toFixed(0) + '% @ ' + aBest.layer : '–', bBest ? (bBest.parent_accuracy * 100).toFixed(0) + '% @ ' + bBest.layer : '–', ''],
-    ['max β1', aTop, bTop, bTop - aTop],
-    ['graph Procrustes', fmtMilestone(((a.deep || {}).graph_procrustes || []).slice(-1)[0], 3), fmtMilestone(((b.deep || {}).graph_procrustes || []).slice(-1)[0], 3), ''],
-    ['effective rank', fmtMilestone(((a.world_model || {}).effective_rank || []).slice(-1)[0], 2), fmtMilestone(((b.world_model || {}).effective_rank || []).slice(-1)[0], 2), '']
-  ];
+  const rows = milestoneComparison.deltas || [];
+  if (!rows.length) return '';
   return '<div style="overflow:auto"><table class="atlas-table"><thead><tr><th>metric</th><th>A</th><th>B</th><th>delta</th></tr></thead><tbody>' +
-    rows.map(row => '<tr><td>' + escMilestone(row[0]) + '</td><td class="num">' + escMilestone(row[1]) + '</td><td class="num">' + escMilestone(row[2]) + '</td><td class="num">' + escMilestone(row[3]) + '</td></tr>').join('') +
+    rows.map(row =>
+      '<tr><td>' + escMilestone(row.label || 'metric') + '</td>' +
+      '<td class="num">' + escMilestone(row.before) + '</td>' +
+      '<td class="num">' + escMilestone(row.after) + '</td>' +
+      '<td class="num"><span class="narr-delta ' + escMilestone(row.tone || 'neutral') + '">' +
+      escMilestone(row.delta) + '</span></td></tr>'
+    ).join('') +
     '</tbody></table></div>';
 }
 let milestoneGeoState = { mode: 'pca2d', layer: 0, x: 0, y: 1, z: 2 };
@@ -10741,7 +10793,7 @@ async function compareMilestones() {
     const data = await res.json();
     if (data.error) throw new Error(data.error);
     milestoneComparison = data;
-    renderMilestoneNarrative(data.narrative || []);
+    renderMilestoneNarrative(data);
     document.getElementById('milestone-metrics').innerHTML = milestoneMetricRows();
     drawMilestoneTopology();
     refreshMilestoneDistOptions();
