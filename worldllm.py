@@ -7133,6 +7133,9 @@ ATLAS_CSS = r"""
 .atlas-node { cursor:pointer; }
 .atlas-node circle { transition:r .15s ease, fill .15s ease; }
 .atlas-node:hover circle { r:9; }
+.arrow-reading .atlas-human { font-size:11.5px; line-height:1.55; color:#cbd5e1; padding:9px 10px; border:1px solid rgba(148,163,184,.13); border-radius:9px; background:rgba(2,6,23,.3); }
+.arrow-reading .atlas-human b { color:#e2e8f0; }
+.atlas-mini-title { margin:0 0 6px; font-family:var(--mono); font-size:9px; letter-spacing:.1em; text-transform:uppercase; color:#94a3b8; text-align:center; }
 .atlas-human { font-size:11px; color:var(--muted); line-height:1.6; }
 .atlas-human b { color:#e2e8f0; }
 .atlas-human code { font-family:var(--mono); font-size:10.5px; color:#67e8f9; background:rgba(56,189,248,.08); padding:1px 4px; border-radius:4px; }
@@ -7250,6 +7253,13 @@ const Atlas = (function () {
   const STATIC_SNAPSHOT = !!window.__ATLAS_DATA__;
 
   function id(value) { return document.getElementById(value); }
+  function refocus(idValue) {
+    requestAnimationFrame(() => {
+      const el = id(idValue);
+      if (!el) return;
+      try { el.focus({ preventScroll: true }); } catch (err) { el.focus(); }
+    });
+  }
   function h(value) {
     return String(value == null ? '' : value).replace(/[&<>"']/g, ch => ({
       '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
@@ -7447,6 +7457,34 @@ const Atlas = (function () {
     (scene.lines || []).forEach(line => line.points.forEach(p => all.push(p)));
     if (!all.length) return;
     const proj = projector(all, w, h, pad);
+    if (opts.voronoi) {
+      const samples = (scene.points || []).map((point, index) => ({
+        x: proj.x(point.x), y: proj.y(point.y), color: point.color || COL.cyan, index
+      }));
+      if (samples.length) {
+        const step = 6;
+        for (let py = pad; py < h - pad; py += step) {
+          for (let px = pad; px < w - pad; px += step) {
+            let best = null, bestDist = Infinity;
+            for (const sample of samples) {
+              const dist = (sample.x - px) ** 2 + (sample.y - py) ** 2;
+              if (dist < bestDist) { best = sample; bestDist = dist; }
+            }
+            if (best) {
+              ctx.fillStyle = withAlpha(best.color, 0.10);
+              ctx.fillRect(px, py, step + 1, step + 1);
+            }
+          }
+        }
+        samples.forEach(sample => {
+          ctx.save();
+          ctx.strokeStyle = withAlpha(sample.color, 0.28);
+          ctx.lineWidth = 0.7;
+          ctx.beginPath(); ctx.arc(sample.x, sample.y, 13, 0, Math.PI * 2); ctx.stroke();
+          ctx.restore();
+        });
+      }
+    }
     (scene.lines || []).forEach(line => {
       if (!line.points.length) return;
       ctx.save();
@@ -8265,7 +8303,7 @@ const Atlas = (function () {
     const viewSel = id('atlas-view');
     const edgeBox = id('atlas-edges');
     const fitBox = id('atlas-fit');
-    if (layerSel) layerSel.addEventListener('change', () => { state.layer = Number(layerSel.value); updateStreamBadge(); drawConcept(); drawStructure(); });
+    if (layerSel) layerSel.addEventListener('change', () => { state.layer = Number(layerSel.value); updateStreamBadge(); drawConcept(); drawStructure(); refocus('atlas-layer'); });
     if (viewSel) viewSel.addEventListener('change', () => { state.geoView = viewSel.value; drawConcept(); });
     if (edgeBox) edgeBox.addEventListener('change', () => { state.showEdges = edgeBox.checked; drawConcept(); });
     if (fitBox) fitBox.addEventListener('change', () => { state.showFit = fitBox.checked; drawConcept(); });
@@ -8541,6 +8579,12 @@ const Atlas = (function () {
           '<div id="atlas-object-detail" class="atlas-human" style="margin-top:8px"></div>' +
         '</div>' +
       '</div>' +
+      '<div class="atlas-card wide"><h3>Token directions · PCA, neighbours, Voronoi</h3>' +
+        '<div class="atlas-caption">Project the learned <b>token embeddings</b> to two dimensions. Arrows show each token direction from the centre; the optional Voronoi map shows which token owns each region of the projection. The table gives the nearest tokens in the original high-dimensional space, which is the safer geometric read.</div>' +
+        '<div class="atlas-controls"><label class="check"><input id="atlas-token-arrows" type="checkbox" checked> direction arrows</label><label class="check"><input id="atlas-token-voronoi" type="checkbox"> voronoi map</label></div>' +
+        '<canvas id="atlas-token-pca" class="atlas-canvas" style="height:430px"></canvas>' +
+        '<div id="atlas-token-neighbors" class="atlas-human" style="margin-top:10px"></div>' +
+      '</div>' +
       '<div class="atlas-card wide"><h3>1:1 correspondence table</h3>' +
         '<div class="atlas-caption">Each row is one real object. <b>fingerprint</b> = raw concept vector (blue negative, rose positive). <b>decodes to</b> = top <i>word</i> token from the final unembedding. <b>nearest other</b> = the closest other concept — a direct measure of how distinct the internal objects are.</div>' +
         '<div style="overflow:auto"><table class="atlas-table"><thead><tr><th>real object</th><th>parent</th><th>internal fingerprint</th><th>decodes to</th><th>self?</th><th>embed cos</th><th>nearest other</th><th>cos</th></tr></thead><tbody id="atlas-object-rows"></tbody></table></div>' +
@@ -8550,6 +8594,7 @@ const Atlas = (function () {
       state.layer = Number(layerSel.value);
       updateStreamBadge();
       renderObjects();
+      refocus('atlas-obj-layer');
     });
     if (!state.focusNode || !nodes.some(node => node.id === state.focusNode)) {
       state.focusNode = nodes.some(node => node.id === 'cat') ? 'cat' : nodes[0].id;
@@ -8557,7 +8602,12 @@ const Atlas = (function () {
     drawIdentity();
     drawObjectMap();
     drawObjectRows();
+    drawTokenPca();
     updateStreamBadge();
+    ['atlas-token-arrows', 'atlas-token-voronoi'].forEach(controlId => {
+      const control = id(controlId);
+      if (control) control.addEventListener('change', () => drawTokenPca());
+    });
     renderMathIn(el);
   }
 
@@ -8598,6 +8648,103 @@ const Atlas = (function () {
       lines.push({ points: [{ x: a[0], y: a[1], z: a[2] }, { x: b[0], y: b[1], z: b[2] }], color: 'rgba(148,163,184,.4)', width: 1, alpha: 0.35 });
     });
     draw2D(canvas, { points, lines }, { height: 300, labels: true, labelSize: 9 });
+  }
+
+  function pca2D(vectors) {
+    if (!vectors.length) return { coords: [], components: [] };
+    const n = vectors.length, d = vectors[0].length;
+    if (!d) return { coords: vectors.map(() => [0, 0]), components: [] };
+    const mean = new Array(d).fill(0);
+    vectors.forEach(vector => { for (let j = 0; j < d; j++) mean[j] += vector[j] / n; });
+    const centered = vectors.map(vector => vector.map((value, j) => value - mean[j]));
+    function dot(a, b) { let sum = 0; for (let i = 0; i < a.length; i++) sum += a[i] * b[i]; return sum; }
+    function norm(a) { return Math.sqrt(dot(a, a)) || 1; }
+    function component(rows) {
+      let vector = rows[0].map((_, j) => 1 / (j + 1));
+      vector = vector.map(value => value / norm(vector));
+      for (let iter = 0; iter < 60; iter++) {
+        const next = new Array(d).fill(0);
+        rows.forEach(row => { const projection = dot(row, vector); for (let j = 0; j < d; j++) next[j] += projection * row[j]; });
+        const length = norm(next);
+        if (!length) break;
+        vector = next.map(value => value / length);
+      }
+      return vector;
+    }
+    const first = component(centered);
+    const secondRows = centered.map(row => {
+      const projection = dot(row, first);
+      return row.map((value, j) => value - projection * first[j]);
+    });
+    const second = component(secondRows);
+    return {
+      coords: centered.map(row => [dot(row, first), dot(row, second)]),
+      components: [first, second]
+    };
+  }
+
+  function cosine(a, b) {
+    let dot = 0, na = 0, nb = 0;
+    for (let i = 0; i < a.length; i++) {
+      dot += a[i] * b[i]; na += a[i] * a[i]; nb += b[i] * b[i];
+    }
+    return dot / Math.sqrt((na || 1) * (nb || 1));
+  }
+
+  function tokenNeighbours(data, labels, vectors, k) {
+    return vectors.map((vector, i) => {
+      const ranked = vectors.map((other, j) => ({ label: labels[j], cosine: cosine(vector, other), index: j }))
+        .filter(item => item.index !== i)
+        .sort((a, b) => b.cosine - a.cosine)
+        .slice(0, k);
+      return { label: labels[i], nearest: ranked };
+    });
+  }
+
+  function drawTokenPca() {
+    const canvas = id('atlas-token-pca');
+    if (!canvas || !state.data) return;
+    const data = state.data;
+    const nodes = data.nodes || [];
+    const allVectors = data.token_vectors || [];
+    const labels = [], vectors = [];
+    allVectors.forEach((vector, i) => {
+      if (!vector || !vector.length) return;
+      labels.push((nodes[i] && nodes[i].id) || ('token ' + i));
+      vectors.push(vector);
+    });
+    if (!vectors.length) {
+      const size = prep(canvas, 430);
+      label(size.ctx, 'no token embeddings stored in this snapshot', size.w / 2, size.h / 2, '#64748b', 12, 'center');
+      return;
+    }
+    const projection = pca2D(vectors);
+    const palette = ['#38bdf8', '#a78bfa', '#34d399', '#fbbf24', '#fb7185', '#22d3ee', '#f472b6'];
+    const neighbours = tokenNeighbours(data, labels, vectors, 3);
+    const arrows = id('atlas-token-arrows');
+    const voronoi = id('atlas-token-voronoi');
+    const showArrows = !arrows || arrows.checked;
+    const showVoronoi = !!(voronoi && voronoi.checked);
+    const points = labels.map((token, i) => ({
+      x: projection.coords[i][0], y: projection.coords[i][1], z: 0,
+      label: token, color: palette[i % palette.length], r: 4.2,
+      html: '<b>' + h(token) + '</b><br>nearest: ' + h(neighbours[i].nearest.map(item => item.label + ' (' + item.cosine.toFixed(2) + ')').join(', '))
+    }));
+    const lines = showArrows ? points.map(point => ({
+      points: [{ x: 0, y: 0, z: 0 }, point], color: withAlpha(point.color, 0.35), width: 1, alpha: 0.4
+    })) : [];
+    draw2D(canvas, { points, lines }, {
+      height: 430, labels: true, labelSize: 9, voronoi: showVoronoi
+    });
+    const host = id('atlas-token-neighbors');
+    if (host) {
+      host.innerHTML = '<div class="atlas-caption">Nearest tokens in the original embedding space (cosine). This is not the 2-D projection; it is the real geometry.</div>' +
+        '<div style="overflow:auto"><table class="atlas-table"><thead><tr><th>token</th><th>nearest 1</th><th>nearest 2</th><th>nearest 3</th></tr></thead><tbody>' +
+        neighbours.map(item => '<tr><td><code>' + h(item.label) + '</code></td>' +
+          item.nearest.map(near => '<td>' + h(near.label) + ' <span class="muted">' + near.cosine.toFixed(3) + '</span></td>').join('') +
+          '</tr>').join('') +
+        '</tbody></table></div>';
+    }
   }
 
   function drawObjectRows() {
@@ -8697,6 +8844,16 @@ const Atlas = (function () {
         '<div class="atlas-legend"><span><i style="background:#64748b"></i>ontology is-a</span><span><i style="background:#34d399"></i>internal NN · graph-related</span><span><i style="background:#fb7185"></i>internal NN · graph-far</span></div>' +
         '<div class="atlas-equation">' + math('N_k(v)=\\mathrm{kNN}_k(h_l(v)),\\qquad \\mathrm{precision@}k=\\frac{1}{|V|}\\sum_{v}\\frac{|\\{u\\in N_k(v): d_G(u,v)\\le 2\\}|}{k}', true) + '</div>' +
       '</div>' +
+      '<div class="atlas-card wide"><h3>Reconstruct the ontology from the model only</h3>' +
+        '<div class="atlas-caption">This is the inverse direction: instead of asking whether the model matches the known graph, we read the model’s own relation matrix and infer a parent for every concept. Green = the inferred edge matches the real ontology; rose = the model proposes a different parent. The real ontology is shown next to it so you can see what the model internally believes.</div>' +
+        '<div class="atlas-controls"><label>confidence threshold <input id="atlas-recon-threshold" type="range" min="0" max="1" step="0.01" value="0.12"></label><span id="atlas-recon-status" class="atlas-badge">threshold 0.12</span></div>' +
+        '<div class="atlas-grid two">' +
+          '<div><h4 class="atlas-mini-title">real ontology</h4><canvas id="atlas-real-onto" class="atlas-canvas" style="height:330px"></canvas></div>' +
+          '<div><h4 class="atlas-mini-title">model reconstruction</h4><canvas id="atlas-recon-onto" class="atlas-canvas" style="height:330px"></canvas></div>' +
+        '</div>' +
+        '<div class="atlas-legend"><span><i style="background:#64748b"></i>real is-a</span><span><i style="background:#34d399"></i>inferred = real</span><span><i style="background:#fb7185"></i>inferred ≠ real</span></div>' +
+        '<div id="atlas-recon-table" style="margin-top:10px"></div>' +
+      '</div>' +
       '<div class="atlas-card wide"><h3>Counterfactual relation matrix</h3>' +
         '<div class="atlas-caption">Read the model as a relation table: each cell is <b>p(target | “subject is a/an”)</b> at the last position. Rows are subjects, columns are target concepts. Bright cells are the is-a relations the model has internalised. This is the closest thing to a directly readable world model.</div>' +
         '<canvas id="atlas-relation-canvas" class="atlas-canvas heat" style="height:360px"></canvas>' +
@@ -8762,6 +8919,7 @@ const Atlas = (function () {
       state.layer = Number(layerSel.value);
       updateStreamBadge();
       renderWorldModel();
+      refocus('atlas-world-layer');
     });
     const promptSel = id('atlas-writes-prompt');
     const tokenSel = id('atlas-writes-token');
@@ -8786,6 +8944,9 @@ const Atlas = (function () {
     });
     fillTokens();
     drawNeighborGraph();
+    drawReconstruction();
+    const reconThreshold = id('atlas-recon-threshold');
+    if (reconThreshold) reconThreshold.addEventListener('input', drawReconstruction);
     drawRelationMatrix();
     drawPrecision();
     drawMargins();
@@ -8838,6 +8999,87 @@ const Atlas = (function () {
       html: '<b>' + h(node.id) + '</b><br>parent: ' + h(node.parent || '—') + '<br>stream: ' + h(data.meta.layers[state.layer])
     }));
     draw2D(canvas, { points, lines }, { height: 440, labels: true, labelSize: 9 });
+  }
+
+  function inferOntology(data, threshold) {
+    const rm = data && data.relation_matrix;
+    if (!rm || !rm.subjects || !rm.targets || !rm.probabilities) return null;
+    const inferred = [];
+    rm.subjects.forEach((subject, row) => {
+      let best = null;
+      rm.targets.forEach((target, col) => {
+        if (target === subject) return;
+        const p = Number((rm.probabilities[row] || [])[col] || 0);
+        if (!best || p > best.p) best = { target, p };
+      });
+      if (best && best.p >= threshold) inferred.push({ source: subject, target: best.target, p: best.p });
+    });
+    return inferred;
+  }
+
+  function drawReconstruction() {
+    const realCanvas = id('atlas-real-onto');
+    const reconCanvas = id('atlas-recon-onto');
+    if (!realCanvas || !reconCanvas || !state.data) return;
+    const data = state.data;
+    const nodes = data.nodes || [];
+    const coords = (data.concept_pca || [])[state.layer] || [];
+    if (!nodes.length || !coords.length) return;
+    const thresholdInput = id('atlas-recon-threshold');
+    const threshold = thresholdInput ? Number(thresholdInput.value) : 0.12;
+    const status = id('atlas-recon-status');
+    if (status) status.textContent = 'threshold ' + threshold.toFixed(2);
+    const index = {};
+    nodes.forEach((node, i) => { index[node.id] = i; });
+    const maxDepth = Math.max.apply(null, nodes.map(node => node.depth || 0).concat([0]));
+    const realParent = {};
+    nodes.forEach(node => { if (node.parent) realParent[node.id] = node.parent; });
+    const points = nodes.map((node, i) => ({
+      x: coords[i][0], y: coords[i][1], z: coords[i][2], label: node.id,
+      color: depthColor(node.depth || 0, maxDepth), r: 4.2,
+      html: '<b>' + h(node.id) + '</b><br>real parent: ' + h(node.parent || '—')
+    }));
+    const realLines = [];
+    (data.edges || []).forEach(edge => {
+      const a = coords[index[edge.source]], b = coords[index[edge.target]];
+      if (!a || !b) return;
+      realLines.push({ points: [{ x: a[0], y: a[1], z: a[2] }, { x: b[0], y: b[1], z: b[2] }], color: 'rgba(100,116,139,.6)', width: 1.2, alpha: 0.5 });
+    });
+    draw2D(realCanvas, { points, lines: realLines }, { height: 330, labels: true, labelSize: 8.5 });
+    const inferred = inferOntology(data, threshold);
+    const host = id('atlas-recon-table');
+    if (!inferred) {
+      draw2D(reconCanvas, { points, lines: realLines }, { height: 330, labels: true, labelSize: 8.5 });
+      if (host) host.innerHTML = '<div class="atlas-empty">This snapshot has no relation matrix, so the model-side reconstruction is unavailable.</div>';
+      return;
+    }
+    const reconLines = realLines.map(line => ({ ...line, color: 'rgba(100,116,139,.18)', alpha: 0.22 }));
+    let correct = 0;
+    inferred.forEach(edge => {
+      const a = coords[index[edge.source]], b = coords[index[edge.target]];
+      if (!a || !b) return;
+      const match = realParent[edge.source] === edge.target;
+      if (match) correct += 1;
+      reconLines.push({
+        points: [{ x: a[0], y: a[1], z: a[2] }, { x: b[0], y: b[1], z: b[2] }],
+        color: match ? '#34d399' : '#fb7185',
+        width: 1.2 + edge.p * 2.4,
+        alpha: 0.35 + Math.min(0.5, edge.p)
+      });
+    });
+    draw2D(reconCanvas, { points, lines: reconLines }, { height: 330, labels: true, labelSize: 8.5 });
+    if (host) {
+      const rows = inferred.slice().sort((a, b) => b.p - a.p).map(edge => {
+        const match = realParent[edge.source] === edge.target;
+        return '<tr><td><code>' + h(edge.source) + '</code></td><td><b>' + h(edge.target) + '</b></td>' +
+          '<td class="num">' + edge.p.toFixed(3) + '</td><td>' + h(realParent[edge.source] || '—') + '</td>' +
+          '<td>' + (match ? '<span class="badge ok">match</span>' : '<span class="badge bad">different</span>') + '</td></tr>';
+      }).join('');
+      host.innerHTML = '<div class="atlas-caption">Inferred parent edges at threshold ' + threshold.toFixed(2) +
+        ': <b>' + correct + '/' + inferred.length + '</b> match the real parent. Low-confidence edges are the model’s uncertainty, not necessarily errors.</div>' +
+        '<div style="overflow:auto"><table class="atlas-table"><thead><tr><th>child</th><th>inferred parent</th><th>p</th><th>real parent</th><th>verdict</th></tr></thead><tbody>' +
+        rows + '</tbody></table></div>';
+    }
   }
 
   function drawRelationMatrix() {
@@ -9096,6 +9338,7 @@ const Atlas = (function () {
       drawSurgery();
       drawDendrogram();
       drawDecodability();
+      refocus('atlas-dendro-layer');
     });
     drawBehavior();
     drawSurgery();
@@ -9316,6 +9559,15 @@ const Atlas = (function () {
     const promptOptions = data.prompts.map((p, i) => '<option value="' + i + '"' + (i === state.prompt ? ' selected' : '') + '>' + h(p.text) + '</option>').join('');
     el.innerHTML =
       '<div class="atlas-kpis" id="atlas-arrow-kpis"></div>' +
+      '<div class="atlas-card wide arrow-reading"><h3>How to read the five arrows</h3>' +
+        '<div class="atlas-grid two">' +
+          '<div class="atlas-human"><b>1 · Bipartite map</b><br>Left = real ontology objects. Right = the same objects inside the model at one stream. Each arrow is the identity map; if arrows cross, the model’s internal layout has reorganized the graph.</div>' +
+          '<div class="atlas-human"><b>2 · Soft flow</b><br>Ribbon width = how much an object belongs to an internal cluster. Several ontology branches merging into one cluster means the model compresses distinctions.</div>' +
+          '<div class="atlas-human"><b>3 · Is-a quiver</b><br>Grey = the true child→parent edge. Blue dashed = h(child)+mean is-a direction. If blue lands on the parent, the relation is linear; rose is the error.</div>' +
+          '<div class="atlas-human"><b>4 · Layer fan</b><br>Follow one object across streams. The gold anchor is its real identity; each panel shows where the internal state moves as depth increases.</div>' +
+        '</div>' +
+        '<div class="atlas-human" style="margin-top:8px"><b>5 · Token attribution</b><br>Arrows point from input tokens into the concept state. Brighter/wider means that token contributed more. This answers “which words built this internal object?”</div>' +
+      '</div>' +
       (hasOntology ? (
         '<div class="atlas-card wide"><h3>1 · Bipartite correspondence map</h3>' +
           '<div class="atlas-caption">The literal picture you asked for: every real ontology node on the left, its internal concept state on the right, and an arrow between them. The right panel is the internal PCA at the selected stream. Curves are coloured by ontology depth.</div>' +
@@ -9377,6 +9629,7 @@ const Atlas = (function () {
       drawLayerFan();
       drawAttribution();
       renderArrowKpis();
+      refocus('atlas-arrow-layer');
     });
     if (conceptSel) conceptSel.addEventListener('change', () => { state.focusNode = conceptSel.value; drawLayerFan(); renderArrowKpis(); });
     if (promptSel) promptSel.addEventListener('change', () => { state.prompt = Number(promptSel.value); fillTokens(); drawAttribution(); renderArrowKpis(); });
@@ -10160,9 +10413,9 @@ const Atlas = (function () {
       drawRollout(p);
     }
     if (promptSel) promptSel.addEventListener('change', () => { state.prompt = Number(promptSel.value); drawCircuits(); });
-    if (layerSel) layerSel.addEventListener('change', () => { state.block = Number(layerSel.value); if (fLayer) fLayer.value = String(state.block); drawCircuits(); });
+    if (layerSel) layerSel.addEventListener('change', () => { state.block = Number(layerSel.value); if (fLayer) fLayer.value = String(state.block); drawCircuits(); refocus('atlas-clayer'); });
     if (headSel) headSel.addEventListener('change', () => { state.head = Number(headSel.value); drawCircuits(); });
-    if (fLayer) fLayer.addEventListener('change', () => { state.block = Number(fLayer.value); if (layerSel) layerSel.value = String(state.block); drawCircuits(); });
+    if (fLayer) fLayer.addEventListener('change', () => { state.block = Number(fLayer.value); if (layerSel) layerSel.value = String(state.block); drawCircuits(); refocus('atlas-flayer'); });
     drawCircuits();
     renderMathIn(el);
   }
@@ -10413,7 +10666,7 @@ const Atlas = (function () {
         '<div class="atlas-legend"><span><i style="background:#fbbf24"></i>logit lens</span><span><i style="background:#34d399"></i>tuned lens</span></div>' +
       '</div>';
     const steerSel = id('atlas-steer-layer');
-    if (steerSel) steerSel.addEventListener('change', () => { state.steerLayer = Number(steerSel.value); drawSteering(); });
+    if (steerSel) steerSel.addEventListener('change', () => { state.steerLayer = Number(steerSel.value); drawSteering(); refocus('atlas-steer-layer'); });
     drawSteering();
     drawProbe();
     drawLinearity();
@@ -10664,7 +10917,7 @@ const Atlas = (function () {
       if (view === '3d') draw3D(canvas, { points, lines }, opts);
       else draw2D(canvas, { points, lines }, opts);
     }
-    if (viewSel) viewSel.addEventListener('change', () => { view = viewSel.value; drawPaths(); });
+    if (viewSel) viewSel.addEventListener('change', () => { view = viewSel.value; drawPaths(); refocus(viewSel.id); });
     drawPaths();
     // logit lens
     const lensEl = host.querySelector('.trace-lens');
@@ -12225,6 +12478,49 @@ class LiveWebDashboard:
             self._atlas_step = step
         return atlas
 
+    def probe(
+        self,
+        kind: str = "linear",
+        layer: Optional[int] = None,
+        milestone: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        if milestone:
+            item = load_milestone(self.run_dir, milestone)
+            if item is None:
+                return {"error": "milestone not found"}
+            atlas = item.get("atlas") or {}
+            layer_labels = (atlas.get("meta") or {}).get("layers") or []
+        else:
+            atlas = self.atlas()
+            layer_labels = _atlas_layer_labels(self.model_config)
+        nodes = atlas.get("nodes") or []
+        layers = atlas.get("concept_vectors") or []
+        if not nodes or not layers:
+            return {"error": "no concept vectors for this snapshot"}
+        if layer is None:
+            layer_index = len(layers) - 1
+        else:
+            layer_index = max(0, min(int(layer), len(layers) - 1))
+        vectors = layers[layer_index] or []
+        labels: List[str] = []
+        used_vectors: List[Sequence[float]] = []
+        for node, vector in zip(nodes, vectors):
+            parent = node.get("parent")
+            if not parent or not vector:
+                continue
+            labels.append(str(parent))
+            used_vectors.append(vector)
+        result = atlas_analysis.train_probe(used_vectors, labels, kind=kind)
+        result["layer"] = layer_index
+        result["layer_name"] = (
+            layer_labels[layer_index]
+            if layer_index < len(layer_labels)
+            else f"stream {layer_index}"
+        )
+        result["milestone"] = milestone
+        result["target"] = "parent"
+        return result
+
     def predict(
         self,
         prompt: str,
@@ -12368,6 +12664,23 @@ class LiveWebDashboard:
                         )
                     except Exception as exc:
                         result = {"error": f"milestone prediction failed: {exc}"}
+                    body = json.dumps(result, ensure_ascii=True)
+                    ctype = "application/json"
+                elif parsed.path == "/probe":
+                    query = parse_qs(parsed.query)
+                    kind = query.get("kind", ["linear"])[0]
+                    if kind not in ("linear", "mlp"):
+                        kind = "linear"
+                    raw_layer = query.get("layer", [""])[0]
+                    try:
+                        layer = int(raw_layer) if raw_layer != "" else None
+                    except ValueError:
+                        layer = None
+                    milestone = query.get("milestone", [""])[0] or None
+                    try:
+                        result = dashboard.probe(kind=kind, layer=layer, milestone=milestone)
+                    except Exception as exc:
+                        result = {"error": f"probe failed: {exc}"}
                     body = json.dumps(result, ensure_ascii=True)
                     ctype = "application/json"
                 elif parsed.path == "/predict":

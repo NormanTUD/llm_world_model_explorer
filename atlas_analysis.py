@@ -357,6 +357,120 @@ def _claim(
     return payload
 
 
+def _one_hot(labels: Sequence[str], classes: Sequence[str]) -> np.ndarray:
+    index = {label: i for i, label in enumerate(classes)}
+    out = np.zeros((len(labels), len(classes)), dtype=np.float64)
+    for row, label in enumerate(labels):
+        out[row, index[label]] = 1.0
+    return out
+
+
+def _confusion(labels: Sequence[str], predictions: Sequence[str], classes: Sequence[str]) -> List[List[int]]:
+    index = {label: i for i, label in enumerate(classes)}
+    matrix = [[0 for _ in classes] for _ in classes]
+    for truth, pred in zip(labels, predictions):
+        matrix[index[truth]][index[pred]] += 1
+    return matrix
+
+
+def _probe_split(n: int):
+    test = [i for i in range(n) if i % 5 == 0]
+    train = [i for i in range(n) if i % 5 != 0]
+    if len(test) < 2:
+        test = list(range(n))
+        train = list(range(n))
+    return train, test
+
+
+def train_probe(
+    vectors: Sequence[Sequence[float]],
+    labels: Sequence[str],
+    kind: str = "linear",
+    seed: int = 1234,
+) -> Dict[str, Any]:
+    """Train a linear ridge probe or a small nonlinear MLP on concept vectors."""
+    xs = np.asarray(vectors, dtype=np.float64)
+    labels = [str(label) for label in labels]
+    if xs.ndim != 2 or not len(xs) or len(labels) != len(xs):
+        return {"error": "no probe data"}
+    classes = sorted(set(labels))
+    if len(classes) < 2:
+        return {"error": "need at least two parent classes"}
+    train_idx, test_idx = _probe_split(len(xs))
+    x_train, x_test = xs[train_idx], xs[test_idx]
+    y_train_labels = [labels[i] for i in train_idx]
+    y_test_labels = [labels[i] for i in test_idx]
+    mean = x_train.mean(axis=0, keepdims=True)
+    std = x_train.std(axis=0, keepdims=True)
+    std = np.where(std < 1e-8, 1.0, std)
+    x_train = (x_train - mean) / std
+    x_test = (x_test - mean) / std
+    y_train = _one_hot(y_train_labels, classes)
+    rng = np.random.default_rng(seed)
+    if kind == "mlp":
+        hidden = max(8, min(48, xs.shape[1] * 2))
+        w1 = rng.normal(0.0, math.sqrt(2.0 / max(1, xs.shape[1])), (xs.shape[1], hidden))
+        b1 = np.zeros(hidden)
+        w2 = rng.normal(0.0, math.sqrt(2.0 / max(1, hidden)), (hidden, len(classes)))
+        b2 = np.zeros(len(classes))
+        lr = 0.08
+        for epoch in range(420):
+            z1 = x_train @ w1 + b1
+            a1 = np.tanh(z1)
+            logits = a1 @ w2 + b2
+            logits = logits - logits.max(axis=1, keepdims=True)
+            probs = np.exp(logits)
+            probs /= probs.sum(axis=1, keepdims=True)
+            grad_logits = probs - y_train
+            grad_logits /= max(1, len(x_train))
+            gw2 = a1.T @ grad_logits
+            gb2 = grad_logits.sum(axis=0)
+            da1 = grad_logits @ w2.T
+            dz1 = da1 * (1.0 - a1 * a1)
+            gw1 = x_train.T @ dz1
+            gb1 = dz1.sum(axis=0)
+            lr_now = lr * (1.0 - epoch / 460.0)
+            w1 -= lr_now * gw1
+            b1 -= lr_now * gb1
+            w2 -= lr_now * gw2
+            b2 -= lr_now * gb2
+        def predict(matrix):
+            z1 = matrix @ w1 + b1
+            a1 = np.tanh(z1)
+            logits = a1 @ w2 + b2
+            return [classes[int(index)] for index in np.argmax(logits, axis=1)]
+    else:
+        design = np.concatenate([x_train, np.ones((len(x_train), 1))], axis=1)
+        ridge = 0.08
+        gram = design.T @ design + ridge * np.eye(design.shape[1])
+        weights = np.linalg.solve(gram, design.T @ y_train)
+        def predict(matrix):
+            test_design = np.concatenate([matrix, np.ones((len(matrix), 1))], axis=1)
+            logits = test_design @ weights
+            return [classes[int(index)] for index in np.argmax(logits, axis=1)]
+    predictions = predict(x_test)
+    accuracy = sum(1 for truth, pred in zip(y_test_labels, predictions) if truth == pred) / max(1, len(y_test_labels))
+    majority = max(y_test_labels.count(label) for label in classes) / max(1, len(y_test_labels))
+    return {
+        "kind": kind,
+        "classes": classes,
+        "accuracy": float(accuracy),
+        "baseline": float(majority),
+        "n_train": len(train_idx),
+        "n_test": len(test_idx),
+        "confusion": _confusion(y_test_labels, predictions, classes),
+        "predictions": [
+            {"truth": truth, "prediction": pred}
+            for truth, pred in zip(y_test_labels, predictions)
+        ],
+        "note": (
+            "Ridge one-hot linear probe on standardized concept vectors."
+            if kind != "mlp"
+            else "One-hidden-layer tanh MLP probe trained from scratch on the same split."
+        ),
+    }
+
+
 def compare_milestone_report(
     a: Dict[str, Any],
     b: Dict[str, Any],
