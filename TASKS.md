@@ -99,3 +99,21 @@ with the opencode todo list.
   neighbours render, Voronoi toggle works, grid tab runs, playground shows the
   branch tree, focus stays on `atlas-world-layer` after arrow-key changes.
 - `worldllm.py test --quality-count 12` still runs end-to-end.
+
+## Real end-to-end run (2026-12-13)
+
+- Fresh generator output: `/tmp/e2e/ontology_world_50.txt`, 499,992 bytes,
+  11,515 sentences, 46 unique words, 0 pronoun/`so`, 0 false sentences.
+- Fresh CPU training: 2 layers / 2 heads / 64 dims, 90 steps, live dashboard
+  on port 8772, real milestones at step 0 and 30.
+- Real live endpoints exercised through the browser: `/atlas`, `/predict`
+  (5 branch roots, 30 rendered branch nodes), `/grid_info`, `/grid_topology`
+  (2 layer cards, barcodes/landscapes), `/probe` (linear + MLP), `/milestones`,
+  `/milestone_compare` (11 claims, 8 triggers, 11 deltas).
+- New-code fixes verified live: reconstruction threshold default 0.01, probe
+  loading placeholder, grid loading placeholder + button disable, grid default
+  resolution 3, no JS page errors.
+- Static report regenerated with the new code and exercised: model tree table,
+  3 interactive charts with milestone labels, zoom, Atlas embedded data,
+  reconstruction threshold 0.01, no JS page errors.
+- `worldllm.py test --quality-count 12` runs end-to-end on the new run.

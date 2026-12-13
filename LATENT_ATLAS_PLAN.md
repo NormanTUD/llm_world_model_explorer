@@ -396,6 +396,15 @@ drove each change, not just the feature.
 - Ontology generator: no pronouns/`so`, clause-registered truth validation,
   optional `and` joining only.
 
+## Stage 15 — real end-to-end hardening
+
+- Fresh generated ontology, fresh CPU training run and live browser test.
+- Real HTTP checks for atlas, prediction branches, grid topology, probes,
+  milestone comparison and static report.
+- Fixed live UX: lower default reconstruction threshold, explicit probe/grid
+  loading states, disabled run buttons while computing, faster grid default.
+- Verified no JS page errors in live model pages and regenerated static report.
+
 ## Open questions / risks
 
 - Tiny model may not encode much; be honest and show random-model baseline.

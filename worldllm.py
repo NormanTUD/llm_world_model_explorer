@@ -9028,7 +9028,7 @@ const Atlas = (function () {
       '</div>' +
       '<div class="atlas-card wide"><h3>Reconstruct the ontology from the model only</h3>' +
         '<div class="atlas-caption">This is the inverse direction: instead of asking whether the model matches the known graph, we read the model’s own relation matrix and infer a parent for every concept. Green = the inferred edge matches the real ontology; rose = the model proposes a different parent. The real ontology is shown next to it so you can see what the model internally believes.</div>' +
-        '<div class="atlas-controls"><label>confidence threshold <input id="atlas-recon-threshold" type="range" min="0" max="1" step="0.01" value="0.12"></label><span id="atlas-recon-status" class="atlas-badge">threshold 0.12</span></div>' +
+        '<div class="atlas-controls"><label>confidence threshold <input id="atlas-recon-threshold" type="range" min="0" max="1" step="0.01" value="0.01"></label><span id="atlas-recon-status" class="atlas-badge">threshold 0.01</span></div>' +
         '<div class="atlas-grid two">' +
           '<div><h4 class="atlas-mini-title">real ontology</h4><canvas id="atlas-real-onto" class="atlas-canvas" style="height:330px"></canvas></div>' +
           '<div><h4 class="atlas-mini-title">model reconstruction</h4><canvas id="atlas-recon-onto" class="atlas-canvas" style="height:330px"></canvas></div>' +
@@ -9218,6 +9218,9 @@ const Atlas = (function () {
       if (!result) {
         return '<div class="atlas-card"><h4 class="atlas-mini-title">' + label + '</h4><div class="atlas-empty">not trained yet</div></div>';
       }
+      if (result.loading) {
+        return '<div class="atlas-card"><h4 class="atlas-mini-title">' + label + '</h4><div class="atlas-empty">training probe …</div></div>';
+      }
       if (result.error) {
         return '<div class="atlas-card"><h4 class="atlas-mini-title">' + label + '</h4><div class="atlas-empty">' + h(result.error) + '</div></div>';
       }
@@ -9242,6 +9245,9 @@ const Atlas = (function () {
     const layerSelect = id('atlas-probe-layer');
     const status = id('atlas-probe-status');
     const layer = layerSelect ? layerSelect.value : String(state.layer);
+    state.probe[kind] = { loading: true };
+    renderProbeResults();
+    document.querySelectorAll('[data-probe-kind]').forEach(button => { button.disabled = true; });
     if (status) status.textContent = 'training ' + kind + ' probe …';
     try {
       const res = await fetch('/probe?kind=' + encodeURIComponent(kind) + '&layer=' + encodeURIComponent(layer), { cache: 'no-store' });
@@ -9253,6 +9259,8 @@ const Atlas = (function () {
       state.probe[kind] = { error: 'probe request failed: ' + String(err) };
       renderProbeResults();
       if (status) status.textContent = 'probe request failed';
+    } finally {
+      document.querySelectorAll('[data-probe-kind]').forEach(button => { button.disabled = false; });
     }
   }
 
@@ -9265,7 +9273,7 @@ const Atlas = (function () {
     const coords = (data.concept_pca || [])[state.layer] || [];
     if (!nodes.length || !coords.length) return;
     const thresholdInput = id('atlas-recon-threshold');
-    const threshold = thresholdInput ? Number(thresholdInput.value) : 0.12;
+    const threshold = thresholdInput ? Number(thresholdInput.value) : 0.01;
     const status = id('atlas-recon-status');
     if (status) status.textContent = 'threshold ' + threshold.toFixed(2);
     const index = {};
@@ -9290,6 +9298,11 @@ const Atlas = (function () {
     if (!inferred) {
       draw2D(reconCanvas, { points, lines: realLines }, { height: 330, labels: true, labelSize: 8.5 });
       if (host) host.innerHTML = '<div class="atlas-empty">This snapshot has no relation matrix, so the model-side reconstruction is unavailable.</div>';
+      return;
+    }
+    if (!inferred.length) {
+      draw2D(reconCanvas, { points, lines: realLines }, { height: 330, labels: true, labelSize: 8.5 });
+      if (host) host.innerHTML = '<div class="atlas-empty">No edge is above the confidence threshold ' + threshold.toFixed(2) + '. Lower the threshold to see the model’s best guesses.</div>';
       return;
     }
     const reconLines = realLines.map(line => ({ ...line, color: 'rgba(100,116,139,.18)', alpha: 0.22 }));
@@ -11565,8 +11578,8 @@ GRID_HTML = r"""
       </div>
     </div>
     <div class="grid-field">
-      <label class="grid-label" for="grid-resolution">resolution <span id="grid-resolution-val">4</span></label>
-      <input id="grid-resolution" type="range" min="3" max="6" value="4" step="1">
+      <label class="grid-label" for="grid-resolution">resolution <span id="grid-resolution-val">3</span></label>
+      <input id="grid-resolution" type="range" min="3" max="6" value="3" step="1">
     </div>
     <div class="grid-field">
       <label class="grid-label" for="grid-span">span <span id="grid-span-val">1.0×</span></label>
@@ -11833,13 +11846,17 @@ async function runGridTopology() {
     const select = document.getElementById('grid-dim-' + suffix);
     return select ? select.value : '0';
   });
-  const resolution = (document.getElementById('grid-resolution') || {}).value || '4';
+  const resolution = (document.getElementById('grid-resolution') || {}).value || '3';
   const span = (document.getElementById('grid-span') || {}).value || '1';
   const milestone = (document.getElementById('grid-milestone') || {}).value || '';
   const query = 'layers=' + encodeURIComponent(checked.join(',')) +
     '&dims=' + encodeURIComponent(dims.join(',')) +
     '&resolution=' + encodeURIComponent(resolution) +
     '&span=' + encodeURIComponent(span);
+  const host = document.getElementById('grid-results');
+  if (host) host.innerHTML = '<div class="grid-empty">computing grid topology … this can take several seconds while training is running.</div>';
+  const runButton = document.getElementById('grid-run');
+  if (runButton) { runButton.disabled = true; runButton.textContent = 'Running …'; }
   if (status) status.textContent = 'pushing grid through the model …';
   try {
     const tasks = [fetch('/grid_topology?' + query, { cache: 'no-store' }).then(response => response.json())];
@@ -11855,6 +11872,8 @@ async function runGridTopology() {
     if (status) status.textContent = 'grid topology failed: ' + err.message;
     const host = document.getElementById('grid-results');
     if (host) host.innerHTML = '<div class="grid-empty">' + gridEsc(err.message) + '</div>';
+  } finally {
+    if (runButton) { runButton.disabled = false; runButton.textContent = 'Run grid topology'; }
   }
 }
 initGridControls();
