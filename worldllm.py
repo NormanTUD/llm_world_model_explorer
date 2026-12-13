@@ -5503,6 +5503,113 @@ def _web_model_tree(params: Dict[str, np.ndarray], config: ModelConfig, device: 
     return "\n".join(lines)
 
 
+def _training_health(
+    train_hist: Sequence[Tuple[int, float]],
+    val_hist: Sequence[Tuple[int, float]],
+    best_step: Optional[int],
+    step: int,
+    semantic_accuracy: Optional[float],
+    space_rate: Optional[float],
+    train_config: TrainConfig,
+) -> Dict[str, Any]:
+    """Small, explainable loss-diagnosis used by the overview panel."""
+    def recent(hist: Sequence[Tuple[int, float]], count: int = 18):
+        rows = [(int(s), float(v)) for s, v in hist if v is not None][-count:]
+        return rows
+
+    tr = recent(train_hist)
+    va = recent(val_hist)
+    def slope(rows):
+        if len(rows) < 2:
+            return None
+        first, last = rows[0], rows[-1]
+        if last[0] == first[0]:
+            return None
+        return (last[1] - first[1]) / (last[0] - first[0])
+
+    train_slope = slope(tr)
+    val_slope = slope(va)
+    train_change = (tr[-1][1] - tr[0][1]) if len(tr) > 1 else None
+    val_change = (va[-1][1] - va[0][1]) if len(va) > 1 else None
+    since_best = (step - int(best_step)) if best_step is not None else None
+    status = "early"
+    title = "Waiting for a loss trend"
+    detail = "The model needs a few more evaluation points before a trend is meaningful."
+    recs: List[Dict[str, str]] = []
+
+    if len(va) >= 4 and val_slope is not None:
+        flat_threshold = max(0.008, abs(va[0][1]) * 0.004)
+        is_flat = abs(val_change or 0.0) <= flat_threshold
+        train_falling = train_slope is not None and train_slope < -0.0008
+        if val_slope > 0.0012:
+            status = "worsening"
+            title = "Validation loss is rising"
+            detail = "The model is getting worse on held-out text. That usually means overfitting, too high a learning rate, or a bad data/curriculum transition."
+            recs = [
+                {"action": "Resume from the best checkpoint", "why": f"Best validation loss was at step {best_step if best_step is not None else '?'}."},
+                {"action": "Lower the learning rate or use the decay phase", "why": "Smaller updates reduce late-run oscillation."},
+                {"action": "Increase dropout / weight decay or reduce model size", "why": "Regularisation helps when train loss keeps falling but validation loss rises."},
+                {"action": "Check the data/curriculum change at this step", "why": "A distribution shift can look like a sudden validation regression."},
+            ]
+        elif is_flat or (since_best is not None and since_best > 250 and val_slope > -0.0005):
+            status = "stagnating"
+            if train_falling:
+                title = "Validation loss has plateaued while training loss is still falling"
+                detail = "The model is fitting the training distribution but not generalising further. This is the classic overfitting/plateau pattern."
+                recs = [
+                    {"action": "Use the best checkpoint, not the latest one", "why": f"Best validation loss was at step {best_step if best_step is not None else '?'}; latest step is {step}."},
+                    {"action": "Increase regularisation (dropout, weight decay, label smoothing)", "why": "It slows memorisation when train and validation diverge."},
+                    {"action": "Add more varied data or a harder curriculum stage", "why": "The model may have exhausted the useful signal in the current data order."},
+                    {"action": "Try a smaller model or a lower learning rate", "why": "Both reduce the capacity/speed of memorisation."},
+                ]
+            else:
+                title = "Validation loss has plateaued"
+                detail = "Both losses are moving very little. The run is not learning much from additional steps at the current settings."
+                recs = [
+                    {"action": "Change the learning-rate phase", "why": "A one-cycle restart, a lower minimum LR, or a short warmup can escape a flat region."},
+                    {"action": "Increase model capacity or context length", "why": "The current model may be too small to represent the next regularity."},
+                    {"action": "Increase batch size or gradient accumulation", "why": "Less noisy gradients often help on a plateau."},
+                    {"action": "Check the curriculum/data mix", "why": "If the data is too repetitive, more epochs cannot add new structure."},
+                ]
+        elif val_slope < -0.001:
+            status = "improving"
+            title = "Validation loss is improving"
+            detail = "The current learning-rate phase and data order are still productive."
+            if since_best is not None and since_best > 100:
+                recs.append({"action": "Keep the best checkpoint safe", "why": "Validation improvements are still happening, but the best step is already some distance back."})
+        else:
+            title = "Validation loss is moving slowly"
+            detail = "The trend is weak. Watch the next few evaluations before changing hyperparameters."
+            recs = [
+                {"action": "Wait one more evaluation window", "why": "Small fluctuations are normal near a plateau."},
+                {"action": "If it stays flat, lower LR and add regularisation", "why": "That is the safest next intervention."},
+            ]
+
+    if semantic_accuracy is not None and semantic_accuracy < 0.35 and status in ("stagnating", "improving"):
+        recs.append({
+            "action": "Inspect semantic failures before adding epochs",
+            "why": f"Semantic accuracy is only {semantic_accuracy * 100:.0f}%; loss can improve while the ontology read-out stays weak.",
+        })
+    if space_rate is not None and space_rate < 0.8:
+        recs.append({
+            "action": "Check sampling/tokenizer and lower temperature",
+            "why": f"Word separation is {space_rate * 100:.0f}%; low spacing can make content metrics look worse than the internal model is.",
+        })
+    if not recs and status == "early":
+        recs.append({"action": "Let the run reach the next evaluation", "why": "There is not enough history for a reliable diagnosis yet."})
+
+    return {
+        "status": status,
+        "title": title,
+        "detail": detail,
+        "train_slope": train_slope,
+        "val_slope": val_slope,
+        "val_change": val_change,
+        "since_best": since_best,
+        "recommendations": recs[:5],
+    }
+
+
 def _web_sections(state: Dict[str, Any]) -> Dict[str, str]:
     run_id = state["run_id"]
     data_label = state["data"]
@@ -5640,6 +5747,18 @@ def _web_sections(state: Dict[str, Any]) -> Dict[str, str]:
         card("params", human_int(param_count(params))),
     ]) + '</div>'
 
+    space_rate = None
+    if examples:
+        space_hits = 0
+        for item in examples:
+            continuation = item[1] if len(item) > 1 else ""
+            if re.search(r"[a-z]+ [a-z]+", continuation or ""):
+                space_hits += 1
+        space_rate = space_hits / len(examples)
+    health_info = _training_health(
+        train_hist, val_hist, best_step, step, semantic_accuracy, space_rate, train_config
+    )
+
     train_trend = None
     if len(train_hist) >= 2:
         train_trend = float(train_hist[-1][1] - train_hist[-2][1])
@@ -5744,25 +5863,29 @@ def _web_sections(state: Dict[str, Any]) -> Dict[str, str]:
         f'{best_step if best_step is not None else "-"} · epoch {epoch:.2f}</div></div></div>'
     )
 
-    if semantic_accuracy >= 0.7:
-        health_cls, health_title = "good", "Content quality is good"
-    elif semantic_accuracy >= 0.4:
-        health_cls, health_title = "ok", "Content quality is mixed"
+    if health_info["status"] == "improving":
+        health_cls = "good"
+    elif health_info["status"] in ("stagnating", "early"):
+        health_cls = "ok"
     else:
-        health_cls, health_title = "bad", "Content quality is still poor"
-    if train_trend is None:
-        trend_sentence = "Waiting for more loss data."
-    elif train_trend < 0:
-        trend_sentence = "Training loss is falling."
-    elif train_trend > 0:
-        trend_sentence = "Training loss is rising."
-    else:
-        trend_sentence = "Training loss is flat."
+        health_cls = "bad"
+    rec_html = "".join(
+        f'<li><b>{html_escape(item["action"])}</b><span>{html_escape(item["why"])}</span></li>'
+        for item in health_info["recommendations"]
+    )
+    trend_bits = []
+    if health_info.get("val_change") is not None:
+        trend_bits.append(f'validation change {health_info["val_change"]:+.4f} over the recent window')
+    if health_info.get("since_best") is not None:
+        trend_bits.append(f'{health_info["since_best"]} steps since best val')
     health = (
         f'<div class="health {health_cls}"><div class="health-mark"></div>'
-        f'<div><div class="health-title">{health_title}</div>'
-        f'<div class="health-sub">{trend_sentence} Best val {fmt(best_val)} at step '
-        f'{best_step if best_step is not None else "-"}.</div></div></div>'
+        f'<div class="health-body"><div class="health-title">{html_escape(health_info["title"])}</div>'
+        f'<div class="health-sub">{html_escape(health_info["detail"])}</div>'
+        f'<div class="health-sub muted">{" · ".join(trend_bits)} · best val {fmt(best_val)} at step '
+        f'{best_step if best_step is not None else "-"}</div>'
+        f'<div class="health-rec"><div class="health-rec-title">what to try next</div><ul>{rec_html}</ul></div>'
+        '</div></div>'
     )
 
     dims = config.n_embd
@@ -6204,6 +6327,13 @@ body {
 .health.bad .health-mark { background: var(--bad); }
 .health-title { font-size: 18px; font-weight: 800; color: #f8fafc; }
 .health-sub { margin-top: 4px; color: var(--muted); font-size: 13px; line-height: 1.5; }
+.health-body { min-width: 0; width: 100%; }
+.health-rec { margin-top: 12px; border-top: 1px solid rgba(148,163,184,.15); padding-top: 10px; }
+.health-rec-title { font-family: var(--mono); font-size: 9px; letter-spacing: .12em; text-transform: uppercase; color: #93c5fd; margin-bottom: 6px; }
+.health-rec ul { margin: 0; padding: 0; list-style: none; display: grid; gap: 6px; }
+.health-rec li { display: grid; grid-template-columns: minmax(130px,.42fr) minmax(0,1fr); gap: 9px; font-size: 11.5px; line-height: 1.45; color: var(--muted); }
+.health-rec li b { color: #e2e8f0; font-weight: 650; }
+@media (max-width: 720px) { .health-rec li { grid-template-columns: 1fr; gap: 2px; } }
 
 .quality { display: flex; align-items: center; gap: 22px; flex-wrap: wrap; }
 .ring {
