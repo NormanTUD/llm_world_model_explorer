@@ -34,6 +34,7 @@ import subprocess
 import sys
 import time
 import traceback
+import urllib.request
 import threading
 from html import escape as html_escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -2663,6 +2664,7 @@ def _web_svg_chart(
     compact: bool = False,
     y_min: Optional[float] = None,
     y_max: Optional[float] = None,
+    milestones: Optional[Sequence[Dict[str, Any]]] = None,
 ) -> str:
     prepared = []
     all_points = []
@@ -2759,6 +2761,24 @@ def _web_svg_chart(
             f'text-anchor="middle" font-size="{10 if compact else 11}" fill="#94a3b8">'
             f'{val:.0f}</text>'
         )
+    milestone_points = []
+    if milestones:
+        seen_steps = set()
+        for item in milestones:
+            try:
+                step_value = float(item.get("step"))
+            except (TypeError, ValueError):
+                continue
+            if step_value in seen_steps or step_value < xmin or step_value > xmax:
+                continue
+            seen_steps.add(step_value)
+            mx = sx(step_value)
+            label = str(item.get("label") or item.get("name") or "milestone")
+            parts.append(
+                f'<line x1="{mx:.1f}" y1="{top}" x2="{mx:.1f}" y2="{top + plot_h}" '
+                'stroke="#fbbf24" stroke-opacity="0.20" stroke-width="1" stroke-dasharray="3 4"/>'
+            )
+            milestone_points.append((mx, label, step_value))
     base_y = sy(0) if ymin < 0 < ymax else top + plot_h
     for index, (name, color, pts) in enumerate(prepared):
         if not pts:
@@ -2778,6 +2798,16 @@ def _web_svg_chart(
         parts.append(
             f'<circle cx="{sx(last_x):.1f}" cy="{sy(last_y):.1f}" r="{3.2 if compact else 3.8}" '
             f'fill="#0b1220" stroke="{color}" stroke-width="2"/>'
+        )
+    marker_size = 3.0 if compact else 4.0
+    for mx, label, step_value in milestone_points:
+        my = top + 7
+        parts.append(
+            f'<path class="milestone-marker" data-step="{step_value:.0f}" '
+            f'd="M{mx:.1f} {my - marker_size:.1f} L{mx + marker_size:.1f} {my:.1f} '
+            f'L{mx:.1f} {my + marker_size:.1f} L{mx - marker_size:.1f} {my:.1f} Z" '
+            'fill="#fbbf24" stroke="#0b1220" stroke-width="1">'
+            f'<title>{html_escape(label)} · step {step_value:.0f}</title></path>'
         )
     lx = left
     legend_y = 12 if compact else 22
@@ -4873,6 +4903,7 @@ def _web_sections(state: Dict[str, Any]) -> Dict[str, str]:
     semantic_step = state.get("semantic_step")
     semantic_hist = state.get("semantic_hist", [])
     saved_predictions = state.get("saved_predictions", [])
+    milestones = state.get("milestones", [])
     step = state["step"]
     latest_train = state["latest_train"]
     latest_val = state["latest_val"]
@@ -5074,6 +5105,7 @@ def _web_sections(state: Dict[str, Any]) -> Dict[str, str]:
             width=260,
             height=140,
             compact=True,
+            milestones=milestones,
         )
     )
 
@@ -5206,6 +5238,7 @@ def _web_sections(state: Dict[str, Any]) -> Dict[str, str]:
         [("train", "#38bdf8", train_hist), ("val", "#a78bfa", val_hist)],
         title="loss",
         ylabel="loss",
+        milestones=milestones,
     )
     lr_plot = _web_svg_chart(
         [("lr", "#fbbf24", lr_hist)],
@@ -5290,6 +5323,29 @@ def _web_sections(state: Dict[str, Any]) -> Dict[str, str]:
     else:
         saved_html = '<div class="muted">No saved results yet. Use Save result in the Playground.</div>'
 
+    if milestones:
+        ms_rows = []
+        for item in milestones:
+            meta = item.get("metrics") or {}
+            sem = meta.get("semantic_accuracy")
+            space_rate = meta.get("space_rate", item.get("space_rate"))
+            ms_rows.append(
+                '<div class="milestone-chip" data-step="' + str(item.get("step", "")) + '">'
+                '<div class="ms-name">' + html_escape(str(item.get("label") or item.get("name") or "milestone")) + '</div>'
+                '<div class="ms-meta">step ' + str(item.get("step", "?")) +
+                ' · sem ' + (f"{sem * 100:.0f}%" if sem is not None else "–") +
+                ' · spacing ' + (f"{space_rate * 100:.0f}%" if space_rate is not None else "–") +
+                ' · β1 ' + str(item.get("max_betti1", 0)) +
+                ' · rank ' + (f"{item['effective_rank']:.2f}" if item.get("effective_rank") is not None else "–") +
+                '</div></div>'
+            )
+        milestones_html = (
+            '<div class="milestone-list">' + "".join(ms_rows) + '</div>'
+            '<div class="muted" style="margin-top:8px">Diamonds on the loss plots mark these steps; hover a diamond for its label.</div>'
+        )
+    else:
+        milestones_html = '<div class="muted">No milestones yet. They are created automatically (spacing, content-quality, loss) or via Control → Save milestone now.</div>'
+
     return {
         "header": header,
         "topstats": topstats,
@@ -5306,6 +5362,7 @@ def _web_sections(state: Dict[str, Any]) -> Dict[str, str]:
         "examples": examples_html,
         "semantic": semantic_html,
         "saved": saved_html,
+        "milestones": milestones_html,
     }
 
 
@@ -9590,10 +9647,16 @@ function renderControl(data) {
   else if (gpuVal) gpuVal.textContent = 'unavailable (CPU backend)';
   const resources = document.getElementById('control-resources');
   if (resources) {
+    const urls = data.urls || {};
+    const urlBits = [];
+    if (urls.local) urlBits.push('<span class="atlas-badge">local</span> ' + escapeControl(urls.local));
+    (urls.lan || []).forEach(url => urlBits.push('<span class="atlas-badge">LAN</span> ' + escapeControl(url)));
+    if (urls.public) urlBits.push('<span class="atlas-badge other">public</span> ' + escapeControl(urls.public));
     resources.innerHTML = '<b>resources</b> · backend ' + escapeControl(res.backend || 'CPU') +
       ' · CPUs ' + (res.cores_active || '?') + '/' + (res.cores_total || '?') +
       (res.memory_rss ? ' · RSS ' + (res.memory_rss / 1024 / 1024 / 1024).toFixed(2) + ' GB' : '') +
-      (res.gpu && res.gpu.length ? '<br>GPU: ' + res.gpu.map(g => escapeControl(g.name) + ' (' + g.memory_used_mb + '/' + g.memory_total_mb + ' MB, ' + g.utilization + '%)').join(' · ') : '');
+      (res.gpu && res.gpu.length ? '<br>GPU: ' + res.gpu.map(g => escapeControl(g.name) + ' (' + g.memory_used_mb + '/' + g.memory_total_mb + ' MB, ' + g.utilization + '%)').join(' · ') : '') +
+      (urlBits.length ? '<br><b>access</b> · ' + urlBits.join(' · ') : '');
   }
   const list = document.getElementById('control-milestones');
   if (list) {
@@ -10247,6 +10310,7 @@ def _web_page(sections: Dict[str, str], live: bool, static: bool = False, atlas_
         f'<div class="panel"><h2>loss</h2><div id="loss_plot">{sec("loss_plot")}</div></div>'
         f'<div class="panel"><h2>learning rate</h2><div id="lr_plot">{sec("lr_plot")}</div></div>'
         '</div>'
+        f'<div class="panel"><h2>milestones</h2><div id="milestones">{sec("milestones")}</div></div>'
         f'<div class="panel"><h2>semantic accuracy</h2><div id="semantic_plot">{sec("semantic_plot")}</div></div>'
         '</section>'
         '<section class="tab-pane" id="pane-semantic">'
@@ -10305,6 +10369,23 @@ def _web_page(sections: Dict[str, str], live: bool, static: bool = False, atlas_
         + scripts
         + "</body></html>"
     )
+
+def _public_ip(timeout: float = 2.5) -> Optional[str]:
+    endpoints = (
+        "https://api.ipify.org",
+        "https://ifconfig.me/ip",
+        "https://icanhazip.com",
+    )
+    for endpoint in endpoints:
+        try:
+            with urllib.request.urlopen(endpoint, timeout=timeout) as response:
+                value = response.read(64).decode("utf-8", errors="ignore").strip()
+            if value and len(value) <= 45 and " " not in value:
+                return value
+        except Exception:
+            continue
+    return None
+
 
 def _local_lan_urls(port: int) -> List[str]:
     urls = set()
@@ -10371,6 +10452,7 @@ class LiveWebDashboard:
         self.url: Optional[str] = None
         self.host: str = "0.0.0.0"
         self.lan_urls: List[str] = []
+        self.public_url: Optional[str] = None
 
     def update(self, **state: Any) -> None:
         full = {
@@ -10409,6 +10491,10 @@ class LiveWebDashboard:
                 self._manual_semantic = None
                 self._manual_semantic_step = None
         full["saved_predictions"] = list(self.saved_predictions)
+        try:
+            full["milestones"] = list_milestones(self.run_dir)
+        except Exception:
+            full["milestones"] = []
         sections = _web_sections(full)
         with self._lock:
             self._sections = sections
@@ -10515,6 +10601,10 @@ class LiveWebDashboard:
             self.saved_predictions.append(record)
             state = dict(self._state)
             state["saved_predictions"] = list(self.saved_predictions)
+            try:
+                state["milestones"] = list_milestones(self.run_dir)
+            except Exception:
+                state["milestones"] = []
             self._state = state
             self._sections = _web_sections(state)
             self._updated = now()
@@ -10596,6 +10686,11 @@ class LiveWebDashboard:
             if "gpu_percent" in payload:
                 self.control["gpu_percent"] = payload["gpu_percent"]
             self.control["resources"] = resource_status(self.training_thread_id)
+            self.control["urls"] = {
+                "local": self.url,
+                "lan": list(self.lan_urls or []),
+                "public": self.public_url,
+            }
             return dict(self.control)
 
     def save_manual_milestone(self, name: Optional[str] = None) -> Dict[str, Any]:
@@ -10832,6 +10927,11 @@ class LiveWebDashboard:
                         control = dict(dashboard.control)
                     control["milestones"] = dashboard.milestones()
                     control["resources"] = resource_status(dashboard.training_thread_id)
+                    control["urls"] = {
+                        "local": dashboard.url,
+                        "lan": list(dashboard.lan_urls or []),
+                        "public": dashboard.public_url,
+                    }
                     body = json.dumps(control, ensure_ascii=True)
                     ctype = "application/json"
                 elif parsed.path == "/milestones":
@@ -10987,10 +11087,15 @@ class LiveWebDashboard:
         self.url = f"http://127.0.0.1:{self.port}/"
         if self.host in ("0.0.0.0", "::", ""):
             self.lan_urls = _local_lan_urls(self.port)
+            public = _public_ip()
+            self.public_url = f"http://{public}:{self.port}/" if public else None
         elif self.host not in ("127.0.0.1", "localhost"):
             self.lan_urls = [f"http://{self.host}:{self.port}/"]
+            public = _public_ip()
+            self.public_url = f"http://{public}:{self.port}/" if public else None
         else:
             self.lan_urls = []
+            self.public_url = None
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         return self.url
@@ -11646,9 +11751,18 @@ def run_training(args: argparse.Namespace) -> None:
     dashboard.web_url = web.url
     if web.url:
         shown_urls = [web.url] + [url for url in (web.lan_urls or []) if url != web.url]
+        if web.public_url and web.public_url not in shown_urls:
+            shown_urls.append(web.public_url)
         exposure = ""
         if web.host in ("0.0.0.0", "::", ""):
-            exposure = "\nLAN exposure is enabled by default (no authentication). Use --web-host 127.0.0.1 for local-only."
+            exposure = (
+                "\nLAN exposure is enabled by default (no authentication). "
+                "Use --web-host 127.0.0.1 for local-only."
+            )
+            if web.public_url:
+                exposure += (
+                    "\nPublic URL requires router port forwarding / firewall opening for this port."
+                )
         console.print(
             Panel(
                 Text(

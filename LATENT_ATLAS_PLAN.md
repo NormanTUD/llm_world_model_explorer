@@ -256,8 +256,9 @@ drove each change, not just the feature.
 ## Stage 4 — LAN-visible dashboard
 
 - The live dashboard now binds to `0.0.0.0` by default (`--web-host`), prints
-  the localhost URL plus discovered LAN IPv4 URLs, and shows a security warning
-  because there is no authentication.
+  the localhost URL, discovered LAN IPv4 URLs and the detected public/WAN IP,
+  and shows a security warning because there is no authentication. The public
+  URL additionally needs router port forwarding / firewall opening.
 - `--web-host 127.0.0.1` restores local-only behavior. Control endpoints
   (pause, milestone save, resource caps, predictions) share the same binding,
   so firewall/trusted-network caution is required.
@@ -286,6 +287,16 @@ drove each change, not just the feature.
   controls the size. It drives the semantic ring, semantic table and new
   quality milestones (`quality_25/50/75/90`).
 - Live examples remain a separate 30-prompt stream (`--sample-count`).
+
+## Stage 7 — milestones on the loss plot
+
+- The dashboard state now carries the stored milestone list. The sidebar mini
+  loss plot and the large loss plot mark every milestone with a gold diamond and
+  a dashed vertical step line; hovering a diamond shows its label and step.
+- The Plots tab has a milestone panel listing every stored milestone with step,
+  content quality, spacing, β1 and effective rank.
+- This is wired both for live updates and “Update now”; static reports keep the
+  markers from the last snapshot.
 
 ## Open questions / risks
 
