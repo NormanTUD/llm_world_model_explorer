@@ -3395,8 +3395,15 @@ def _web_svg_chart(
             f'<circle cx="{sx(last_x):.1f}" cy="{sy(last_y):.1f}" r="{3.2 if compact else 3.8}" '
             f'fill="#0b1220" stroke="{color}" stroke-width="2"/>'
         )
+        if not compact:
+            for x, y in pts:
+                parts.append(
+                    f'<circle class="chart-hit" cx="{sx(x):.1f}" cy="{sy(y):.1f}" r="5.5" '
+                    f'fill="transparent" pointer-events="all" style="cursor:crosshair">'
+                    f'<title>{html_escape(name)} · step {x:.0f} · {y:.5g}</title></circle>'
+                )
     marker_size = 3.0 if compact else 4.0
-    for mx, label, step_value in milestone_points:
+    for marker_index, (mx, label, step_value) in enumerate(milestone_points):
         my = top + 7
         parts.append(
             f'<path class="milestone-marker" data-step="{step_value:.0f}" '
@@ -3405,6 +3412,14 @@ def _web_svg_chart(
             'fill="#fbbf24" stroke="#0b1220" stroke-width="1">'
             f'<title>{html_escape(label)} · step {step_value:.0f}</title></path>'
         )
+        if not compact:
+            label_x = min(max(mx + 5, left + 2), left + plot_w - 92)
+            label_y = top + 15 + (marker_index % 3) * 10
+            parts.append(
+                f'<text class="milestone-label" x="{label_x:.1f}" y="{label_y:.1f}" '
+                f'font-size="8.5" fill="#fbbf24" pointer-events="none">'
+                f'{html_escape(label[:26])}</text>'
+            )
     lx = left
     legend_y = 12 if compact else 22
     for name, color, _ in prepared:
@@ -3431,7 +3446,15 @@ def _web_svg_chart(
             f'{html_escape(ylabel)}</text>'
         )
     parts.append("</svg>")
-    return "".join(parts)
+    inner = "".join(parts)
+    if compact:
+        return inner
+    return (
+        '<div class="chart-interactive">'
+        '<button type="button" class="chart-reset" title="reset zoom">reset zoom</button>'
+        + inner
+        + '</div>'
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -5847,6 +5870,7 @@ def _web_sections(state: Dict[str, Any]) -> Dict[str, str]:
         [("lr", "#fbbf24", lr_hist)],
         title="learning rate",
         ylabel="lr",
+        milestones=milestones,
     )
     semantic_points = [(s, acc * 100.0) for s, acc, _, _ in semantic_hist]
     semantic_plot = _web_svg_chart(
@@ -5856,6 +5880,7 @@ def _web_sections(state: Dict[str, Any]) -> Dict[str, str]:
         height=300,
         y_min=0.0,
         y_max=100.0,
+        milestones=milestones,
     )
 
     if examples:
@@ -6233,6 +6258,13 @@ body {
 .badge.bad { background: rgba(69,10,10,.8); color: var(--bad); border: 1px solid #991b1b; }
 .muted { color: var(--dim); font-style: italic; }
 .chart { width: 100%; height: auto; display: block; }
+.chart-interactive { position: relative; border-radius: 12px; overflow: hidden; }
+.chart-interactive svg.chart { cursor: grab; touch-action: none; }
+.chart-interactive.dragging svg.chart { cursor: grabbing; }
+.chart-reset { position: absolute; top: 7px; right: 7px; z-index: 3; border: 1px solid rgba(148,163,184,.25); background: rgba(2,6,23,.72); color: #cbd5e1; border-radius: 7px; padding: 3px 7px; font-family: var(--mono); font-size: 8px; letter-spacing: .06em; opacity: 0; transition: opacity .15s ease; cursor: pointer; }
+.chart-interactive:hover .chart-reset { opacity: 1; }
+.chart-reset:hover { border-color: rgba(56,189,248,.5); color: #f8fafc; }
+.milestone-label { font-family: var(--mono); paint-order: stroke; stroke: rgba(2,6,23,.9); stroke-width: 2.5px; stroke-linejoin: round; }
 .semantic-head { margin-bottom: 10px; color: var(--text); font-weight: 700; }
 .semantic-summary { display: flex; flex-direction: column; gap: 7px; margin-bottom: 14px; }
 .semantic-score { font-size: 22px; font-weight: 800; color: #f8fafc; }
@@ -6319,6 +6351,7 @@ async function tick() {
       const el = document.getElementById(id);
       if (el) { el.innerHTML = html; cache[id] = html; }
     }
+    if (window.initInteractiveCharts) window.initInteractiveCharts();
     if (data.live) setTimeout(tick, 1000);
   } catch (err) {
     setTimeout(tick, 2000);
@@ -6342,6 +6375,7 @@ async function refreshCurrent() {
         const el = document.getElementById(id);
         if (el) { el.innerHTML = html; cache[id] = html; }
       }
+      if (window.initInteractiveCharts) window.initInteractiveCharts();
       if (status) status.textContent = 'updated at ' + new Date().toLocaleTimeString();
     }
   } catch (err) {
@@ -6355,6 +6389,73 @@ const refreshButton = document.getElementById('refresh-button');
 if (refreshButton) refreshButton.addEventListener('click', refreshCurrent);
 """
 
+
+CHART_JS = r"""
+function initInteractiveCharts(root) {
+  (root || document).querySelectorAll('.chart-interactive').forEach(box => {
+    if (box.dataset.chartBound === '1') return;
+    const svg = box.querySelector('svg.chart');
+    if (!svg) return;
+    const original = (svg.getAttribute('viewBox') || '').split(/\s+/).map(Number);
+    if (original.length !== 4 || original.some(value => Number.isNaN(value))) return;
+    box.dataset.chartBound = '1';
+    const [ox, oy, ow, oh] = original;
+    const reset = box.querySelector('.chart-reset');
+    let dragging = false, lastX = 0, lastY = 0;
+    function resetView() {
+      svg.setAttribute('viewBox', original.join(' '));
+      box.classList.remove('dragging');
+    }
+    function zoomAt(event, factor) {
+      const rect = svg.getBoundingClientRect();
+      if (!rect.width || !rect.height) return;
+      const vb = svg.viewBox.baseVal;
+      const px = Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width));
+      const py = Math.min(1, Math.max(0, (event.clientY - rect.top) / rect.height));
+      const mx = vb.x + px * vb.width;
+      const my = vb.y + py * vb.height;
+      const nw = Math.min(ow, Math.max(ow * 0.025, vb.width * factor));
+      const nh = Math.min(oh, Math.max(oh * 0.025, vb.height * factor));
+      svg.setAttribute('viewBox', (mx - px * nw) + ' ' + (my - py * nh) + ' ' + nw + ' ' + nh);
+    }
+    if (reset) reset.addEventListener('click', resetView);
+    svg.addEventListener('wheel', event => {
+      event.preventDefault();
+      zoomAt(event, event.deltaY < 0 ? 0.82 : 1.22);
+    }, { passive: false });
+    svg.addEventListener('pointerdown', event => {
+      if (event.button !== 0) return;
+      dragging = true;
+      lastX = event.clientX;
+      lastY = event.clientY;
+      box.classList.add('dragging');
+      try { svg.setPointerCapture(event.pointerId); } catch (err) {}
+    });
+    svg.addEventListener('pointermove', event => {
+      if (!dragging) return;
+      const rect = svg.getBoundingClientRect();
+      if (!rect.width || !rect.height) return;
+      const vb = svg.viewBox.baseVal;
+      const dx = (event.clientX - lastX) / rect.width * vb.width;
+      const dy = (event.clientY - lastY) / rect.height * vb.height;
+      svg.setAttribute('viewBox', (vb.x - dx) + ' ' + (vb.y - dy) + ' ' + vb.width + ' ' + vb.height);
+      lastX = event.clientX;
+      lastY = event.clientY;
+    });
+    function endDrag(event) {
+      dragging = false;
+      box.classList.remove('dragging');
+      try { svg.releasePointerCapture(event.pointerId); } catch (err) {}
+    }
+    svg.addEventListener('pointerup', endDrag);
+    svg.addEventListener('pointercancel', endDrag);
+    svg.addEventListener('dblclick', resetView);
+  });
+}
+window.initInteractiveCharts = initInteractiveCharts;
+document.addEventListener('DOMContentLoaded', () => initInteractiveCharts());
+setTimeout(() => initInteractiveCharts(), 80);
+"""
 
 PLAYGROUND_HTML = """ 
 <div class="playground-grid">
@@ -6513,6 +6614,7 @@ async function savePlaygroundResult() {
         const el = document.getElementById(id);
         if (el) el.innerHTML = html;
       }
+      if (window.initInteractiveCharts) window.initInteractiveCharts();
       if (statusEl) statusEl.textContent = 'saved as ' + name;
     }
   } catch (err) {
@@ -7139,16 +7241,26 @@ const Atlas = (function () {
     const plotW = Math.max(10, w - left - right), plotH = Math.max(10, h - top - bottom);
     const points = series.flatMap(item => item.points);
     if (!points.length) return;
-    let xMin = opts.xMin == null ? Math.min.apply(null, points.map(p => p[0])) : opts.xMin;
-    let xMax = opts.xMax == null ? Math.max.apply(null, points.map(p => p[0])) : opts.xMax;
-    let yMin = opts.yMin == null ? Math.min.apply(null, points.map(p => p[1])) : opts.yMin;
-    let yMax = opts.yMax == null ? Math.max.apply(null, points.map(p => p[1])) : opts.yMax;
-    if (xMax - xMin < 1e-9) xMax = xMin + 1;
-    if (yMax - yMin < 1e-9) { yMin -= 0.5; yMax += 0.5; }
-    if (opts.yMin == null) { const pad = (yMax - yMin) * 0.08; yMin -= pad; }
-    if (opts.yMax == null) { const pad = (yMax - yMin) * 0.08; yMax += pad; }
+    let dataXMin = opts.xMin == null ? Math.min.apply(null, points.map(p => p[0])) : opts.xMin;
+    let dataXMax = opts.xMax == null ? Math.max.apply(null, points.map(p => p[0])) : opts.xMax;
+    let dataYMin = opts.yMin == null ? Math.min.apply(null, points.map(p => p[1])) : opts.yMin;
+    let dataYMax = opts.yMax == null ? Math.max.apply(null, points.map(p => p[1])) : opts.yMax;
+    if (dataXMax - dataXMin < 1e-9) dataXMax = dataXMin + 1;
+    if (dataYMax - dataYMin < 1e-9) { dataYMin -= 0.5; dataYMax += 0.5; }
+    if (opts.yMin == null) { const pad = (dataYMax - dataYMin) * 0.08; dataYMin -= pad; }
+    if (opts.yMax == null) { const pad = (dataYMax - dataYMin) * 0.08; dataYMax += pad; }
+    let view = canvas._atlasView;
+    if (!view || opts.resetView) {
+      view = { xMin: dataXMin, xMax: dataXMax, yMin: dataYMin, yMax: dataYMax, zoomed: false };
+      canvas._atlasView = view;
+    }
+    if (!view.zoomed) {
+      view.xMin = dataXMin; view.xMax = dataXMax; view.yMin = dataYMin; view.yMax = dataYMax;
+    }
+    const xMin = view.xMin, xMax = view.xMax, yMin = view.yMin, yMax = view.yMax;
     const sx = x => left + (x - xMin) / (xMax - xMin) * plotW;
     const sy = y => top + plotH - (y - yMin) / (yMax - yMin) * plotH;
+    canvas._atlasRedraw = () => drawLineChart(canvas, series, opts);
     // grid, axes, y ticks
     ctx.save();
     ctx.strokeStyle = 'rgba(148,163,184,.10)';
@@ -7215,6 +7327,32 @@ const Atlas = (function () {
         });
       }
     });
+    // milestone markers + labels
+    canvas._atlasMilestones = [];
+    (opts.milestones || []).forEach((item, index) => {
+      const markerStep = Number(item.step);
+      if (!Number.isFinite(markerStep) || markerStep < xMin || markerStep > xMax) return;
+      const mx = sx(markerStep);
+      const label = String(item.label || item.name || 'milestone');
+      ctx.save();
+      ctx.strokeStyle = 'rgba(251,191,36,.22)';
+      ctx.lineWidth = 1;
+      ctx.setLineDash([3, 4]);
+      ctx.beginPath(); ctx.moveTo(mx, top); ctx.lineTo(mx, top + plotH); ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle = '#fbbf24';
+      ctx.beginPath();
+      ctx.moveTo(mx, top + 2); ctx.lineTo(mx + 4, top + 7); ctx.lineTo(mx, top + 12); ctx.lineTo(mx - 4, top + 7);
+      ctx.closePath(); ctx.fill();
+      ctx.font = '7.5px ui-monospace, monospace';
+      ctx.textAlign = 'left'; ctx.textBaseline = 'top';
+      ctx.fillStyle = 'rgba(251,191,36,.92)';
+      const labelX = Math.min(mx + 6, left + plotW - 80);
+      const labelY = top + 2 + (index % 3) * 9;
+      ctx.fillText(label.slice(0, 24), labelX, labelY);
+      ctx.restore();
+      canvas._atlasMilestones.push({ x: mx, step: markerStep, label });
+    });
     // x ticks
     ctx.fillStyle = '#64748b'; ctx.font = '8px ui-monospace, monospace';
     ctx.textAlign = 'center'; ctx.textBaseline = 'top';
@@ -7240,11 +7378,19 @@ const Atlas = (function () {
       });
     });
     canvas._atlasLine = hitPoints;
+    canvas._atlasBase = { xMin: dataXMin, xMax: dataXMax, yMin: dataYMin, yMax: dataYMax };
     if (!canvas._atlasLineBound) {
       canvas._atlasLineBound = true;
       canvas.addEventListener('mousemove', event => {
         const rect = canvas.getBoundingClientRect();
         const x = event.clientX - rect.left, y = event.clientY - rect.top;
+        const milestone = (canvas._atlasMilestones || []).find(item =>
+          Math.abs(item.x - x) <= 9 && y >= top && y <= top + plotH
+        );
+        if (milestone) {
+          showTooltip(event, '<b>milestone</b><br>' + esc(milestone.label) + '<br>step ' + esc(fmt(milestone.step, 0)));
+          return;
+        }
         let best = null, bestDist = 260;
         for (const point of canvas._atlasLine || []) {
           const dist = (point.x - x) ** 2 + (point.y - y) ** 2;
@@ -7254,6 +7400,66 @@ const Atlas = (function () {
         else hideTooltip();
       });
       canvas.addEventListener('mouseleave', hideTooltip);
+    }
+    if (!canvas._atlasZoomBound) {
+      canvas._atlasZoomBound = true;
+      canvas.title = 'wheel: zoom · drag: pan · double-click: reset';
+      let dragging = false, lastX = 0, lastY = 0;
+      canvas.addEventListener('wheel', event => {
+        const view = canvas._atlasView;
+        if (!view) return;
+        event.preventDefault();
+        const rect = canvas.getBoundingClientRect();
+        if (!rect.width || !rect.height) return;
+        const px = clamp((event.clientX - rect.left) / rect.width, 0, 1);
+        const py = clamp((event.clientY - rect.top) / rect.height, 0, 1);
+        const xSpan = view.xMax - view.xMin;
+        const ySpan = view.yMax - view.yMin;
+        const base = canvas._atlasBase || { xMin: view.xMin, xMax: view.xMax, yMin: view.yMin, yMax: view.yMax };
+        const factor = event.deltaY < 0 ? 0.82 : 1.22;
+        const nextX = clamp(xSpan * factor, (base.xMax - base.xMin) * 0.01, (base.xMax - base.xMin) * 4);
+        const nextY = clamp(ySpan * factor, (base.yMax - base.yMin) * 0.01, (base.yMax - base.yMin) * 4);
+        const mx = view.xMin + px * xSpan;
+        const my = view.yMin + py * ySpan;
+        view.xMin = mx - px * nextX;
+        view.xMax = mx + (1 - px) * nextX;
+        view.yMin = my - py * nextY;
+        view.yMax = my + (1 - py) * nextY;
+        view.zoomed = true;
+        if (canvas._atlasRedraw) canvas._atlasRedraw();
+      }, { passive: false });
+      canvas.addEventListener('mousedown', event => {
+        if (event.button !== 0) return;
+        dragging = true;
+        lastX = event.clientX;
+        lastY = event.clientY;
+        canvas.style.cursor = 'grabbing';
+        hideTooltip();
+      });
+      window.addEventListener('mousemove', event => {
+        if (!dragging) return;
+        const view = canvas._atlasView;
+        if (!view) return;
+        const rect = canvas.getBoundingClientRect();
+        if (!rect.width || !rect.height) return;
+        const dx = (event.clientX - lastX) / rect.width * (view.xMax - view.xMin);
+        const dy = (event.clientY - lastY) / rect.height * (view.yMax - view.yMin);
+        view.xMin -= dx; view.xMax -= dx;
+        view.yMin -= dy; view.yMax -= dy;
+        view.zoomed = true;
+        lastX = event.clientX;
+        lastY = event.clientY;
+        if (canvas._atlasRedraw) canvas._atlasRedraw();
+      });
+      window.addEventListener('mouseup', () => {
+        if (!dragging) return;
+        dragging = false;
+        canvas.style.cursor = 'crosshair';
+      });
+      canvas.addEventListener('dblclick', () => {
+        canvas._atlasView = null;
+        if (canvas._atlasRedraw) canvas._atlasRedraw();
+      });
     }
   }
 
@@ -10495,7 +10701,8 @@ function drawMilestoneBigPlot() {
   window.Atlas.drawLineChart(canvas, series, {
     height: 300, xMin: 0, xMax: Math.max(1, ...milestoneList.map(m => m.step)),
     yMin: metric === 'val_loss' ? null : 0,
-    xlabel: 'step', ylabel: metric.replace(/_/g, ' ')
+    xlabel: 'step', ylabel: metric.replace(/_/g, ' '),
+    milestones: milestoneList
   });
 }
 async function loadMilestones() {
@@ -11060,6 +11267,7 @@ def _web_page(sections: Dict[str, str], live: bool, static: bool = False, atlas_
     )
 
     scripts = f"<script>{TABS_JS}</script>"
+    scripts += f"<script>{CHART_JS}</script>"
     if not static:
         scripts += f"<script>{WEB_JS}</script>"
     if atlas_data is not None:
