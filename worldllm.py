@@ -3341,6 +3341,37 @@ def run_random_sequence_check(
     }
 
 
+def complete_semantic_prediction(
+    params: Dict[str, np.ndarray],
+    model_config: ModelConfig,
+    tokenizer: WordTokenizer,
+    prompt: str,
+    seed: int,
+    max_words: int = 6,
+) -> str:
+    """Generate until a dot or conjunction, then return the first clause."""
+    rng = _np.random.default_rng(seed)
+    continuation, _words = generate_for_prompt(
+        params,
+        model_config,
+        tokenizer,
+        prompt,
+        max_words=max_words,
+        temperature=0.0,
+        top_k=0,
+        rng=rng,
+    )
+    full = (prompt + " " + continuation).strip()
+    match = re.search(r"\.|\band\b", full)
+    if match:
+        full = full[: match.start()].strip()
+    if not full:
+        return (prompt + ".").strip()
+    if not full.endswith("."):
+        full += "."
+    return full
+
+
 def run_semantic_check(
     params: Dict[str, np.ndarray],
     model_config: ModelConfig,
@@ -3383,16 +3414,41 @@ def run_semantic_check(
             )
             prediction = candidates[0]["token"] if candidates else ""
             correct, rule = evaluate_semantic(context, test_type, subject, prediction)
-            for candidate in candidates:
+            # A word such as "not" cannot be judged alone: it negates the
+            # remainder of the clause. Extend until a dot/and and check the
+            # full ontology statement instead.
+            if candidates and not correct:
+                extended = complete_semantic_prediction(
+                    params, model_config, tokenizer,
+                    prompt + " " + prediction, seed + i * 131, max_words=6,
+                )
+                full_ok, full_summary, _clauses = evaluate_text(extended, "", context)
+                correct = bool(full_ok)
+                rule = full_summary
+                prediction = extended[len(prompt):].strip() if extended.startswith(prompt) else extended
+            for candidate_index, candidate in enumerate(candidates):
                 candidate_ok, candidate_rule = evaluate_semantic(
                     context, test_type, subject, candidate["token"]
                 )
+                completion = None
+                if not candidate_ok:
+                    extended = complete_semantic_prediction(
+                        params, model_config, tokenizer,
+                        prompt + " " + candidate["token"],
+                        seed + i * 131 + candidate_index + 1,
+                        max_words=6,
+                    )
+                    full_ok, full_summary, _clauses = evaluate_text(extended, "", context)
+                    candidate_ok = bool(full_ok)
+                    candidate_rule = full_summary
+                    completion = extended[len(prompt):].strip() if extended.startswith(prompt) else extended
                 alternatives.append(
                     {
                         "token": candidate["token"],
                         "p": candidate["p"],
                         "correct": bool(candidate_ok),
                         "rule": candidate_rule,
+                        "completion": completion,
                     }
                 )
         any_correct = any(item.get("correct") for item in alternatives) if alternatives else bool(correct)
@@ -6934,12 +6990,15 @@ def _web_sections(state: Dict[str, Any]) -> Dict[str, str]:
             bucket[1] += 1 if ok else 0
             bucket[2] += 1 if any_ok else 0
             row_class = "semantic-wrong" if not ok else ""
-            alt_badges = " ".join(
-                f'<span class="atlas-badge {("self" if alt.get("correct") else "other")}">'
-                f'{html_escape(str(alt.get("token", "?")))} '
-                f'<small>{float(alt.get("p", 0)) * 100:.0f}%</small></span>'
-                for alt in alternatives[:5]
-            ) or '<span class="muted">–</span>'
+            def alt_badge(alt):
+                completion = alt.get("completion")
+                title = f' title="{html_escape(str(completion))}"' if completion else ""
+                return (
+                    f'<span class="atlas-badge {("self" if alt.get("correct") else "other")}"{title}>'
+                    f'{html_escape(str(alt.get("token", "?")))} '
+                    f'<small>{float(alt.get("p", 0)) * 100:.0f}%</small></span>'
+                )
+            alt_badges = " ".join(alt_badge(alt) for alt in alternatives[:5]) or '<span class="muted">–</span>'
             rows.append(
                 f'<tr class="{row_class}"><td class="num">{i}</td>'
                 f'<td><span class="atlas-badge">{html_escape(category)}</span></td>'

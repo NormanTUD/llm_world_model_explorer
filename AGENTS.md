@@ -134,6 +134,8 @@ Semantic checker standards:
 - `is_a`, `not_a`, `not_every`, `can`, `cannot`, `has`, `property`, conditional,
   chains and conjunctions must all be handled.
 - Resolve `it`/`they` from the previous subject.
+- A bare negator such as `not` is not a complete answer. Semantic probing must
+  continue to a dot or `and` and check the resulting clause against the ontology.
 - `X is Y so it is Z` is **premise + conclusion**. If the premise is not in the
   ontology but the conclusion follows from the premise, report the premise as
   `unknown` and the conclusion as valid/conditional, never both as “no matching

@@ -262,3 +262,12 @@ with the opencode todo list.
       update titles and redraw in place.
 - [x] Search “adjacency” auto-opens the World-model lab and auto-loads the
       Atlas snapshot if needed.
+
+## 23. Semantic checks with negators
+
+- [x] If a semantic probe predicts `not` (or another incomplete continuation),
+      the debug/semantic path generates until a dot or `and` and evaluates the
+      full clause with `evaluate_text`.
+- [x] Top-1 and top-5 candidates carry the completed continuation, so a bare
+      `not` is no longer judged as the whole answer.
+- [x] Exposed candidate completions as hover titles in the semantic table.

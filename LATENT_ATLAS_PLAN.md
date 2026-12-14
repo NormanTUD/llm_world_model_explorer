@@ -519,6 +519,13 @@ drove each change, not just the feature.
 - Ten labelled matrices now expose direct graph structure, internal kNN,
   MLP-neuron structure and model read-out side by side.
 
+## Stage 29 — semantic continuation for negators
+
+- Semantic checks now complete a predicted negator/partial clause until a dot or
+  `and` and validate the full ontology statement.
+- Candidate completions are exposed in the UI as hover titles.
+- This avoids treating `not` as a wrong standalone next-word prediction.
+
 ## Open questions / risks
 
 - Tiny model may not encode much; be honest and show random-model baseline.
