@@ -139,6 +139,12 @@ itself with `--resume`, and restores the same run/port. The browser notices the
 new build version on its next `/state` poll and reloads automatically, preserving
 the hash route. Use `--no-auto-reload` to disable the process restart.
 
+The top bar also has a **Git pull** button. It runs `git pull --ff-only` in the
+repo containing `worldllm.py`, shows a spinner, reports “Already up to date” or
+the pull/error output, and waits for the new server build before reloading the
+same hash view. A dirty tree, detached HEAD or offline remote is reported in the
+overlay instead of being hidden.
+
 The interface uses a persistent left sidebar with a mini loss plot and grouped navigation, plus a sticky top bar with the run status, live metric chips and an **Update now** button. The button regenerates examples and semantic checks immediately from the current model snapshot, without waiting for the next sample interval.
 
 - **Overview:** content-quality/health banner, a loss-stagnation diagnosis with concrete next actions (LR, regularisation, best checkpoint, data/curriculum, capacity), semantic-accuracy ring, training trend, best value/step and all metric cards,
@@ -252,6 +258,13 @@ scientific instrument for the internals of the current model snapshot:
   affinity and process memory, and inspect current CPU/RSS/GPU availability.
   “Update now” also writes `dashboard_state.json` and a full
   `latest_snapshot.json` (atlas + parameter/activation/TDA stats) to the run.
+
+The **Braid analysis** tab (sidebar *Interpret*) turns tokens into strands and
+layers into time. It computes real high-dimensional residual distances, speeds,
+paths and layer-wise statistics, then displays the strands in PCA space with
+layer as the vertical/time axis plus a 2-D PC1-vs-time braid diagram. Projected
+crossings are listed separately from full-dimensional distance changes, and a
+plain-English guide explains how to read the braid.
 
 The **Grid topology** tab (sidebar *Interpret*) pushes a residual grid through selected attention + MLP blocks and shows the resulting cloud, Rips β0/β1 curves, **exact H0/H1 barcodes** and persistence landscapes. Two modes:
 

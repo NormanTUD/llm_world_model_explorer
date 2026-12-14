@@ -70,6 +70,11 @@ The user wants a scientific instrument that is also pleasant to use.
 - Provide a global search (`Ctrl/Cmd+K`) over tabs, Atlas subtabs and key cards.
   Selecting a result must navigate to the view and highlight the target card;
   update the URL hash as well.
+- Braid analysis must compute its reported distances/speeds in the real
+  high-dimensional residual states, use PCA only for display, make layer/time
+  the new axis, and explain in lay English that crossings depend on projection.
+- Provide a GUI **Git pull** action with visible spinner, “already up to date”
+  and error output, and reload the same hash view after the new build is active.
 - Explain arrows/graphs. A beautiful graph the user cannot interpret is a bug.
   Graphs must use the available canvas; do not let force-layout outliers squeeze
   the useful structure into a tiny corner.

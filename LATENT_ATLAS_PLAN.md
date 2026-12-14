@@ -526,6 +526,21 @@ drove each change, not just the feature.
 - Candidate completions are exposed in the UI as hover titles.
 - This avoids treating `not` as a wrong standalone next-word prediction.
 
+## Stage 30 — braid analysis
+
+- Added a token-strand braid view with layer/time as a new dimension.
+- Computes real high-dimensional moves, paths, norms and separations; PCA is
+  used only for the 3-D/2-D visualisation.
+- Projected crossing events, token paths and per-layer tables are shown with a
+  layperson explanation and a projection-dependence caveat.
+
+## Stage 31 — GUI git pull
+
+- Added a top-bar Git pull button using `git pull --ff-only` in the script repo.
+- Added a modal spinner/status overlay for success, up-to-date and error paths.
+- Changed pulls wait for the new `/state` build version before reloading the same
+  hash route.
+
 ## Open questions / risks
 
 - Tiny model may not encode much; be honest and show random-model baseline.

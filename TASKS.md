@@ -271,3 +271,22 @@ with the opencode todo list.
 - [x] Top-1 and top-5 candidates carry the completed continuation, so a bare
       `not` is no longer judged as the whole answer.
 - [x] Exposed candidate completions as hover titles in the semantic table.
+
+## 24. Braid analysis tab
+
+- [x] New **Braid analysis** tab with token strands and layer as time.
+- [x] Computes real high-dimensional residual distances, speeds, paths,
+      per-layer norms/pair distances, and PC1-order crossing events.
+- [x] Displays 3-D PCA+time braid, 2-D PC1-vs-time braid, crossing table, token
+      path table and layer table.
+- [x] Plain-English explanation of strands, time, crossings and projection limits.
+- [x] Search entry for braid/token/time/PCA.
+
+## 25. GUI git pull
+
+- [x] Top-bar **Git pull** button runs `git pull --ff-only` in the script repo.
+- [x] Overlay shows spinner, pull output, “Already up to date”, or clear failure
+      text (dirty tree, offline, no git).
+- [x] After changes, waits for `/state` to report the new build, then reloads the
+      same hash view automatically.
+- [x] Verified up-to-date path, error-safe rendering and reload-on-change path.

@@ -62,10 +62,11 @@ _VERSION_FILES = (
 )
 
 
-def code_version() -> str:
+def code_version(root: Optional[pathlib.Path] = None) -> str:
+    base = pathlib.Path(root) if root is not None else PROJECT_ROOT
     digest = hashlib.sha1()
     for name in _VERSION_FILES:
-        path = PROJECT_ROOT / name
+        path = base / name
         if path.exists():
             digest.update(name.encode("ascii", "ignore"))
             digest.update(path.read_bytes())
@@ -73,6 +74,81 @@ def code_version() -> str:
 
 
 CODE_VERSION = code_version()
+
+
+def git_pull_repository(repo_root: Optional[pathlib.Path] = None) -> Dict[str, Any]:
+    root = pathlib.Path(repo_root) if repo_root is not None else PROJECT_ROOT
+    version_before = code_version(root)
+
+    def head() -> str:
+        try:
+            return subprocess.check_output(
+                ["git", "-C", str(root), "rev-parse", "HEAD"],
+                text=True, stderr=subprocess.DEVNULL, timeout=10,
+            ).strip()
+        except Exception:
+            return ""
+
+    if not (root / ".git").exists():
+        return {
+            "ok": False, "changed": False, "status": "error",
+            "message": "No git repository found next to worldllm.py.",
+            "output": "", "version_before": version_before, "version_after": version_before,
+            "needs_reload": False,
+        }
+    if shutil.which("git") is None:
+        return {
+            "ok": False, "changed": False, "status": "error",
+            "message": "git is not installed or not on PATH.",
+            "output": "", "version_before": version_before, "version_after": version_before,
+            "needs_reload": False,
+        }
+    before = head()
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(root), "pull", "--ff-only"],
+            capture_output=True, text=True, timeout=90,
+        )
+        output = "\n".join(part for part in (result.stdout, result.stderr) if part).strip()
+        after = head()
+        version_after = code_version(root)
+        changed = bool((before and after and before != after) or version_after != version_before)
+        if result.returncode == 0:
+            if changed:
+                status = "pulled"
+                message = "Pulled new changes."
+            else:
+                status = "up_to_date"
+                message = "Already up to date."
+        else:
+            status = "error"
+            message = "git pull failed. Working tree may be dirty, detached, or offline."
+        return {
+            "ok": result.returncode == 0,
+            "changed": changed,
+            "status": status,
+            "message": message,
+            "output": output,
+            "head_before": before,
+            "head_after": after,
+            "version_before": version_before,
+            "version_after": version_after,
+            "needs_reload": bool(changed),
+        }
+    except subprocess.TimeoutExpired:
+        return {
+            "ok": False, "changed": False, "status": "error",
+            "message": "git pull timed out after 90 seconds.",
+            "output": "", "version_before": version_before, "version_after": version_before,
+            "needs_reload": False,
+        }
+    except Exception as exc:
+        return {
+            "ok": False, "changed": False, "status": "error",
+            "message": f"git pull failed: {exc}",
+            "output": "", "version_before": version_before, "version_after": version_before,
+            "needs_reload": False,
+        }
 BOOTSTRAP_ENV = "WORLDLLM_BOOTSTRAPPED"
 NO_BOOTSTRAP_ENV = "WORLDLLM_NO_BOOTSTRAP"
 PYTHON_VERSION_ENV = "WORLDLLM_PYTHON"
@@ -7562,6 +7638,7 @@ const SEARCH_ENTRIES = [
   { label: 'Raw Atlas data', tab: 'atlas', atlasSub: 'raw', keywords: 'json download export raw arrays', hint: 'Latent Atlas' },
   { label: 'Live prediction trace', tab: 'atlas', atlasSub: 'live', keywords: 'trace residual attention logit lens', hint: 'Latent Atlas' },
   { label: 'Grid topology', tab: 'grid', keywords: 'grid pushforward persistence barcode landscape movement layers', hint: 'Interpret' },
+  { label: 'Braid analysis', tab: 'braids', keywords: 'braid token movement time layers pca strands crossings trajectory', hint: 'Interpret' },
   { label: 'Grid movement', tab: 'grid', target: 'grid-results', keywords: 'movement trajectories arrows layers points', hint: 'Grid topology' },
   { label: 'Milestones', tab: 'milestones', keywords: 'milestone compare snapshots A B', hint: 'Interpret' }
 ];
@@ -12815,6 +12892,82 @@ CONTROL_HTML = r"""
 
 """
 
+GIT_JS = r"""
+let gitPullBusy = false;
+function gitPullShow(title, message, output, spinning, ok) {
+  const overlay = document.getElementById('git-pull-overlay');
+  const titleEl = document.getElementById('git-pull-title');
+  const messageEl = document.getElementById('git-pull-message');
+  const outputEl = document.getElementById('git-pull-output');
+  const spinner = document.getElementById('git-pull-spinner');
+  const close = document.getElementById('git-pull-close');
+  if (!overlay) return;
+  overlay.hidden = false;
+  if (titleEl) titleEl.textContent = title || 'Git pull';
+  if (messageEl) {
+    messageEl.textContent = message || '';
+    messageEl.className = 'git-pull-message ' + (ok === true ? 'good' : ok === false ? 'bad' : '');
+  }
+  if (outputEl) outputEl.textContent = output || '';
+  if (spinner) spinner.style.display = spinning ? 'inline-block' : 'none';
+  if (close) close.style.display = spinning ? 'none' : 'inline-block';
+  overlay.classList.toggle('busy', !!spinning);
+}
+function gitPullHide() {
+  const overlay = document.getElementById('git-pull-overlay');
+  if (overlay) overlay.hidden = true;
+}
+async function runGitPull() {
+  if (gitPullBusy) return;
+  const button = document.getElementById('git-pull-button');
+  gitPullBusy = true;
+  if (button) { button.disabled = true; button.textContent = 'Pulling …'; }
+  gitPullShow('Git pull', 'Running git pull --ff-only in the repository …', '', true, null);
+  try {
+    const res = await fetch('/git_pull', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    const data = await res.json();
+    if (!data.ok) {
+      gitPullShow('Git pull failed', data.message || 'git pull failed', data.output || '', false, false);
+      return;
+    }
+    if (!data.changed) {
+      gitPullShow('Already up to date', data.message || 'Nothing new to pull.', data.output || '', false, true);
+      return;
+    }
+    gitPullShow('Code updated', 'Waiting for the server to load the new build …', data.output || '', true, true);
+    const targetVersion = data.version_after || '';
+    const started = Date.now();
+    const waitForServer = async () => {
+      try {
+        const stateRes = await fetch('/state', { cache: 'no-store' });
+        const state = await stateRes.json();
+        if (state.version && (!targetVersion || state.version === targetVersion)) {
+          gitPullShow('Reloading', 'Loading the new build at the same view …', data.output || '', true, true);
+          setTimeout(() => location.reload(), 300);
+          return;
+        }
+      } catch (err) {}
+      if (Date.now() - started > 20000) {
+        gitPullShow('Reloading', 'Server did not report the new build in time; reloading anyway.', data.output || '', true, true);
+        setTimeout(() => location.reload(), 400);
+        return;
+      }
+      setTimeout(waitForServer, 700);
+    };
+    waitForServer();
+  } catch (err) {
+    gitPullShow('Git pull failed', 'Request failed: ' + String(err), '', false, false);
+  } finally {
+    gitPullBusy = false;
+    if (button) { button.disabled = false; button.textContent = 'Git pull'; }
+  }
+}
+const gitPullButton = document.getElementById('git-pull-button');
+if (gitPullButton) gitPullButton.addEventListener('click', runGitPull);
+const gitPullClose = document.getElementById('git-pull-close');
+if (gitPullClose) gitPullClose.addEventListener('click', gitPullHide);
+"""
+
 CONTROL_JS = r"""
 let controlState = null;
 async function controlFetch() {
@@ -12926,6 +13079,49 @@ if (topMilestoneButton) topMilestoneButton.addEventListener('click', () => {
 controlFetch();
 setInterval(controlFetch, 2000);
 
+"""
+
+BRAID_CSS = r"""
+.braid-intro { max-width: 1080px; margin-bottom: 14px; font-size: 12.5px; line-height: 1.65; color: #cbd5e1; }
+.braid-summary { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px; margin: 10px 0 14px; }
+.braid-stat { padding: 10px 12px; border: 1px solid rgba(148,163,184,.16); border-radius: 10px; background: rgba(2,6,23,.4); }
+.braid-stat span { display: block; font-family: var(--mono); font-size: 8px; letter-spacing: .1em; text-transform: uppercase; color: var(--muted); }
+.braid-stat b { display: block; margin-top: 3px; font-size: 18px; color: #f8fafc; font-variant-numeric: tabular-nums; }
+.braid-card { border: 1px solid rgba(148,163,184,.15); border-radius: 13px; background: linear-gradient(170deg, rgba(15,23,42,.8), rgba(8,14,26,.55)); padding: 13px; min-width: 0; }
+.braid-desc { margin: 3px 0 7px; font-size: 10.5px; line-height: 1.45; color: var(--muted); }
+.braid-explain { padding: 12px 14px; border: 1px solid rgba(56,189,248,.2); border-radius: 12px; background: rgba(14,165,233,.055); font-size: 12px; line-height: 1.65; color: #cbd5e1; }
+.braid-explain b { color: #f8fafc; }
+"""
+
+GIT_CSS = r"""
+.git-pull-overlay { position:fixed; inset:0; z-index:250; display:grid; place-items:center; padding:24px; background:rgba(2,6,23,.78); backdrop-filter:blur(8px); }
+.git-pull-overlay[hidden] { display:none; }
+.git-pull-box { width:min(620px,100%); padding:20px 22px; border:1px solid rgba(56,189,248,.3); border-radius:16px; background:linear-gradient(180deg,#0f172a,#0b1220); box-shadow:0 28px 80px rgba(0,0,0,.65); }
+.git-pull-title-row { display:flex; align-items:center; gap:11px; }
+.git-pull-title-row b { font-size:17px; color:#f8fafc; }
+.git-spinner { width:17px; height:17px; border-radius:50%; border:2px solid rgba(148,163,184,.25); border-top-color:#38bdf8; animation:git-spin .75s linear infinite; }
+@keyframes git-spin { to { transform:rotate(360deg); } }
+.git-pull-message { margin-top:10px; font-size:13px; line-height:1.55; color:#cbd5e1; }
+.git-pull-message.good { color:#86efac; }
+.git-pull-message.bad { color:#fda4af; }
+.git-pull-output { margin:12px 0 0; padding:10px 12px; max-height:220px; overflow:auto; border:1px solid rgba(148,163,184,.16); border-radius:10px; background:rgba(2,6,23,.65); color:#94a3b8; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:10px; line-height:1.5; white-space:pre-wrap; }
+.git-pull-output:empty { display:none; }
+.git-pull-actions { display:flex; justify-content:flex-end; margin-top:14px; }
+"""
+
+BRAID_HTML = r"""
+<div class="panel" style="margin-bottom:16px">
+  <h2>braid analysis · tokens through layers as time</h2>
+  <div class="braid-intro">
+    Each token is a strand. Each layer is the next moment in time. The strand moves through the residual stream’s original high-dimensional space; we compute real distances and speeds there, then show a PCA view so you can see the braiding. When two projected strands cross between consecutive layers, that is a projected braid crossing. Crossings depend on the 2D/3D view; the high-dimensional distances in the tables do not.
+  </div>
+  <div class="atlas-controls">
+    <label>sentence <select id="braid-prompt"></select></label>
+    <button id="braid-run" class="primary small">Analyze braid</button>
+    <span id="braid-status" class="muted">loading snapshot …</span>
+  </div>
+  <div id="braid-content"><div class="muted">loading token trajectories …</div></div>
+</div>
 """
 
 GRID_HTML = r"""
@@ -13068,6 +13264,297 @@ MILESTONES_HTML = r"""
   <button id="milestone-evidence-close" class="ghost">Close</button>
 </div>
 
+"""
+
+BRAID_JS = r"""
+const BRAID_COLORS = ['#38bdf8', '#a78bfa', '#34d399', '#fbbf24', '#fb7185', '#22d3ee', '#f472b6', '#f97316', '#84cc16', '#e879f9'];
+let braidData = null;
+let braidPrompt = 0;
+function braidEsc(value) {
+  return String(value == null ? '' : value).replace(/[&<>"']/g, ch => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+  }[ch]));
+}
+function braidColor(index) { return BRAID_COLORS[index % BRAID_COLORS.length]; }
+function braidToken(label) {
+  const text = String(label == null ? '' : label).trim();
+  return text || '·';
+}
+function braidPca(vectors, k) {
+  const n = vectors.length;
+  if (!n) return { coords: [], explained: [] };
+  const d = vectors[0].length;
+  if (!d) return { coords: vectors.map(() => [0, 0, 0]), explained: [0, 0, 0] };
+  const mean = new Array(d).fill(0);
+  vectors.forEach(row => { for (let j = 0; j < d; j++) mean[j] += row[j] / n; });
+  const centered = vectors.map(row => row.map((value, j) => value - mean[j]));
+  const cov = Array.from({ length: d }, () => new Array(d).fill(0));
+  centered.forEach(row => {
+    for (let i = 0; i < d; i++) {
+      const xi = row[i];
+      if (!xi) continue;
+      for (let j = i; j < d; j++) cov[i][j] += xi * row[j] / n;
+    }
+  });
+  for (let i = 0; i < d; i++) for (let j = 0; j < i; j++) cov[i][j] = cov[j][i];
+  const dot = (a, b) => { let value = 0; for (let j = 0; j < d; j++) value += a[j] * b[j]; return value; };
+  const norm = a => Math.sqrt(dot(a, a)) || 1;
+  const components = [];
+  const totalVariance = cov.reduce((sum, row, i) => sum + row[i], 0) || 1;
+  for (let c = 0; c < Math.min(k, d); c++) {
+    let vector = Array.from({ length: d }, (_value, j) => Math.sin((j + 1) * (c + 2) * 1.7) + 0.2);
+    vector = vector.map(value => value / norm(vector));
+    for (let iter = 0; iter < 70; iter++) {
+      const next = new Array(d).fill(0);
+      for (let i = 0; i < d; i++) {
+        let value = 0;
+        for (let j = 0; j < d; j++) value += cov[i][j] * vector[j];
+        next[i] = value;
+      }
+      components.forEach(previous => {
+        const projection = dot(next, previous.vector);
+        for (let j = 0; j < d; j++) next[j] -= projection * previous.vector[j];
+      });
+      const length = norm(next);
+      if (!Number.isFinite(length) || length < 1e-12) break;
+      vector = next.map(value => value / length);
+    }
+    const eigen = Math.max(0, dot(vector, cov.map((row, i) => row.reduce((sum, value, j) => sum + value * vector[j], 0))));
+    components.push({ vector, eigen });
+  }
+  const coords = centered.map(row => components.map(component => dot(row, component.vector)));
+  return {
+    coords,
+    explained: components.map(component => component.eigen / totalVariance)
+  };
+}
+function braidFullDistance(a, b) {
+  let sum = 0;
+  for (let i = 0; i < a.length; i++) { const delta = a[i] - b[i]; sum += delta * delta; }
+  return Math.sqrt(sum);
+}
+function analyzeBraid(prompt, data) {
+  const labels = (prompt.labels || []).map(braidToken);
+  const states = prompt.states || [];
+  const layers = data.meta.layers || [];
+  const L = Math.min(states.length, layers.length);
+  const T = labels.length;
+  if (L < 2 || T < 2) return null;
+  const vectors = [];
+  const flatIndex = (layer, token) => layer * T + token;
+  for (let l = 0; l < L; l++) {
+    for (let t = 0; t < T; t++) vectors.push(states[l][t] || []);
+  }
+  const pca = braidPca(vectors, 3);
+  const coords = Array.from({ length: L }, (_, l) =>
+    Array.from({ length: T }, (_, t) => pca.coords[flatIndex(l, t)] || [0, 0, 0])
+  );
+  const layerStats = [];
+  let totalSpeed = 0, maxSpeed = 0, speedCount = 0;
+  for (let l = 0; l < L; l++) {
+    let meanNorm = 0, meanPair = 0, pairCount = 0;
+    for (let t = 0; t < T; t++) meanNorm += braidFullDistance(states[l][t] || [], new Array((states[l][t] || []).length).fill(0)) / T;
+    for (let i = 0; i < T; i++) for (let j = i + 1; j < T; j++) {
+      meanPair += braidFullDistance(states[l][i] || [], states[l][j] || []);
+      pairCount += 1;
+    }
+    let meanMove = 0, layerMax = 0;
+    if (l < L - 1) {
+      for (let t = 0; t < T; t++) {
+        const move = braidFullDistance(states[l][t] || [], states[l + 1][t] || []);
+        meanMove += move / T;
+        layerMax = Math.max(layerMax, move);
+      }
+      totalSpeed += meanMove; speedCount += 1; maxSpeed = Math.max(maxSpeed, layerMax);
+    }
+    layerStats.push({
+      layer: l,
+      name: layers[l],
+      meanMove,
+      maxMove: layerMax,
+      meanNorm: meanNorm / T,
+      meanPairDistance: pairCount ? meanPair / pairCount : 0
+    });
+  }
+  const crossings = [];
+  for (let l = 0; l < L - 1; l++) {
+    for (let i = 0; i < T; i++) for (let j = i + 1; j < T; j++) {
+      const xi = coords[l][i][0], xj = coords[l][j][0];
+      const xiNext = coords[l + 1][i][0], xjNext = coords[l + 1][j][0];
+      const before = xi - xj, after = xiNext - xjNext;
+      if (before === 0 || after === 0 || before * after > 0) continue;
+      const fraction = before / (before - after);
+      crossings.push({
+        from: l, to: l + 1,
+        fromName: layers[l], toName: layers[l + 1],
+        pair: [i, j],
+        tokens: [labels[i], labels[j]],
+        point: [xi + (xiNext - xi) * fraction, l + fraction],
+        fullDistanceBefore: braidFullDistance(states[l][i] || [], states[l][j] || []),
+        fullDistanceAfter: braidFullDistance(states[l + 1][i] || [], states[l + 1][j] || [])
+      });
+    }
+  }
+  const tokenPaths = labels.map((token, t) => {
+    let path = 0, localMax = 0;
+    for (let l = 0; l < L - 1; l++) {
+      const move = braidFullDistance(states[l][t] || [], states[l + 1][t] || []);
+      path += move;
+      localMax = Math.max(localMax, move);
+    }
+    return {
+      token,
+      index: t,
+      path,
+      maxMove: localMax,
+      crossings: crossings.filter(event => event.pair.includes(t)).length,
+      finalPc1: coords[L - 1][t][0]
+    };
+  });
+  return {
+    labels, layers: layers.slice(0, L), states: states.slice(0, L), coords,
+    pcaExplained: pca.explained, layerStats, crossings, tokenPaths,
+    summary: {
+      strands: T,
+      timeSteps: L,
+      crossings: crossings.length,
+      meanSpeed: speedCount ? totalSpeed / speedCount : 0,
+      maxSpeed,
+      meanPath: tokenPaths.reduce((sum, item) => sum + item.path, 0) / Math.max(1, tokenPaths.length)
+    }
+  };
+}
+function renderBraid(data, prompt, analysis) {
+  const host = document.getElementById('braid-content');
+  if (!host) return;
+  if (!analysis) { host.innerHTML = '<div class="grid-empty">Not enough token states for a braid analysis.</div>'; return; }
+  const s = analysis.summary;
+  const summary = '<div class="braid-summary">' +
+    '<div class="braid-stat"><span>strands (tokens)</span><b>' + s.strands + '</b></div>' +
+    '<div class="braid-stat"><span>time steps (layers)</span><b>' + s.timeSteps + '</b></div>' +
+    '<div class="braid-stat"><span>projected crossings</span><b>' + s.crossings + '</b></div>' +
+    '<div class="braid-stat"><span>mean full-D move / layer</span><b>' + s.meanSpeed.toFixed(3) + '</b></div>' +
+    '<div class="braid-stat"><span>max full-D move</span><b>' + s.maxSpeed.toFixed(3) + '</b></div>' +
+    '<div class="braid-stat"><span>mean full-D path</span><b>' + s.meanPath.toFixed(3) + '</b></div>' +
+    '</div>';
+  const crossingRows = analysis.crossings.map((event, index) =>
+    '<tr><td class="num">' + (index + 1) + '</td><td>' + braidEsc(event.fromName) + ' → ' + braidEsc(event.toName) + '</td>' +
+    '<td><code>' + braidEsc(event.tokens[0]) + '</code> ↔ <code>' + braidEsc(event.tokens[1]) + '</code></td>' +
+    '<td class="num">' + event.fullDistanceBefore.toFixed(3) + '</td>' +
+    '<td class="num">' + event.fullDistanceAfter.toFixed(3) + '</td>' +
+    '<td class="num">' + (event.fullDistanceAfter - event.fullDistanceBefore).toFixed(3) + '</td></tr>'
+  ).join('');
+  const pathRows = analysis.tokenPaths.slice().sort((a, b) => b.path - a.path).map(item =>
+    '<tr><td><code style="color:' + braidColor(item.index) + '">' + braidEsc(item.token) + '</code></td>' +
+    '<td class="num">' + item.path.toFixed(3) + '</td>' +
+    '<td class="num">' + item.maxMove.toFixed(3) + '</td>' +
+    '<td class="num">' + item.crossings + '</td>' +
+    '<td class="num">' + item.finalPc1.toFixed(3) + '</td></tr>'
+  ).join('');
+  const layerRows = analysis.layerStats.map(row =>
+    '<tr><td>' + braidEsc(row.name) + '</td><td class="num">' + row.meanMove.toFixed(3) + '</td>' +
+    '<td class="num">' + row.maxMove.toFixed(3) + '</td>' +
+    '<td class="num">' + row.meanNorm.toFixed(3) + '</td>' +
+    '<td class="num">' + row.meanPairDistance.toFixed(3) + '</td></tr>'
+  ).join('');
+  const explained = analysis.pcaExplained.map(value => (value * 100).toFixed(1) + '%').join(' / ');
+  const plain = '<div class="braid-explain"><b>How to read it:</b> Imagine each token as a coloured thread. Moving from the embedding to block 1, then block 2, then the final stream is “time”. The 3-D plot shows the threads in PCA space with <b>layer/time as the vertical axis</b>; the 2-D plot shows the same threads flattened to PC1 against time. When two threads swap left/right order along PC1 between two layers, that is counted as a <b>projected crossing</b> — a braid event. ' +
+    'The numbers in the tables are computed in the original high-dimensional residual vectors, not in the PCA view. Crossings are view-dependent; distances and speeds are not. ' +
+    'A simple rule: if the threads stay parallel, the model keeps token roles stable; if many threads cross, roles are being mixed or rewritten between layers.</div>';
+  host.innerHTML = summary +
+    '<div class="atlas-grid two braid-plots">' +
+      '<div class="braid-card"><h4 class="atlas-mini-title">3-D braid · PC1 / PC2 / layer time</h4><div class="braid-desc">Rotate to see how token strands move through PCA space as time advances.</div><canvas id="braid-3d" class="atlas-canvas" style="height:430px"></canvas></div>' +
+      '<div class="braid-card"><h4 class="atlas-mini-title">2-D braid · PC1 vs layer time</h4><div class="braid-desc">PC1 is horizontal; layer/time goes upward. Cross markers are projected crossing events.</div><canvas id="braid-2d" class="atlas-canvas" style="height:430px"></canvas></div>' +
+    '</div>' +
+    plain +
+    '<div class="braid-card" style="margin-top:12px"><h4 class="atlas-mini-title">projected crossing events</h4>' +
+      '<div class="braid-desc">The pair swaps order along PC1. Full-D columns are measured in the real residual space at the two layers.</div>' +
+      (crossingRows ? '<div style="overflow:auto"><table class="atlas-table"><thead><tr><th>#</th><th>time transition</th><th>token pair</th><th>full-D before</th><th>full-D after</th><th>change</th></tr></thead><tbody>' + crossingRows + '</tbody></table></div>' : '<div class="atlas-empty">No projected crossings: all strands keep the same PC1 order across these layers.</div>') +
+    '</div>' +
+    '<div class="atlas-grid two" style="margin-top:12px">' +
+      '<div class="braid-card"><h4 class="atlas-mini-title">token paths in full residual space</h4><div class="braid-desc">Path length is the sum of real Euclidean moves between layers. Crossings counts projected events.</div><div style="overflow:auto"><table class="atlas-table"><thead><tr><th>token</th><th>path</th><th>max move</th><th>crossings</th><th>final PC1</th></tr></thead><tbody>' + pathRows + '</tbody></table></div></div>' +
+      '<div class="braid-card"><h4 class="atlas-mini-title">layer by layer</h4><div class="braid-desc">PCA variance explained: ' + braidEsc(explained) + '. Mean norms and pairwise distances are full-dimensional.</div><div style="overflow:auto"><table class="atlas-table"><thead><tr><th>layer</th><th>mean move</th><th>max move</th><th>mean norm</th><th>mean pair dist</th></tr></thead><tbody>' + layerRows + '</tbody></table></div></div>' +
+    '</div>';
+  drawBraidPlots(analysis);
+}
+function drawBraidPlots(analysis) {
+  const canvas3d = document.getElementById('braid-3d');
+  const canvas2d = document.getElementById('braid-2d');
+  if (!window.Atlas || !canvas3d || !canvas2d) return;
+  const L = analysis.layers.length, T = analysis.labels.length;
+  const points3d = [];
+  const lines3d = [];
+  const points2d = [];
+  const lines2d = [];
+  for (let t = 0; t < T; t++) {
+    const color = braidColor(t);
+    const path3d = [];
+    const path2d = [];
+    for (let l = 0; l < L; l++) {
+      const coord = analysis.coords[l][t] || [0, 0, 0];
+      const p3 = { x: coord[0], y: coord[1], z: l, color, r: 3.4, label: l === L - 1 ? analysis.labels[t] : null };
+      p3.html = '<b>' + braidEsc(analysis.labels[t]) + '</b><br>' + braidEsc(analysis.layers[l]) + ' · PC ' + coord.map(value => Number(value).toFixed(2)).join(', ');
+      points3d.push(p3); path3d.push(p3);
+      const p2 = { x: coord[0], y: l, z: 0, color, r: 3.4, label: l === L - 1 ? analysis.labels[t] : null };
+      p2.html = p3.html;
+      points2d.push(p2); path2d.push(p2);
+    }
+    lines3d.push({ points: path3d, color, width: 1.7, alpha: 0.62 });
+    lines2d.push({ points: path2d, color, width: 1.7, alpha: 0.62 });
+  }
+  analysis.crossings.forEach(event => {
+    points2d.push({
+      x: event.point[0], y: event.point[1], z: 0, color: '#fb7185', r: 4.8,
+      html: '<b>projected crossing</b><br>' + braidEsc(event.tokens[0]) + ' ↔ ' + braidEsc(event.tokens[1]) + '<br>' + braidEsc(event.fromName) + ' → ' + braidEsc(event.toName)
+    });
+  });
+  window.Atlas.draw3D(canvas3d, { points: points3d, lines: lines3d }, { height: 430, labels: true, labelSize: 9 });
+  window.Atlas.draw2D(canvas2d, { points: points2d, lines: lines2d }, { height: 430, labels: true, labelSize: 9 });
+}
+async function ensureBraidData() {
+  if (braidData) return braidData;
+  if (window.__ATLAS_DATA__) {
+    braidData = window.__ATLAS_DATA__;
+  } else {
+    const res = await fetch('/atlas', { cache: 'no-store' });
+    const data = await res.json();
+    if (data.error) throw new Error(data.error);
+    braidData = data;
+  }
+  return braidData;
+}
+async function initBraid() {
+  const select = document.getElementById('braid-prompt');
+  const status = document.getElementById('braid-status');
+  const host = document.getElementById('braid-content');
+  if (!select || !status) return;
+  try {
+    const data = await ensureBraidData();
+    const prompts = data.prompts || [];
+    if (!prompts.length) throw new Error('no token prompts in snapshot');
+    select.innerHTML = prompts.map((prompt, index) =>
+      '<option value="' + index + '">' + braidEsc(prompt.text) + '</option>'
+    ).join('');
+    select.value = String(Math.min(braidPrompt, prompts.length - 1));
+    status.textContent = 'snapshot loaded';
+    const run = () => {
+      const index = Number(select.value || 0);
+      const prompt = prompts[index];
+      const analysis = analyzeBraid(prompt, data);
+      renderBraid(data, prompt, analysis);
+      status.textContent = 'analyzed · ' + prompt.labels.length + ' tokens · ' + (data.meta.layers || []).length + ' streams';
+    };
+    document.getElementById('braid-run').onclick = run;
+    select.onchange = run;
+    run();
+  } catch (err) {
+    status.textContent = 'braid analysis failed: ' + err.message;
+    if (host) host.innerHTML = '<div class="grid-empty">' + braidEsc(err.message) + '</div>';
+  }
+}
+if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', initBraid);
+else initBraid();
+setTimeout(initBraid, 80);
 """
 
 GRID_JS = r"""
@@ -13988,6 +14475,7 @@ def _web_page(sections: Dict[str, str], live: bool, static: bool = False, atlas_
         data_group += tab("random", "Random tests")
     data_group += tab("saved", "Saved")
     interpret_group = tab("atlas", "Latent Atlas")
+    interpret_group += tab("braids", "Braid analysis")
     if not static:
         interpret_group += tab("grid", "Grid topology") + tab("milestones", "Milestones")
 
@@ -14005,6 +14493,7 @@ def _web_page(sections: Dict[str, str], live: bool, static: bool = False, atlas_
         '<div class="topbar-actions"><button id="refresh-button" class="primary small">Update now</button>'
         '<button id="pause-button" class="ghost small">Pause</button>'
         '<button id="save-milestone-button" class="ghost small">Save milestone</button>'
+        '<button id="git-pull-button" class="ghost small">Git pull</button>'
         '<span id="refresh-status" class="muted"></span></div>'
     )
 
@@ -14087,6 +14576,7 @@ def _web_page(sections: Dict[str, str], live: bool, static: bool = False, atlas_
         '<div class="page-head"><h1>Latent Atlas</h1><p>How the generated ontology is written into the residual stream — measured, drawn, and downloadable.</p></div>'
         + ATLAS_HTML +
         '</section>'
+        + f'<section class="tab-pane" id="pane-braids"><div class="page-head"><h1>Braid analysis</h1><p>Tokens as strands moving through residual space, with layer as time.</p></div>{BRAID_HTML}</section>'
         + ('' if static else f'<section class="tab-pane" id="pane-grid"><div class="page-head"><h1>Grid topology</h1><p>Push a regular residual grid through selected blocks and inspect the topology that comes out.</p></div>{GRID_HTML}</section>')
         + ('' if static else f'<section class="tab-pane" id="pane-playground"><div class="page-head"><h1>Playground</h1><p>Try your own prompt against the live model snapshot.</p></div>{PLAYGROUND_HTML}</section>')
         + '</main>'
@@ -14101,9 +14591,11 @@ def _web_page(sections: Dict[str, str], live: bool, static: bool = False, atlas_
     if atlas_data is not None:
         scripts += "<script>window.__ATLAS_DATA__ = " + json.dumps(atlas_data, ensure_ascii=True) + ";</script>"
     scripts += f"<script>{ATLAS_JS}</script>"
+    scripts += f"<script>{BRAID_JS}</script>"
     if not static:
         scripts += f"<script>{PLAYGROUND_JS}</script>"
         scripts += f"<script>{CONTROL_JS}</script>"
+        scripts += f"<script>{GIT_JS}</script>"
         scripts += f"<script>{GRID_JS}</script>"
         scripts += f"<script>{RANDOM_JS}</script>"
         scripts += f"<script>{MILESTONES_JS}</script>"
@@ -14113,13 +14605,20 @@ def _web_page(sections: Dict[str, str], live: bool, static: bool = False, atlas_
         "<link rel='stylesheet' href='https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.css'>"
         "<script defer src='https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.js'></script>"
         f"<title>{'worldllm report' if static else 'worldllm live'}</title>"
-        f"<style>{WEB_CSS}{ATLAS_CSS}{EXTRA_CSS}{POLISH_CSS}{ETA_CSS}{QUALITY_CSS}</style></head><body>"
+        f"<style>{WEB_CSS}{ATLAS_CSS}{EXTRA_CSS}{POLISH_CSS}{ETA_CSS}{QUALITY_CSS}{BRAID_CSS}{GIT_CSS}</style></head><body>"
         '<div class="app">'
         + sidebar
         + '<div class="main">'
         + topbar
         + panes
         + '</div></div>'
+        + '<div id="git-pull-overlay" class="git-pull-overlay" hidden>'
+          '<div class="git-pull-box">'
+          '<div class="git-pull-title-row"><span id="git-pull-spinner" class="git-spinner"></span><b id="git-pull-title">Git pull</b></div>'
+          '<div id="git-pull-message" class="git-pull-message"></div>'
+          '<pre id="git-pull-output" class="git-pull-output"></pre>'
+          '<div class="git-pull-actions"><button id="git-pull-close" class="ghost small">Close</button></div>'
+          '</div></div>'
         + scripts
         + "</body></html>"
     )
@@ -15081,7 +15580,12 @@ class LiveWebDashboard:
                     payload = json.loads(raw.decode("utf-8") or "{}")
                 except Exception as exc:
                     payload = {}
-                if parsed.path == "/control":
+                if parsed.path == "/git_pull":
+                    try:
+                        response = git_pull_repository(PROJECT_ROOT)
+                    except Exception as exc:
+                        response = {"ok": False, "status": "error", "changed": False, "message": f"git pull failed: {exc}", "output": ""}
+                elif parsed.path == "/control":
                     try:
                         action = payload.get("action")
                         if action == "save_milestone":
