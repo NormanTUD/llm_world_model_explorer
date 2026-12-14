@@ -3185,6 +3185,67 @@ def build_random_sequences(
     return rows
 
 
+def build_prompt_examples(context: Optional[SemanticContext], limit: int = 30) -> List[str]:
+    """Build clickable prompts whose concepts all exist in the ontology."""
+    if context is None or context.ontology is None:
+        return []
+    ontology = context.ontology
+    nodes = [name for name in ontology.nodes if name]
+    if not nodes:
+        return []
+    rng = random.Random(1234)
+    prompts: List[str] = []
+    seen: set = set()
+
+    def add_clause(clause: str) -> None:
+        words = clause.split()
+        if len(words) < 2:
+            return
+        prompt = " ".join(words[:-1]).strip()
+        if not prompt or prompt in seen:
+            return
+        seen.add(prompt)
+        prompts.append(prompt)
+
+    for node in nodes:
+        parent = ontology.nodes[node].get("parent")
+        if parent:
+            add_clause(f"{_quality_np_word(node)} is {_quality_np_word(parent)}")
+        if context.can_verbs.get(node):
+            for verb in sorted(context.can_verbs[node]):
+                objects = sorted(context.can_objects.get((node, verb), set()))
+                if objects:
+                    add_clause(f"{_quality_np_word(node)} can {verb} {_quality_np_word(objects[0])}")
+                else:
+                    add_clause(f"{_quality_np_word(node)} can {verb}")
+                if len(prompts) >= limit * 3:
+                    break
+        facts = sorted(obj for subj, obj in context.has_facts if subj == node)
+        if facts:
+            add_clause(f"{_quality_np_word(node)} has {_quality_np_word(facts[0])}")
+        ancestors = ontology.ancestors(node)
+        if len(ancestors) >= 2:
+            add_clause(f"{_quality_np_word(node)} is {_quality_np_word(ancestors[0])} so it is {_quality_np_word(ancestors[1])}")
+        descendants = ontology.descendants(node)
+        if descendants:
+            add_clause(f"not every {node} is {_quality_np_word(descendants[0])}")
+
+    # Pairwise negatives are guaranteed true when the two concepts are disjoint.
+    pairs = []
+    for a in nodes:
+        for b in nodes:
+            if a == b:
+                continue
+            if not ontology.is_ancestor(a, b) and not ontology.is_ancestor(b, a):
+                pairs.append((a, b))
+    rng.shuffle(pairs)
+    for a, b in pairs[: max(8, limit // 3)]:
+        add_clause(f"{_quality_np_word(a)} is not {_quality_np_word(b)}")
+
+    rng.shuffle(prompts)
+    return prompts[:limit]
+
+
 def run_random_sequence_check(
     params: Dict[str, np.ndarray],
     model_config: ModelConfig,
@@ -7443,12 +7504,8 @@ PLAYGROUND_HTML = """
     <h2>prompt</h2>
     <div class="custom-form">
       <input id="custom-prompt" type="text" placeholder="e.g. a cat is a" autocomplete="off">
-      <div class="quick-prompts">
-        <span>try:</span>
-        <button class="ghost" data-prompt="a cat is a">a cat is a</button>
-        <button class="ghost" data-prompt="a whale is a mammal so it is an">whale inference</button>
-        <button class="ghost" data-prompt="not every animal is a">not every animal</button>
-        <button class="ghost" data-prompt="a dog can">a dog can</button>
+      <div id="quick-prompts" class="quick-prompts">
+        <span>try:</span><span class="muted">loading ontology prompts …</span>
       </div>
       <div class="custom-controls">
         <label>temperature <input id="custom-temp" type="number" step="0.1" min="0" max="2" value="0.7"></label>
@@ -7631,14 +7688,33 @@ async function savePlaygroundResult() {
 const saveButton = document.getElementById('custom-save');
 if (saveButton) saveButton.addEventListener('click', savePlaygroundResult);
 
-document.querySelectorAll('.quick-prompts .ghost').forEach(btn => {
-  btn.addEventListener('click', () => {
-    if (playgroundPrompt) {
-      playgroundPrompt.value = btn.dataset.prompt || '';
-      runPlayground();
-    }
+function bindQuickPrompts() {
+  document.querySelectorAll('#quick-prompts .ghost').forEach(btn => {
+    btn.addEventListener('click', () => {
+      if (playgroundPrompt) {
+        playgroundPrompt.value = btn.dataset.prompt || '';
+        runPlayground();
+      }
+    });
   });
-});
+}
+async function loadQuickPrompts() {
+  const host = document.getElementById('quick-prompts');
+  if (!host) return;
+  try {
+    const res = await fetch('/ontology_prompts?limit=12', { cache: 'no-store' });
+    const data = await res.json();
+    const prompts = data.prompts || [];
+    if (!prompts.length) throw new Error(data.error || 'no ontology prompts');
+    host.innerHTML = '<span>try:</span>' + prompts.map(prompt =>
+      '<button class="ghost" data-prompt="' + escapeHtml(prompt) + '">' + escapeHtml(prompt) + '</button>'
+    ).join('');
+    bindQuickPrompts();
+  } catch (err) {
+    host.innerHTML = '<span>try:</span><span class="muted">enter a prompt from the ontology</span>';
+  }
+}
+loadQuickPrompts();
 schedulePlayground();
 """
 
@@ -13650,7 +13726,9 @@ class LiveWebDashboard:
         if not state:
             return self.snapshot()
         seed = int(time.time() * 1000) & 0x7FFFFFFF
-        prompts = DEFAULT_PROMPTS[: max(1, self.train_config.sample_count)]
+        prompts = build_prompt_examples(
+            context, max(1, self.train_config.sample_count)
+        ) or DEFAULT_PROMPTS[: max(1, self.train_config.sample_count)]
         examples = generate_examples(
             params,
             config,
@@ -13869,6 +13947,10 @@ class LiveWebDashboard:
             self._atlas_cache = atlas
             self._atlas_step = step
         return atlas
+
+    def ontology_prompts(self, limit: int = 12) -> Dict[str, Any]:
+        prompts = build_prompt_examples(self.semantic_context, max(1, min(50, int(limit))))
+        return {"prompts": prompts}
 
     def random_sequences(
         self,
@@ -14192,6 +14274,18 @@ class LiveWebDashboard:
                         )
                     except Exception as exc:
                         result = {"error": f"milestone prediction failed: {exc}"}
+                    body = json.dumps(result, ensure_ascii=True)
+                    ctype = "application/json"
+                elif parsed.path == "/ontology_prompts":
+                    query = parse_qs(parsed.query)
+                    try:
+                        limit = int(query.get("limit", ["12"])[0])
+                    except ValueError:
+                        limit = 12
+                    try:
+                        result = dashboard.ontology_prompts(limit)
+                    except Exception as exc:
+                        result = {"error": f"ontology prompts failed: {exc}"}
                     body = json.dumps(result, ensure_ascii=True)
                     ctype = "application/json"
                 elif parsed.path == "/random_sequences":
@@ -15167,7 +15261,9 @@ def run_training(args: argparse.Namespace) -> None:
         return total / count if count else None
 
     def do_sample(step: int) -> List[Tuple[str, str, int, bool, str]]:
-        prompts = DEFAULT_PROMPTS[: max(1, train_config.sample_count)]
+        prompts = build_prompt_examples(
+            semantic_context, max(1, train_config.sample_count)
+        ) or DEFAULT_PROMPTS[: max(1, train_config.sample_count)]
         results = generate_examples(
             params,
             model_config,
@@ -15218,7 +15314,7 @@ def run_training(args: argparse.Namespace) -> None:
         train_config=train_config,
         dtype_name=dtype_name,
         total_params=param_count(params),
-        prompts=DEFAULT_PROMPTS,
+        prompts=build_prompt_examples(semantic_context) or DEFAULT_PROMPTS,
         params=params,
         data_label=data_path.name,
         tokenizer_mode=tokenizer.mode,
@@ -15896,9 +15992,13 @@ def run_sample(args: argparse.Namespace) -> None:
             args.seed,
         )
         return
-    prompts = list(args.prompt) if args.prompt else list(DEFAULT_PROMPTS[: args.count])
     data_path = data_path_for_run(run_dir)
     semantic_context = build_semantic_context(data_path) if data_path.exists() else None
+    prompts = (
+        list(args.prompt)
+        if args.prompt
+        else (build_prompt_examples(semantic_context, args.count) or list(DEFAULT_PROMPTS[: args.count]))
+    )
     examples = generate_examples(
         params,
         model_config,

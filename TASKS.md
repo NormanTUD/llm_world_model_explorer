@@ -172,3 +172,12 @@ with the opencode todo list.
 - [x] Playground complete-sentence prompts are now check-only: no extra word is
       generated, and unknown premise + valid conclusion shows as `conditional`,
       not `wrong`.
+
+## 14. Ontology-valid clickable prompts
+
+- [x] Playground quick prompts are fetched from `/ontology_prompts` and built
+      from the active graph; hard-coded `whale` examples are removed.
+- [x] Live examples and CLI sampling use graph-derived prompts when a semantic
+      context exists.
+- [x] Test suite asserts every clickable prompt uses only real concepts and that
+      `whale` never appears in the 50-word world.

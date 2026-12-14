@@ -448,6 +448,15 @@ drove each change, not just the feature.
 - Playground now treats prompts ending in `.`/`!`/`?` as check-only and reports
   `conditional` when a premise is unknown but the conclusion is entailed.
 
+## Stage 20 — ontology-valid examples and random-test hygiene
+
+- Playground quick prompts are now generated from the active ontology instead of
+  hard-coded examples.
+- Live examples and CLI sampling use the same graph-derived prompt builder.
+- Random tests exclude adjective/property targets and expose the true target
+  separately from the model’s continuation.
+- The automated suite checks that clickable prompts only use real concepts.
+
 ## Open questions / risks
 
 - Tiny model may not encode much; be honest and show random-model baseline.
