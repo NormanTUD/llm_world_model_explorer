@@ -7291,6 +7291,14 @@ body {
 .search-results { display: none; position: absolute; top: calc(100% + 6px); left: 0; right: 0; z-index: 120; max-height: 360px; overflow: auto; padding: 5px; border: 1px solid rgba(56,189,248,.28); border-radius: 11px; background: #0b1220; box-shadow: 0 22px 60px rgba(0,0,0,.65); }
 .search-result { width: 100%; display: flex; justify-content: space-between; align-items: baseline; gap: 12px; padding: 8px 10px; border: 0; border-radius: 8px; background: transparent; color: #cbd5e1; font: inherit; text-align: left; cursor: pointer; }
 .search-result:hover, .search-result.active { background: rgba(56,189,248,.12); color: #f8fafc; }
+.sidebar .global-search { max-width: none; margin: 0 0 13px; }
+.sidebar .search-results { max-height: 46vh; }
+.sidebar .search-result { flex-direction: column; align-items: flex-start; gap: 2px; padding: 7px 8px; }
+.sidebar .search-result-label { font-size: 11px; }
+.sidebar .search-result-hint { font-size: 7px; }
+.sidebar-plot { cursor: pointer; transition: transform .15s ease, filter .15s ease; }
+.sidebar-plot:hover { transform: translateY(-1px); filter: brightness(1.08); }
+.sidebar-plot:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 10px; }
 .search-result-label { font-size: 12px; font-weight: 650; }
 .search-result-hint { font-family: var(--mono); font-size: 8px; letter-spacing: .06em; color: var(--dim); text-transform: uppercase; }
 .search-focus { animation: search-pulse 2.6s ease; }
@@ -7604,9 +7612,25 @@ function restoreRoute() {
   const route = readRoute();
   if (route) applyRoute(route.tab, route.sub, false);
 }
-if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', restoreRoute);
-else restoreRoute();
-setTimeout(restoreRoute, 40);
+function bindSidebarPlot() {
+  const mini = document.getElementById('mini_plot');
+  if (!mini || mini.dataset.plotBound === '1') return;
+  mini.dataset.plotBound = '1';
+  mini.style.cursor = 'pointer';
+  mini.addEventListener('click', () => applyRoute('plots', null, true));
+  mini.addEventListener('keydown', event => {
+    if (event.key === 'Enter' || event.key === ' ') {
+      event.preventDefault();
+      applyRoute('plots', null, true);
+    }
+  });
+  mini.setAttribute('tabindex', '0');
+  mini.setAttribute('role', 'button');
+  mini.setAttribute('aria-label', 'Open Plots');
+}
+if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', () => { restoreRoute(); bindSidebarPlot(); });
+else { restoreRoute(); bindSidebarPlot(); }
+setTimeout(() => { restoreRoute(); bindSidebarPlot(); }, 40);
 """
 
 SEARCH_JS = r"""
@@ -7621,7 +7645,8 @@ const SEARCH_ENTRIES = [
   { label: 'Semantic checks', tab: 'semantic', keywords: 'clauses true false unknown ontology', hint: 'Data' },
   { label: 'Examples', tab: 'examples', keywords: 'generated samples branches', hint: 'Data' },
   { label: 'Random ontology tests', tab: 'random', keywords: 'random sequences cloze generation ontology', hint: 'Data' },
-  { label: 'Saved results', tab: 'saved', keywords: 'saved predictions', hint: 'Data' },
+  { label: 'Config', tab: 'config', target: 'config', keywords: 'configuration hyperparameters settings', hint: 'Model' },
+  { label: 'Saved results', tab: 'saved', target: 'saved', keywords: 'saved predictions', hint: 'Data' },
   { label: 'Latent Atlas', tab: 'atlas', atlasSub: 'objects', keywords: 'internals objects planes', hint: 'Interpret' },
   { label: 'Geometry of meaning', tab: 'atlas', atlasSub: 'geometry', keywords: 'pca situs graph concepts', hint: 'Latent Atlas' },
   { label: 'Objects ↔ internals', tab: 'atlas', atlasSub: 'objects', keywords: 'identity token pca nearest', hint: 'Latent Atlas' },
@@ -7629,6 +7654,8 @@ const SEARCH_ENTRIES = [
   { label: 'Adjacency matrices', tab: 'atlas', atlasSub: 'world', target: 'atlas-card-adjacency', keywords: 'adjacency matrix graph residual mlp neuron activation model predictive power', hint: 'Latent Atlas · World-model lab' },
   { label: 'Internal graph extraction', tab: 'atlas', atlasSub: 'world', target: 'atlas-card-internal-graph', keywords: 'internal graph knn concept vectors ontology reconstruction', hint: 'Latent Atlas · World-model lab' },
   { label: 'Relation probe lab', tab: 'atlas', atlasSub: 'world', target: 'atlas-card-relation-probes', keywords: 'probe linear nonlinear parent depth can has property confusion', hint: 'Latent Atlas · World-model lab' },
+  { label: 'Ontology reconstruction', tab: 'atlas', atlasSub: 'world', target: 'atlas-card-reconstruction', keywords: 'reconstruct ontology model only inferred parent graph', hint: 'Latent Atlas · World-model lab' },
+  { label: 'Counterfactual relation matrix', tab: 'atlas', atlasSub: 'world', target: 'atlas-card-relation-matrix', keywords: 'relation matrix counterfactual next token parent prediction', hint: 'Latent Atlas · World-model lab' },
   { label: 'Behavior & surgery', tab: 'atlas', atlasSub: 'interventions', keywords: 'behavior surgery ablation questions', hint: 'Latent Atlas' },
   { label: 'Arrows: ontology → internals', tab: 'atlas', atlasSub: 'arrows', keywords: 'bipartite sankey quiver layer fan attribution arrows', hint: 'Latent Atlas' },
   { label: 'Residual trajectories', tab: 'atlas', atlasSub: 'trajectories', keywords: 'residual stream trajectory token path', hint: 'Latent Atlas' },
@@ -7639,8 +7666,11 @@ const SEARCH_ENTRIES = [
   { label: 'Live prediction trace', tab: 'atlas', atlasSub: 'live', keywords: 'trace residual attention logit lens', hint: 'Latent Atlas' },
   { label: 'Grid topology', tab: 'grid', keywords: 'grid pushforward persistence barcode landscape movement layers', hint: 'Interpret' },
   { label: 'Braid analysis', tab: 'braids', keywords: 'braid token movement time layers pca strands crossings trajectory', hint: 'Interpret' },
+  { label: 'Braid 3-D plot', tab: 'braids', target: 'braid-3d', keywords: 'braid 3d pca layer time strands', hint: 'Braid analysis' },
+  { label: 'Braid 2-D plot', tab: 'braids', target: 'braid-2d', keywords: 'braid 2d pc1 time crossings', hint: 'Braid analysis' },
   { label: 'Grid movement', tab: 'grid', target: 'grid-results', keywords: 'movement trajectories arrows layers points', hint: 'Grid topology' },
-  { label: 'Milestones', tab: 'milestones', keywords: 'milestone compare snapshots A B', hint: 'Interpret' }
+  { label: 'Milestones', tab: 'milestones', target: 'milestone-narrative', keywords: 'milestone compare snapshots A B drivers triggers', hint: 'Interpret' },
+  { label: 'Playground prediction', tab: 'playground', target: 'custom-output', keywords: 'playground predict branches paths completion', hint: 'Monitor' }
 ];
 
 function searchEsc(value) {
@@ -10017,7 +10047,7 @@ const Atlas = (function () {
         '<div class="atlas-controls"><label>stream <select id="atlas-relprobe-layer">' + layerOptions + '</select></label><button id="atlas-relprobe-run" class="primary small">Train all relations</button><span id="atlas-relprobe-status" class="muted">not run yet</span></div>' +
         '<div id="atlas-relprobe-results"><div class="muted">Press “Train all relations” to probe every relation.</div></div>' +
       '</div>' +
-      '<div class="atlas-card wide"><h3>Reconstruct the ontology from the model only</h3>' +
+      '<div class="atlas-card wide" id="atlas-card-reconstruction"><h3>Reconstruct the ontology from the model only</h3>' +
         '<div class="atlas-caption">This is the inverse direction: instead of asking whether the model matches the known graph, we read the model’s own relation matrix and infer a parent for every concept. Green = the inferred edge matches the real ontology; rose = the model proposes a different parent. The real ontology is shown next to it so you can see what the model internally believes.</div>' +
         '<div class="atlas-controls"><label>confidence threshold <input id="atlas-recon-threshold" type="range" min="0" max="1" step="0.01" value="0.01"></label><span id="atlas-recon-status" class="atlas-badge">threshold 0.01</span></div>' +
         '<div class="atlas-grid two">' +
@@ -10027,7 +10057,7 @@ const Atlas = (function () {
         '<div class="atlas-legend"><span><i style="background:#64748b"></i>real is-a</span><span><i style="background:#34d399"></i>inferred = real</span><span><i style="background:#fb7185"></i>inferred ≠ real</span></div>' +
         '<div id="atlas-recon-table" style="margin-top:10px"></div>' +
       '</div>' +
-      '<div class="atlas-card wide"><h3>Counterfactual relation matrix</h3>' +
+      '<div class="atlas-card wide" id="atlas-card-relation-matrix"><h3>Counterfactual relation matrix</h3>' +
         '<div class="atlas-caption">Read the model as a relation table: each cell is <b>p(target | “subject is a/an”)</b> at the last position. Rows are subjects, columns are target concepts. Bright cells are the is-a relations the model has internalised. This is the closest thing to a directly readable world model.</div>' +
         '<canvas id="atlas-relation-canvas" class="atlas-canvas heat" style="height:360px"></canvas>' +
         '<div class="atlas-equation">' + math('M_{s,t}=p(t\\mid \\text{“}s\\text{ is a”})=\\mathrm{softmax}(W_U\\,\\mathrm{LN}_f(H_L[-1]))[t]', true) + '</div>' +
@@ -14502,7 +14532,8 @@ def _web_page(sections: Dict[str, str], live: bool, static: bool = False, atlas_
         '<div class="brand"><div class="logo-mark">w</div>'
         '<div><div class="logo">worldllm</div>'
         '<div class="brand-sub">live world model</div></div></div>'
-        f'<div class="sidebar-plot"><div id="mini_plot">{sec("mini_plot")}</div></div>'
+        '<div class="global-search sidebar-search"><input id="global-search" type="search" placeholder="Search everything…  Ctrl+K" autocomplete="off"><div id="global-search-results" class="search-results"></div></div>'
+        f'<div class="sidebar-plot" title="Open Plots"><div id="mini_plot">{sec("mini_plot")}</div></div>'
         + nav
         + '<div class="sidebar-footer"><div class="muted">'
         'Updates live without reload. Use Update now for fresh examples and semantic checks.'
@@ -14514,7 +14545,6 @@ def _web_page(sections: Dict[str, str], live: bool, static: bool = False, atlas_
         '<header class="topbar">'
         f'<div id="header" class="topline">{sec("header")}</div>'
         f'<div id="topstats">{sec("topstats")}</div>'
-        + '<div class="global-search"><input id="global-search" type="search" placeholder="Search views…  Ctrl+K" autocomplete="off"><div id="global-search-results" class="search-results"></div></div>'
         + refresh_controls
         + '</header>'
     )
