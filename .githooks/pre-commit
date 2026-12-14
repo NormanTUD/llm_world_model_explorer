@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+PYTHON="python3"
+if [[ -x .venv-worldllm/bin/python ]]; then
+    PYTHON=".venv-worldllm/bin/python"
+fi
+"$PYTHON" -m py_compile worldllm.py atlas_analysis.py generate_ontology_50.py
+"$PYTHON" -m unittest discover -s tests -q
