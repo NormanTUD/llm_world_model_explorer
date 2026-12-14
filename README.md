@@ -126,10 +126,12 @@ dashboard to the local machine.
 
 Open the URL in your browser. The page updates live via `fetch` every second — **no reload needed**.
 
-Use the top-bar search (`Ctrl/Cmd+K`) to jump directly to views and cards,
-including “adjacency matrices”, “internal graph extraction”, “relation probe
-lab”, “logit lens” and “grid movement”. Results switch the tab/subtab and
-scroll/highlight the target card.
+Use the global search in the **left sidebar** (`Ctrl/Cmd+K`) to jump directly to
+views and cards, including “adjacency matrices”, “internal graph extraction”,
+“relation probe lab”, “ontology reconstruction”, “braid 3-D plot”, “logit lens”
+and “grid movement”. Results switch the tab/subtab, auto-load the Atlas snapshot
+if needed, and scroll/highlight the target card. Clicking the sidebar mini loss
+plot opens the full Plots tab.
 
 The active page and Atlas subtab are written to the URL hash (for example
 `#examples` or `#atlas/world`), so a browser reload returns to the same view.

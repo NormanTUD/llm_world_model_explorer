@@ -67,7 +67,8 @@ The user wants a scientific instrument that is also pleasant to use.
 - Use contrast-aware colours. The logit lens uses a dark-blue→gold probability
   scale with text colour switching at the midpoint; do not go back to low-
   contrast white-on-blue cells.
-- Provide a global search (`Ctrl/Cmd+K`) over tabs, Atlas subtabs and key cards.
+- Provide a global search in the far-left sidebar (`Ctrl/Cmd+K`) over tabs,
+  Atlas subtabs and key cards.
   Selecting a result must navigate to the view and highlight the target card;
   update the URL hash as well.
 - Braid analysis must compute its reported distances/speeds in the real

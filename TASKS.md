@@ -290,3 +290,11 @@ with the opencode todo list.
 - [x] After changes, waits for `/state` to report the new build, then reloads the
       same hash view automatically.
 - [x] Verified up-to-date path, error-safe rendering and reload-on-change path.
+
+## 26. Left-sidebar search and clickable mini plot
+
+- [x] Global search moved to the far-left sidebar; top-bar duplicate removed.
+- [x] Search index expanded to config, reconstruction, relation matrix, braid
+      plots and playground output.
+- [x] Sidebar mini loss plot is clickable and opens the Plots tab.
+- [x] Verified search from sidebar navigates to Braid analysis and preserves hash.

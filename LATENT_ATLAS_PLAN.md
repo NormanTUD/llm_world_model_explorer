@@ -541,6 +541,12 @@ drove each change, not just the feature.
 - Changed pulls wait for the new `/state` build version before reloading the same
   hash route.
 
+## Stage 32 — left search and plot navigation
+
+- Moved global search into the far-left sidebar and expanded its index.
+- Clicking the sidebar mini loss plot opens the full Plots tab.
+- Search results still auto-load Atlas when needed and preserve the hash route.
+
 ## Open questions / risks
 
 - Tiny model may not encode much; be honest and show random-model baseline.
