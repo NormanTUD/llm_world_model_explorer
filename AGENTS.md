@@ -81,6 +81,10 @@ The user wants a scientific instrument that is also pleasant to use.
 - Keep static report and live dashboard behaviour clearly separated. Live-only
   tools (random tests, grid topology, milestones, playground) must not silently
   appear broken in the static report.
+- Encode the active main tab / Atlas subtab in the URL hash so reload restores
+  the view. Include a visible build version; the browser must reload when the
+  server reports a new version. Training should save/resume automatically when
+  source files change (`--no-auto-reload` disables this).
 
 ## 4. Architecture map
 

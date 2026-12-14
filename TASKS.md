@@ -219,3 +219,15 @@ with the opencode todo list.
       top-left cluster.
 - [x] Verified non-transparent content spans most of the canvas (418×403 of
       523×430 pixels on the test render).
+
+## 19. Seamless update / restore view
+
+- [x] Active main tab and Atlas subtab are encoded in the URL hash; reload
+      restores `#examples`, `#atlas/world`, etc.
+- [x] Sidebar shows a source/build hash (`window.__WORLLM_VERSION__`).
+- [x] `/state` includes the version; browser reloads automatically when it
+      changes, preserving the hash route.
+- [x] Training detects source changes every 2 s, saves a checkpoint, shuts down
+      the dashboard and re-execs with `--resume` on the same run/port.
+- [x] `--no-auto-reload` disables the process restart.
+- [x] Live-tested: source edit triggered checkpoint + re-exec + resumed server.

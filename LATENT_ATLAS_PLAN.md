@@ -486,6 +486,15 @@ drove each change, not just the feature.
   a tiny top-left cluster.
 - Verified the rendered graph spans almost the full canvas.
 
+## Stage 25 — route persistence and seamless updates
+
+- URL hash stores the active main tab / Atlas subtab; reload restores it.
+- Sidebar shows the build hash; `/state` carries the same version.
+- Browser auto-reloads on version mismatch.
+- Training detects source changes, saves a checkpoint, shuts down the dashboard
+  and re-execs with `--resume` on the same run/port.
+- `--no-auto-reload` opts out; live-tested end-to-end.
+
 ## Open questions / risks
 
 - Tiny model may not encode much; be honest and show random-model baseline.

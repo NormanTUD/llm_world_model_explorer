@@ -126,6 +126,14 @@ dashboard to the local machine.
 
 Open the URL in your browser. The page updates live via `fetch` every second — **no reload needed**.
 
+The active page and Atlas subtab are written to the URL hash (for example
+`#examples` or `#atlas/world`), so a browser reload returns to the same view.
+The sidebar shows the current **build** hash. When the running server detects a
+code change, training saves `model_last.pkl`, stops the dashboard, re-executes
+itself with `--resume`, and restores the same run/port. The browser notices the
+new build version on its next `/state` poll and reloads automatically, preserving
+the hash route. Use `--no-auto-reload` to disable the process restart.
+
 The interface uses a persistent left sidebar with a mini loss plot and grouped navigation, plus a sticky top bar with the run status, live metric chips and an **Update now** button. The button regenerates examples and semantic checks immediately from the current model snapshot, without waiting for the next sample interval.
 
 - **Overview:** content-quality/health banner, a loss-stagnation diagnosis with concrete next actions (LR, regularisation, best checkpoint, data/curriculum, capacity), semantic-accuracy ring, training trend, best value/step and all metric cards,

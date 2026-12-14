@@ -19,6 +19,7 @@ Examples:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib.util
 import json
 import math
@@ -51,6 +52,27 @@ PROJECT_ROOT = SCRIPT_PATH.parent
 DEFAULT_DATA = PROJECT_ROOT / "world.txt"
 DEFAULT_RUNS = PROJECT_ROOT / "runs"
 VENV_DIR = PROJECT_ROOT / ".venv-worldllm"
+
+_VERSION_FILES = (
+    "worldllm.py",
+    "atlas_analysis.py",
+    "generate_ontology_50.py",
+    "start_test_run",
+    "enable_gpu.sh",
+)
+
+
+def code_version() -> str:
+    digest = hashlib.sha1()
+    for name in _VERSION_FILES:
+        path = PROJECT_ROOT / name
+        if path.exists():
+            digest.update(name.encode("ascii", "ignore"))
+            digest.update(path.read_bytes())
+    return digest.hexdigest()[:12]
+
+
+CODE_VERSION = code_version()
 BOOTSTRAP_ENV = "WORLDLLM_BOOTSTRAPPED"
 NO_BOOTSTRAP_ENV = "WORLDLLM_NO_BOOTSTRAP"
 PYTHON_VERSION_ENV = "WORLDLLM_PYTHON"
@@ -7102,6 +7124,7 @@ body {
   border-radius: 0 3px 3px 0; background: var(--accent);
 }
 .sidebar-footer { margin-top: 18px; padding: 14px 10px 0; border-top: 1px solid var(--line); font-size: 11px; line-height: 1.55; }
+.build-tag { margin-top: 7px; font-family: var(--mono); font-size: 8px; letter-spacing: .08em; color: #475569; }
 
 .topline { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; flex-wrap: wrap; }
 .headline { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
@@ -7362,13 +7385,63 @@ body {
 """
 
 TABS_JS = """
+function currentAtlasSubtab() {
+  const active = document.querySelector('.atlas-subtab.active');
+  return active ? active.dataset.atlasTab : null;
+}
+function routeHash(tab, sub) {
+  if (tab === 'atlas' && sub) return '#atlas/' + sub;
+  return '#' + tab;
+}
+function writeRoute(tab, sub) {
+  const next = routeHash(tab, sub);
+  if (window.location.hash !== next) {
+    history.replaceState(null, '', next);
+  }
+}
+function readRoute() {
+  const raw = decodeURIComponent((window.location.hash || '').replace(/^#/, ''));
+  if (!raw) return null;
+  if (raw.startsWith('atlas/')) return { tab: 'atlas', sub: raw.slice('atlas/'.length) };
+  return { tab: raw.split('/')[0], sub: null };
+}
+function applyRoute(tab, sub, updateHash) {
+  const button = document.querySelector('.tab-button[data-tab="' + tab + '"]');
+  if (!button) return false;
+  document.querySelectorAll('.tab-button').forEach(b => b.classList.toggle('active', b === button));
+  document.querySelectorAll('.tab-pane').forEach(p => p.classList.toggle('active', p.id === 'pane-' + tab));
+  if (updateHash) writeRoute(tab, sub);
+  if (tab === 'atlas' && sub) {
+    const applySub = () => {
+      const subButton = document.querySelector('.atlas-subtab[data-atlas-tab="' + sub + '"]');
+      if (subButton) subButton.click();
+    };
+    if (window.Atlas && window.Atlas.state && window.Atlas.state.data) applySub();
+    else setTimeout(applySub, 120);
+  }
+  return true;
+}
 document.querySelectorAll('.tab-button').forEach(btn => {
   btn.addEventListener('click', () => {
     const tab = btn.dataset.tab;
-    document.querySelectorAll('.tab-button').forEach(b => b.classList.toggle('active', b === btn));
-    document.querySelectorAll('.tab-pane').forEach(p => p.classList.toggle('active', p.id === 'pane-' + tab));
+    const sub = tab === 'atlas' ? (currentAtlasSubtab() || 'objects') : null;
+    applyRoute(tab, sub, true);
   });
 });
+document.querySelectorAll('.atlas-subtab').forEach(btn => {
+  btn.addEventListener('click', () => writeRoute('atlas', btn.dataset.atlasTab));
+});
+window.addEventListener('hashchange', () => {
+  const route = readRoute();
+  if (route) applyRoute(route.tab, route.sub, false);
+});
+function restoreRoute() {
+  const route = readRoute();
+  if (route) applyRoute(route.tab, route.sub, false);
+}
+if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', restoreRoute);
+else restoreRoute();
+setTimeout(restoreRoute, 40);
 """
 
 WEB_JS = """
@@ -7377,6 +7450,10 @@ async function tick() {
   try {
     const res = await fetch('/state', { cache: 'no-store' });
     const data = await res.json();
+    if (data.version && window.__WORLLM_VERSION__ && data.version !== window.__WORLLM_VERSION__) {
+      location.reload();
+      return;
+    }
     for (const [id, html] of Object.entries(data.sections || {})) {
       if (cache[id] === html) continue;
       const el = document.getElementById(id);
@@ -13505,7 +13582,7 @@ def _web_page(sections: Dict[str, str], live: bool, static: bool = False, atlas_
         + nav
         + '<div class="sidebar-footer"><div class="muted">'
         'Updates live without reload. Use Update now for fresh examples and semantic checks.'
-        '</div></div>'
+        f'</div><div class="build-tag">build {CODE_VERSION}</div></div>'
         '</aside>'
     )
 
@@ -13579,7 +13656,8 @@ def _web_page(sections: Dict[str, str], live: bool, static: bool = False, atlas_
         + '</main>'
     )
 
-    scripts = f"<script>{TABS_JS}</script>"
+    scripts = f"<script>window.__WORLLM_VERSION__ = {json.dumps(CODE_VERSION)};</script>"
+    scripts += f"<script>{TABS_JS}</script>"
     scripts += f"<script>{CHART_JS}</script>"
     if not static:
         scripts += f"<script>{WEB_JS}</script>"
@@ -13780,6 +13858,7 @@ class LiveWebDashboard:
                 "sections": dict(self._sections),
                 "live": self._live,
                 "updated": self._updated,
+                "version": CODE_VERSION,
             }
 
     def page_html(self) -> str:
@@ -15013,6 +15092,51 @@ def make_train_config(args: argparse.Namespace, dtype_name: str) -> TrainConfig:
     )
 
 
+def _strip_argv_flags(argv: Sequence[str], names: Sequence[str]) -> List[str]:
+    out: List[str] = []
+    index = 0
+    while index < len(argv):
+        arg = argv[index]
+        matched = False
+        for name in names:
+            if arg == name:
+                index += 2
+                matched = True
+                break
+            if arg.startswith(name + "="):
+                index += 1
+                matched = True
+                break
+        if matched:
+            continue
+        out.append(arg)
+        index += 1
+    return out
+
+
+def _auto_reload_argv(args: argparse.Namespace, port: Optional[int]) -> List[str]:
+    remove = (
+        "--run",
+        "--resume",
+        "--init-from",
+        "--init-run",
+        "--init-checkpoint",
+        "--recreate_ontology_file",
+        "--web-port",
+        "--web-host",
+        "--no-auto-reload",
+        "--auto-reload",
+    )
+    argv = _strip_argv_flags(list(sys.argv[1:]), remove)
+    if not argv or argv[0] != "train":
+        argv = ["train"] + [item for item in argv if item != "train"]
+    argv += ["--run", str(args.run), "--resume"]
+    if not getattr(args, "no_web", False):
+        argv += ["--web-port", str(int(port if port is not None else args.web_port))]
+        argv += ["--web-host", str(args.web_host)]
+    return argv
+
+
 def run_training(args: argparse.Namespace) -> None:
     global _ACTIVE_WEB
     dtype = np.float64 if args.dtype == "float64" else np.float32
@@ -15774,6 +15898,8 @@ def run_training(args: argparse.Namespace) -> None:
             last_completed_step = start_step - 1
             best_step = start_step - 1
             early_stop_info = None
+            auto_reload_version = CODE_VERSION
+            last_auto_reload_check = time.time()
             while step < train_config.steps:
                 if web.control.get("paused"):
                     dashboard.status = "paused"
@@ -15956,6 +16082,30 @@ def run_training(args: argparse.Namespace) -> None:
                 update_web(True)
                 if should_eval or should_sample or should_save:
                     update_web(True, force=True)
+
+                if not getattr(args, "no_auto_reload", False) and time.time() - last_auto_reload_check >= 2.0:
+                    last_auto_reload_check = time.time()
+                    current_version = code_version()
+                    if current_version != auto_reload_version:
+                        console.print(
+                            f"[magenta]source change detected[/] · {auto_reload_version} → {current_version}\n"
+                            "saving checkpoint, stopping the dashboard, and resuming in a fresh process …"
+                        )
+                        save_checkpoint(
+                            last_path, params, optimizer, step, best_val,
+                            history, model_config, train_config, tokenizer, lr_multiplier,
+                        )
+                        update_web(True, force=True)
+                        if web.server is not None:
+                            try:
+                                web.server.shutdown()
+                                web.server.server_close()
+                            except Exception:
+                                pass
+                        restart_argv = _auto_reload_argv(args, web.port)
+                        sys.stdout.flush()
+                        sys.stderr.flush()
+                        os.execv(sys.executable, [sys.executable, str(SCRIPT_PATH), *restart_argv])
 
                 step += 1
                 if train_config.train_forever and step >= train_config.steps:
@@ -16678,6 +16828,7 @@ def build_parser() -> argparse.ArgumentParser:
     train.add_argument("--no-web", action="store_true", help="do not start the local live browser dashboard")
     train.add_argument("--web-port", type=int, default=8765, help="port for the live browser dashboard (0 = auto)")
     train.add_argument("--web-host", default="0.0.0.0", help="bind address for the live dashboard (default 0.0.0.0 = LAN-visible; use 127.0.0.1 for local-only)")
+    train.add_argument("--no-auto-reload", action="store_true", help="disable automatic checkpoint + restart when source files change")
 
     sample = sub.add_parser("sample", help="sample from a saved run")
     sample.add_argument("--run", default="001", help="run id")
