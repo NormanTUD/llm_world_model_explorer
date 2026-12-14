@@ -17998,7 +17998,21 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main() -> None:
     parser = build_parser()
-    args = parser.parse_args()
+    args, unknown = parser.parse_known_args()
+    if unknown:
+        if getattr(args, "command", None) == "train" and getattr(args, "run", None):
+            # Compatibility for restart commands produced by older builds:
+            # a boolean flag such as --resume could leave the run id as a
+            # stray positional next to --run <id>.
+            leftover = [token for token in unknown if str(token) != str(args.run)]
+            if len(leftover) != len(unknown):
+                console.print(
+                    f"[yellow]Ignoring stray legacy run id:[/] {args.run}"
+                )
+            if leftover:
+                parser.error("unrecognized arguments: " + " ".join(leftover))
+        else:
+            parser.error("unrecognized arguments: " + " ".join(unknown))
     try:
         if args.command == "train":
             run_training(args)

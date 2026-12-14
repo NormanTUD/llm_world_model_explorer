@@ -347,3 +347,10 @@ with the opencode todo list.
       then alphabetically by prompt.
 - [x] Each wrong row shows `wrong top5: N/5 · P%`.
 - [x] Added regression coverage for the ordering.
+
+## 33. Legacy restart-command compatibility
+
+- [x] Restart argv now distinguishes value flags from boolean flags.
+- [x] `main()` tolerates a stray duplicated run id from older restart commands
+      by ignoring an unknown token equal to `--run <id>`.
+- [x] Added parser regression coverage for a legacy `... --run 002 002` command.

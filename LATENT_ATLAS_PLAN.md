@@ -574,6 +574,12 @@ drove each change, not just the feature.
   mass, then prompt alphabetically.
 - Wrong rows display their wrong-candidate count and probability mass.
 
+## Stage 37 — legacy restart compatibility
+
+- `main()` now ignores a stray duplicated run id produced by older restart
+  command builders, while still rejecting genuinely unknown arguments.
+- Added regression test for `--resume --run 002 002`.
+
 ## Open questions / risks
 
 - Tiny model may not encode much; be honest and show random-model baseline.

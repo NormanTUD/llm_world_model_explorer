@@ -194,6 +194,15 @@ class SemanticOntologyAlignment(unittest.TestCase):
         ordered = sorted(rows, key=w._semantic_wrongness_key)
         self.assertEqual([row["prompt"] for row in ordered], ["gamma", "beta", "alpha", "zeta"])
 
+    def test_zz_legacy_stray_run_id_is_tolerated_by_parser(self) -> None:
+        parser = w.build_parser()
+        args, unknown = parser.parse_known_args([
+            "train", "--resume", "--run", "002", "002", "--steps", "1",
+        ])
+        self.assertEqual(args.run, "002")
+        self.assertTrue(args.resume)
+        self.assertEqual(unknown, ["002"])
+
     def test_zz_case_count(self) -> None:
         self.assertGreater(type(self).checked, 4000)
 
