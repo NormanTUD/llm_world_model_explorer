@@ -14690,6 +14690,18 @@ def _local_lan_urls(port: int) -> List[str]:
     return sorted(urls)
 
 
+class _QuietThreadingHTTPServer(ThreadingHTTPServer):
+    """Threading server that does not spam tracebacks for client disconnects."""
+
+    daemon_threads = True
+
+    def handle_error(self, request, client_address) -> None:
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)):
+            return
+        super().handle_error(request, client_address)
+
+
 class LiveWebDashboard:
     def __init__(
         self,
@@ -15603,12 +15615,15 @@ class LiveWebDashboard:
                     self.send_error(404)
                     return
                 payload = body.encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", f"{ctype}; charset=utf-8")
-                self.send_header("Cache-Control", "no-store")
-                self.send_header("Content-Length", str(len(payload)))
-                self.end_headers()
-                self.wfile.write(payload)
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Type", f"{ctype}; charset=utf-8")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    return
 
             def do_POST(self) -> None:
                 parsed = urlparse(self.path)
@@ -15659,12 +15674,15 @@ class LiveWebDashboard:
                     self.send_error(404)
                     return
                 body = json.dumps(response, ensure_ascii=True).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.send_header("Cache-Control", "no-store")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    return
 
             def log_message(self, fmt: str, *args: Any) -> None:
                 return
@@ -15673,13 +15691,13 @@ class LiveWebDashboard:
         bind_host = host or "0.0.0.0"
         self.host = bind_host
         try:
-            server = ThreadingHTTPServer((bind_host, selected), Handler)
+            server = _QuietThreadingHTTPServer((bind_host, selected), Handler)
         except OSError:
             self.host = "127.0.0.1"
             try:
-                server = ThreadingHTTPServer(("127.0.0.1", selected), Handler)
+                server = _QuietThreadingHTTPServer(("127.0.0.1", selected), Handler)
             except OSError:
-                server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+                server = _QuietThreadingHTTPServer(("127.0.0.1", 0), Handler)
         server.daemon_threads = True
         server.dashboard = dashboard  # type: ignore[attr-defined]
         self.server = server

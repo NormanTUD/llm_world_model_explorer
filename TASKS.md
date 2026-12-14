@@ -307,3 +307,10 @@ with the opencode todo list.
       so step-0 sampling no longer blocks auto-reload for minutes.
 - [x] Live-tested source-change restart: checkpoint saved, process re-executed,
       same run/port resumed from the saved step.
+
+## 28. Client disconnect noise
+
+- [x] HTTP GET/POST writes catch `BrokenPipeError`, `ConnectionResetError` and
+      `ConnectionAbortedError` instead of printing request-thread tracebacks.
+- [x] Added a quiet `ThreadingHTTPServer` subclass for any remaining client
+      disconnect errors.
