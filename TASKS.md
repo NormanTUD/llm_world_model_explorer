@@ -322,3 +322,12 @@ with the opencode todo list.
 - [x] Shell log shows: `reload requested`, checkpoint save, old instance stopped,
       new instance started with `--resume`, and `New instance is active`.
 - [x] `/state` reports the new build version on the same run/port.
+
+## 30. Semantic table readability
+
+- [x] Semantic checks now list **wrong sentences first** with their own section.
+- [x] Correct checks are in a separate collapsible block (open automatically when
+      there are no wrong checks).
+- [x] Summary shows top1/top5 correct counts plus explicit correct/wrong/total
+      badges.
+- [x] Category bars remain below the wrong-first table.

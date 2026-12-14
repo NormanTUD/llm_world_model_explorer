@@ -554,6 +554,13 @@ drove each change, not just the feature.
 - Negator semantic completion is restricted to negator/connector tokens, avoiding
   long step-0 sampling stalls that delayed auto-reload.
 
+## Stage 34 — semantic failure-first UI
+
+- Semantic checks now show wrong sentences at the top in a dedicated section.
+- Correct checks are collapsed separately; counts for correct/wrong/total and
+  top1/top5 sit directly under the score.
+- Category bars remain below the tables.
+
 ## Open questions / risks
 
 - Tiny model may not encode much; be honest and show random-model baseline.

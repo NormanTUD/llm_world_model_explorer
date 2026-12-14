@@ -7055,35 +7055,61 @@ def _web_sections(state: Dict[str, Any]) -> Dict[str, str]:
         examples_html = '<div class="muted">waiting for the first sample ...</div>'
 
     if semantic_results:
-        rows = []
+        prepared = []
         category_stats: Dict[str, List[int]] = {}
+        top5_correct = 0
         for i, item in enumerate(semantic_results, 1):
             prompt, prediction, rule, ok = item[:4]
             category = item[4] if len(item) > 4 else "-"
             alternatives = item[5] if len(item) > 5 else []
             any_ok = bool(item[6]) if len(item) > 6 else bool(ok)
+            top5_correct += 1 if any_ok else 0
             bucket = category_stats.setdefault(category, [0, 0, 0])
             bucket[0] += 1
             bucket[1] += 1 if ok else 0
             bucket[2] += 1 if any_ok else 0
-            row_class = "semantic-wrong" if not ok else ""
-            def alt_badge(alt):
-                completion = alt.get("completion")
-                title = f' title="{html_escape(str(completion))}"' if completion else ""
-                return (
-                    f'<span class="atlas-badge {("self" if alt.get("correct") else "other")}"{title}>'
-                    f'{html_escape(str(alt.get("token", "?")))} '
-                    f'<small>{float(alt.get("p", 0)) * 100:.0f}%</small></span>'
-                )
-            alt_badges = " ".join(alt_badge(alt) for alt in alternatives[:5]) or '<span class="muted">–</span>'
-            rows.append(
-                f'<tr class="{row_class}"><td class="num">{i}</td>'
-                f'<td><span class="atlas-badge">{html_escape(category)}</span></td>'
-                f'<td><code>{html_escape(prompt)}</code></td>'
-                f'<td><code>{html_escape(prediction or "-")}</code></td>'
-                f'<td>{alt_badges}</td>'
-                f'<td class="rule">{html_escape(rule)}</td><td>{_web_badge(ok)}</td></tr>'
+            prepared.append({
+                "i": i,
+                "prompt": prompt,
+                "prediction": prediction,
+                "rule": rule,
+                "ok": bool(ok),
+                "category": category,
+                "alternatives": alternatives,
+                "any_ok": any_ok,
+            })
+        def alt_badge(alt):
+            completion = alt.get("completion")
+            title = f' title="{html_escape(str(completion))}"' if completion else ""
+            return (
+                f'<span class="atlas-badge {("self" if alt.get("correct") else "other")}"{title}>'
+                f'{html_escape(str(alt.get("token", "?")))} '
+                f'<small>{float(alt.get("p", 0)) * 100:.0f}%</small></span>'
             )
+        def semantic_table(items):
+            if not items:
+                return ""
+            rows = []
+            for number, item in enumerate(items, 1):
+                alt_badges = " ".join(alt_badge(alt) for alt in item["alternatives"][:5]) or '<span class="muted">–</span>'
+                row_class = "" if item["ok"] else "semantic-wrong"
+                rows.append(
+                    f'<tr class="{row_class}"><td class="num">{number}</td>'
+                    f'<td><span class="atlas-badge">{html_escape(item["category"])}</span></td>'
+                    f'<td><code>{html_escape(item["prompt"])}</code></td>'
+                    f'<td><code>{html_escape(item["prediction"] or "-")}</code></td>'
+                    f'<td>{alt_badges}</td>'
+                    f'<td class="rule">{html_escape(item["rule"])}</td>'
+                    f'<td>{_web_badge(item["ok"])}</td></tr>'
+                )
+            return (
+                '<table class="data"><thead><tr><th>#</th><th>category</th><th>prompt</th>'
+                '<th>prediction</th><th>top 5 paths</th><th>rule</th><th>result</th></tr></thead><tbody>'
+                + "".join(rows)
+                + "</tbody></table>"
+            )
+        wrong_items = [item for item in prepared if not item["ok"]]
+        correct_items = [item for item in prepared if item["ok"]]
         cat_cards = []
         for category in sorted(category_stats):
             total, correct, any_correct = category_stats[category]
@@ -7098,17 +7124,34 @@ def _web_sections(state: Dict[str, Any]) -> Dict[str, str]:
                 f'<div class="qc-bar" style="margin-top:3px"><i style="width:{any_acc * 100:.1f}%;background:#a78bfa;box-shadow:0 0 10px #a78bfa"></i></div>'
                 '</div>'
             )
+        wrong_table = (
+            semantic_table(wrong_items)
+            if wrong_items
+            else '<div class="semantic-all-good">All checks passed in this snapshot.</div>'
+        )
+        correct_block = ""
+        if correct_items:
+            open_attr = " open" if not wrong_items else ""
+            correct_block = (
+                f'<details class="semantic-correct-details"{open_attr}>'
+                f'<summary>Correct checks ({len(correct_items)})</summary>'
+                + semantic_table(correct_items)
+                + '</details>'
+            )
         semantic_html = (
             f'<div class="semantic-summary"><div class="semantic-score">'
             f'{semantic_accuracy * 100:.1f}%</div>'
             f'<div class="progress"><span style="width:{semantic_accuracy * 100:.1f}%"></span></div>'
-            f'<div class="muted">{semantic_correct}/{semantic_total} top1 correct · checked at step '
+            f'<div class="muted">{semantic_correct}/{semantic_total} top1 correct · '
+            f'{top5_correct}/{semantic_total} top5 correct · checked at step '
             f'{semantic_step if semantic_step is not None else "-"}</div></div>'
-            '<h3>by category</h3><div class="quality-cats">' + "".join(cat_cards) + '</div>'
-            '<table class="data"><thead><tr><th>#</th><th>category</th><th>prompt</th>'
-            '<th>prediction</th><th>top 5 paths</th><th>rule</th><th>result</th></tr></thead><tbody>'
-            + "".join(rows)
-            + "</tbody></table>"
+            f'<div class="semantic-counts"><span class="badge ok">{semantic_correct} correct</span>'
+            f'<span class="badge bad">{len(wrong_items)} wrong</span>'
+            f'<span class="badge unknown">{semantic_total} total</span></div>'
+            f'<h3 class="semantic-section-title">wrong sentences first · {len(wrong_items)}</h3>'
+            + wrong_table
+            + correct_block
+            + '<h3>by category</h3><div class="quality-cats">' + "".join(cat_cards) + '</div>'
         )
     else:
         semantic_html = '<div class="muted">waiting for the first semantic check ...</div>'
@@ -14485,6 +14528,12 @@ QUALITY_CSS = r"""
 .qc-bar { height:5px; margin-top:7px; border-radius:999px; background:#1e293b; overflow:hidden; }
 .qc-bar i { display:block; height:100%; border-radius:999px; transition:width .45s ease; }
 .semantic-wrong td { background:rgba(251,113,133,.045) !important; }
+.semantic-counts { display:flex; flex-wrap:wrap; gap:7px; margin:-4px 0 14px; }
+.semantic-section-title { margin:16px 0 8px !important; color:#fda4af !important; font-size:11px !important; letter-spacing:.08em; text-transform:uppercase; }
+.semantic-all-good { padding:11px 13px; border:1px solid rgba(74,222,128,.28); border-radius:10px; background:rgba(34,197,94,.07); color:#86efac; font-size:12px; }
+.semantic-correct-details { margin:12px 0 4px; border:1px solid rgba(148,163,184,.14); border-radius:10px; padding:9px 11px; background:rgba(2,6,23,.28); }
+.semantic-correct-details summary { cursor:pointer; color:#7dd3fc; font-family:var(--mono); font-size:9px; letter-spacing:.08em; text-transform:uppercase; }
+.semantic-correct-details[open] summary { margin-bottom:8px; }
 
 """
 
