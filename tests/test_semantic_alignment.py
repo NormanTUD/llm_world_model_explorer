@@ -7,6 +7,7 @@ enough for a pre-commit hook and runs without training a model.
 
 from __future__ import annotations
 
+import argparse
 import itertools
 import subprocess
 import sys
@@ -153,6 +154,26 @@ class SemanticOntologyAlignment(unittest.TestCase):
             self.assert_true(row["target"], "random target")
             self.assertEqual(row["expected"], row["target"].split()[-1])
             self.assertNotIn(row["category"], {"property", "random_property"})
+
+    def test_zz_auto_reload_argv_does_not_duplicate_run_value(self) -> None:
+        old_argv = list(sys.argv)
+        try:
+            sys.argv = [
+                "worldllm.py", "train", "--device", "auto",
+                "--data", "ontology_world_50.txt", "--epochs=1000",
+                "--resume", "--run", "002", "--require-gpu",
+            ]
+            args = argparse.Namespace(
+                run="002", no_web=False, web_port=8765, web_host="0.0.0.0"
+            )
+            restart = w._auto_reload_argv(args, 8765)
+        finally:
+            sys.argv = old_argv
+        self.assertEqual(restart.count("002"), 1)
+        self.assertIn("--resume", restart)
+        run_index = restart.index("--run")
+        self.assertEqual(restart[run_index + 1], "002")
+        self.assertNotIn("002", restart[:run_index])
 
     def test_zz_case_count(self) -> None:
         self.assertGreater(type(self).checked, 4000)

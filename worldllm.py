@@ -16140,13 +16140,20 @@ def make_train_config(args: argparse.Namespace, dtype_name: str) -> TrainConfig:
     )
 
 
-def _strip_argv_flags(argv: Sequence[str], names: Sequence[str]) -> List[str]:
+def _strip_argv_flags(
+    argv: Sequence[str],
+    value_flags: Sequence[str],
+    boolean_flags: Sequence[str] = (),
+) -> List[str]:
     out: List[str] = []
     index = 0
     while index < len(argv):
         arg = argv[index]
+        if arg in boolean_flags:
+            index += 1
+            continue
         matched = False
-        for name in names:
+        for name in value_flags:
             if arg == name:
                 index += 2
                 matched = True
@@ -16163,19 +16170,17 @@ def _strip_argv_flags(argv: Sequence[str], names: Sequence[str]) -> List[str]:
 
 
 def _auto_reload_argv(args: argparse.Namespace, port: Optional[int]) -> List[str]:
-    remove = (
+    value_flags = (
         "--run",
-        "--resume",
         "--init-from",
         "--init-run",
         "--init-checkpoint",
         "--recreate_ontology_file",
         "--web-port",
         "--web-host",
-        "--no-auto-reload",
-        "--auto-reload",
     )
-    argv = _strip_argv_flags(list(sys.argv[1:]), remove)
+    boolean_flags = ("--resume", "--no-auto-reload", "--auto-reload")
+    argv = _strip_argv_flags(list(sys.argv[1:]), value_flags, boolean_flags)
     if not argv or argv[0] != "train":
         argv = ["train"] + [item for item in argv if item != "train"]
     argv += ["--run", str(args.run), "--resume"]
