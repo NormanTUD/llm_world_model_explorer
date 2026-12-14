@@ -187,9 +187,10 @@ scientific instrument for the internals of the current model snapshot:
   object identity survives. The Atlas opens on the final stream by default and
   shows the selected stream in a badge everywhere.
 - **World-model lab** — internal k-nearest-neighbour graph overlaid on the
-  ontology, explicit **adjacency matrices** (real graph, symmetric/directed
-  residual kNN, MLP activation kNN, model parent probabilities/top-1, residual
-  minus real, and mean residual across layers) with stream and k controls,
+  ontology, explicit **adjacency matrices** (real graph, real is-a closure,
+  graph distance ≤2, symmetric/directed residual kNN, MLP activation kNN,
+  model parent probabilities/top-1, residual minus real, and mean residual
+  across layers) with stream, k and row/column-order controls,
   a counterfactual relation matrix
   `p(target | “subject is a/an”)`,
   a **model-only ontology reconstruction** next to the real graph (green =

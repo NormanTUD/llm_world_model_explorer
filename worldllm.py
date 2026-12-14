@@ -9856,9 +9856,11 @@ const Atlas = (function () {
       '</div>' +
       '<div class="atlas-card wide" id="atlas-card-adjacency"><h3>Adjacency matrices · graph / residual / MLP / model</h3>' +
         '<div class="atlas-caption">Compare every candidate graph on the same concept set. <b>Real graph</b> is the ontology. <b>Residual kNN</b> is extracted from internal concept vectors. <b>MLP kNN</b> comes from hidden-unit activation profiles. <b>Model matrices</b> come from the next-token parent probabilities. Use the stream selector to inspect a single layer or the mean across all layers.</div>' +
-        '<div class="atlas-controls"><label>stream <select id="atlas-adj-layer">' + layerOptions + '</select></label><label>k neighbours <select id="atlas-adj-k"><option value="2">2</option><option value="3" selected>3</option><option value="4">4</option><option value="5">5</option><option value="6">6</option><option value="8">8</option></select></label><span id="atlas-adj-status" class="muted"></span></div>' +
+        '<div class="atlas-controls"><label>stream <select id="atlas-adj-layer">' + layerOptions + '</select></label><label>k neighbours <select id="atlas-adj-k"><option value="2">2</option><option value="3" selected>3</option><option value="4">4</option><option value="5">5</option><option value="6">6</option><option value="8">8</option></select></label><label>order <select id="atlas-adj-order"><option value="graph" selected>graph hierarchy</option><option value="alpha">alphabetical</option><option value="pca">PCA order</option></select></label><span id="atlas-adj-status" class="muted"></span></div>' +
         '<div class="atlas-grid two">' +
-          '<div class="atlas-card"><h4 class="atlas-mini-title">real ontology adjacency</h4><div class="adj-desc">Binary is-a graph. 1 = child/parent pair.</div><canvas id="atlas-adj-real" class="atlas-canvas heat" style="height:280px"></canvas></div>' +
+          '<div class="atlas-card"><h4 class="atlas-mini-title">real ontology adjacency</h4><div class="adj-desc">Binary direct is-a graph. 1 = child/parent pair.</div><canvas id="atlas-adj-real" class="atlas-canvas heat" style="height:280px"></canvas></div>' +
+          '<div class="atlas-card"><h4 class="atlas-mini-title">real is-a closure</h4><div class="adj-desc">1 = column is an ancestor of row (transitive is-a).</div><canvas id="atlas-adj-closure" class="atlas-canvas heat" style="height:280px"></canvas></div>' +
+          '<div class="atlas-card"><h4 class="atlas-mini-title">real graph distance ≤ 2</h4><div class="adj-desc">1 = parent, child or sibling within two ontology steps.</div><canvas id="atlas-adj-distance" class="atlas-canvas heat" style="height:280px"></canvas></div>' +
           '<div class="atlas-card"><h4 class="atlas-mini-title" id="atlas-adj-residual-title">residual concept kNN · symmetric</h4><div class="adj-desc">Undirected union of kNN edges from residual concept vectors.</div><canvas id="atlas-adj-residual" class="atlas-canvas heat" style="height:280px"></canvas></div>' +
           '<div class="atlas-card"><h4 class="atlas-mini-title" id="atlas-adj-directed-title">residual concept kNN · directed</h4><div class="adj-desc">Row i = the k nearest internal concepts to concept i.</div><canvas id="atlas-adj-directed" class="atlas-canvas heat" style="height:280px"></canvas></div>' +
           '<div class="atlas-card"><h4 class="atlas-mini-title" id="atlas-adj-mlp-title">MLP activation kNN</h4><div class="adj-desc">kNN from the hidden-unit activation profile at this block.</div><canvas id="atlas-adj-mlp" class="atlas-canvas heat" style="height:280px"></canvas></div>' +
@@ -9994,6 +9996,11 @@ const Atlas = (function () {
     if (adjK) adjK.addEventListener('change', () => {
       drawAdjacencyMatrices();
       refocus('atlas-adj-k');
+    });
+    const adjOrder = id('atlas-adj-order');
+    if (adjOrder) adjOrder.addEventListener('change', () => {
+      drawAdjacencyMatrices();
+      refocus('atlas-adj-order');
     });
     drawReconstruction();
     const reconThreshold = id('atlas-recon-threshold');
@@ -10477,7 +10484,9 @@ const Atlas = (function () {
     const index = {};
     nodes.forEach((node, i) => { index[node.id] = i; });
     const status = id('atlas-adj-status');
-    if (status) status.textContent = 'stream ' + (layers[layerIndex] || layerIndex) + ' · k=' + k;
+    const orderSelect = id('atlas-adj-order');
+    const orderMode = orderSelect ? orderSelect.value : 'graph';
+    if (status) status.textContent = 'stream ' + (layers[layerIndex] || layerIndex) + ' · k=' + k + ' · order ' + orderMode;
     const cosine = (a, b) => {
       if (!a || !b) return 0;
       let dot = 0, na = 0, nb = 0;
@@ -10536,6 +10545,29 @@ const Atlas = (function () {
       row.forEach((value, j) => { if (i !== j && value > bestValue) { best = j; bestValue = value; } });
       if (best >= 0) modelTop[i][best] = 1;
     });
+    const closure = Array.from({ length: n }, () => Array(n).fill(0));
+    nodes.forEach((node, i) => {
+      let current = node.parent;
+      let guard = 0;
+      while (current && index[current] != null && guard++ < n) {
+        closure[i][index[current]] = 1;
+        current = nodes[index[current]].parent;
+      }
+    });
+    const distances = Array.from({ length: n }, () => Array(n).fill(Infinity));
+    for (let i = 0; i < n; i++) distances[i][i] = 0;
+    real.forEach((row, i) => row.forEach((value, j) => { if (value) distances[i][j] = 1; }));
+    for (let k2 = 0; k2 < n; k2++) {
+      for (let i = 0; i < n; i++) {
+        if (!Number.isFinite(distances[i][k2])) continue;
+        for (let j = 0; j < n; j++) {
+          if (distances[i][k2] + distances[k2][j] < distances[i][j]) distances[i][j] = distances[i][k2] + distances[k2][j];
+        }
+      }
+    }
+    const distance2 = Array.from({ length: n }, (_, i) =>
+      Array.from({ length: n }, (_v, j) => i !== j && distances[i][j] <= 2 ? 1 : 0)
+    );
     const diff = real.map((row, i) => row.map((value, j) => {
       const internal = residual[i][j] > 0 ? 1 : 0;
       if (value && internal) return 0;
@@ -10543,16 +10575,48 @@ const Atlas = (function () {
       if (value) return -1;
       return 0;
     }));
-    const labels = nodes.map(node => node.id);
+    function hierarchyOrder() {
+      const children = {};
+      const roots = [];
+      nodes.forEach((node, i) => {
+        if (node.parent && index[node.parent] != null) {
+          children[index[node.parent]] = children[index[node.parent]] || [];
+          children[index[node.parent]].push(i);
+        } else {
+          roots.push(i);
+        }
+      });
+      const order = [];
+      const visit = i => {
+        order.push(i);
+        (children[i] || []).sort((a, b) => nodes[a].id.localeCompare(nodes[b].id)).forEach(visit);
+      };
+      roots.sort((a, b) => nodes[a].id.localeCompare(nodes[b].id)).forEach(visit);
+      for (let i = 0; i < n; i++) if (!order.includes(i)) order.push(i);
+      return order;
+    }
+    let order;
+    if (orderMode === 'alpha') {
+      order = nodes.map((_node, i) => i).sort((a, b) => nodes[a].id.localeCompare(nodes[b].id));
+    } else if (orderMode === 'pca') {
+      const pca = (data.concept_pca || [])[layerIndex] || [];
+      order = nodes.map((_node, i) => i).sort((a, b) => Number((pca[a] || [0])[0] || 0) - Number((pca[b] || [0])[0] || 0));
+    } else {
+      order = hierarchyOrder();
+    }
+    const reorder = matrix => order.map(i => order.map(j => matrix[i][j]));
+    const labels = order.map(i => nodes[i].id);
     const common = { height: 280, kind: 'sequential', from: '#0b1220', to: '#38bdf8', rowLabels: labels, colLabels: labels, rowEvery: 2, colEvery: 2, hitLabel: true };
-    drawHeatmap(id('atlas-adj-real'), real, { ...common, to: '#34d399' });
-    drawHeatmap(id('atlas-adj-residual'), residual, common);
-    drawHeatmap(id('atlas-adj-directed'), residualDirected, common);
-    drawHeatmap(id('atlas-adj-mlp'), mlp || Array.from({ length: n }, () => Array(n).fill(0)), { ...common, to: '#a78bfa' });
-    drawHeatmap(id('atlas-adj-model'), model, { ...common, to: '#fbbf24' });
-    drawHeatmap(id('atlas-adj-model-top'), modelTop, { ...common, to: '#fbbf24' });
-    drawHeatmap(id('atlas-adj-diff'), diff, { ...common, kind: 'diverging' });
-    drawHeatmap(id('atlas-adj-mean'), meanResidual, { ...common, to: '#34d399' });
+    drawHeatmap(id('atlas-adj-real'), reorder(real), { ...common, to: '#34d399' });
+    drawHeatmap(id('atlas-adj-closure'), reorder(closure), { ...common, to: '#34d399' });
+    drawHeatmap(id('atlas-adj-distance'), reorder(distance2), { ...common, to: '#38bdf8' });
+    drawHeatmap(id('atlas-adj-residual'), reorder(residual), common);
+    drawHeatmap(id('atlas-adj-directed'), reorder(residualDirected), common);
+    drawHeatmap(id('atlas-adj-mlp'), reorder(mlp || Array.from({ length: n }, () => Array(n).fill(0))), { ...common, to: '#a78bfa' });
+    drawHeatmap(id('atlas-adj-model'), reorder(model), { ...common, to: '#fbbf24' });
+    drawHeatmap(id('atlas-adj-model-top'), reorder(modelTop), { ...common, to: '#fbbf24' });
+    drawHeatmap(id('atlas-adj-diff'), reorder(diff), { ...common, kind: 'diverging' });
+    drawHeatmap(id('atlas-adj-mean'), reorder(meanResidual), { ...common, to: '#34d399' });
     const streamName = layers[layerIndex] || ('stream ' + layerIndex);
     const mlpName = layers[Math.min(mlpIndex + 1, layers.length - 1)] || ('block ' + (mlpIndex + 1));
     const residualTitle = id('atlas-adj-residual-title');
@@ -10572,7 +10636,7 @@ const Atlas = (function () {
     const recall = realEdges ? matched / realEdges : 0;
     const reading = id('atlas-adj-reading');
     if (reading) {
-      reading.innerHTML = '<b>Selected stream:</b> ' + h(streamName) + ' · <b>k:</b> ' + k +
+      reading.innerHTML = '<b>Selected stream:</b> ' + h(streamName) + ' · <b>k:</b> ' + k + ' · <b>order:</b> ' + h(orderMode) +
         '<br><b>Residual kNN vs real graph:</b> precision ' + (precision * 100).toFixed(0) + '% · recall ' +
         (recall * 100).toFixed(0) + '% (' + matched + '/' + realEdges + ' real edges recovered; ' +
         internalEdges + ' internal edges).<br>' +

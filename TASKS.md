@@ -252,3 +252,13 @@ with the opencode todo list.
       matrices and keeps focus.
 - [x] Difference matrix explains rose = internal-only, blue = real-only.
 - [x] Search “adjacency” now auto-loads the Atlas snapshot if needed.
+
+## 22. Adjacency layout and ordering
+
+- [x] Added hierarchy / alphabetical / PCA row-column ordering so graph
+      structure is visible instead of appearing as random scattered cells.
+- [x] Added real is-a closure and real graph-distance ≤2 matrices.
+- [x] All ten matrices use the same order and labels; stream and k controls
+      update titles and redraw in place.
+- [x] Search “adjacency” auto-opens the World-model lab and auto-loads the
+      Atlas snapshot if needed.

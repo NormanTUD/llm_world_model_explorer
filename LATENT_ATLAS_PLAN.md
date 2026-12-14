@@ -511,6 +511,14 @@ drove each change, not just the feature.
 - Added stream/layer and k-neighbour controls.
 - Search navigation auto-loads the Atlas snapshot before focusing the card.
 
+## Stage 28 — adjacency ordering
+
+- Added shared hierarchy / alphabetical / PCA ordering across all adjacency
+  matrices.
+- Added real is-a closure and graph-distance ≤2 matrices.
+- Ten labelled matrices now expose direct graph structure, internal kNN,
+  MLP-neuron structure and model read-out side by side.
+
 ## Open questions / risks
 
 - Tiny model may not encode much; be honest and show random-model baseline.

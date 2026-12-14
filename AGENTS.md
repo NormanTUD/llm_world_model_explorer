@@ -178,7 +178,8 @@ Semantic checker standards:
 - Adjacency analysis must label every matrix and allow choosing the stream and
   k-neighbourhood. Do not present a single unlabeled similarity heatmap as “the”
   graph. Distinguish real ontology, residual kNN, MLP activation kNN and model
-  behaviour.
+  behaviour. Keep one shared node order (hierarchy / alphabetical / PCA) across
+  matrices so block structure is interpretable.
 - Probe lab must cover all usable ontology relations, not just parent:
   direct parent, root depth, transitive is-a membership, can-verbs, possession,
   properties. Train both linear and nonlinear probes, use a stratified test
