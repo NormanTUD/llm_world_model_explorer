@@ -314,3 +314,11 @@ with the opencode todo list.
       `ConnectionAbortedError` instead of printing request-thread tracebacks.
 - [x] Added a quiet `ThreadingHTTPServer` subclass for any remaining client
       disconnect errors.
+
+## 29. Real git-pull restart verification
+
+- [x] Verified with a temporary git remote: pulled a new commit through
+      `/git_pull` during training.
+- [x] Shell log shows: `reload requested`, checkpoint save, old instance stopped,
+      new instance started with `--resume`, and `New instance is active`.
+- [x] `/state` reports the new build version on the same run/port.

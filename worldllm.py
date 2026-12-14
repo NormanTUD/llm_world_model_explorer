@@ -16520,6 +16520,8 @@ def run_training(args: argparse.Namespace) -> None:
         return total / count if count else None
 
     def do_sample(step: int) -> List[Tuple[str, str, int, bool, str]]:
+        if web.reload_requested and not getattr(args, "no_auto_reload", False):
+            perform_auto_reload(step, "reload requested")
         prompts = build_prompt_examples(
             semantic_context, max(1, train_config.sample_count)
         ) or DEFAULT_PROMPTS[: max(1, train_config.sample_count)]
@@ -16556,6 +16558,8 @@ def run_training(args: argparse.Namespace) -> None:
         return results
 
     def do_semantic_check(step: int):
+        if web.reload_requested and not getattr(args, "no_auto_reload", False):
+            perform_auto_reload(step, "reload requested")
         if semantic_context is None:
             return [], 0.0
         return run_semantic_check(
@@ -16642,6 +16646,11 @@ def run_training(args: argparse.Namespace) -> None:
             web.start(args.web_port, getattr(args, "web_host", "0.0.0.0"))
         _ACTIVE_WEB = web
     dashboard.web_url = web.url
+    if os.environ.get("WORLDLLM_RELOADED") == "1":
+        console.print(
+            "[green]New instance is active[/] · resumed after source update · "
+            f"version {CODE_VERSION}"
+        )
     if web.url:
         shown_urls = [web.url] + [url for url in (web.lan_urls or []) if url != web.url]
         if web.public_url and web.public_url not in shown_urls:
@@ -16881,13 +16890,14 @@ def run_training(args: argparse.Namespace) -> None:
 
     def perform_auto_reload(step_value: int, reason: str) -> None:
         console.print(
-            f"[magenta]{reason}[/] · saving checkpoint and resuming in a fresh process …"
+            f"[magenta]{reason}[/] · stopping old instance, saving checkpoint at step {step_value} …"
         )
         save_checkpoint(
             last_path, params, optimizer, step_value, best_val,
             history, model_config, train_config, tokenizer, lr_multiplier,
         )
         update_web(True, force=True)
+        console.print("[cyan]old instance stopped[/] · starting new instance with --resume …")
         if web.server is not None:
             try:
                 web.server.shutdown()
@@ -16895,6 +16905,7 @@ def run_training(args: argparse.Namespace) -> None:
             except Exception:
                 pass
         restart_argv = _auto_reload_argv(args, web.port)
+        os.environ["WORLDLLM_RELOADED"] = "1"
         sys.stdout.flush()
         sys.stderr.flush()
         os.execv(sys.executable, [sys.executable, str(SCRIPT_PATH), *restart_argv])
