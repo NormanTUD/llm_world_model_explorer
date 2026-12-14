@@ -3493,7 +3493,8 @@ def run_semantic_check(
             # A word such as "not" cannot be judged alone: it negates the
             # remainder of the clause. Extend until a dot/and and check the
             # full ontology statement instead.
-            if candidates and not correct:
+            completion_words = {"not", "and", "so", "but", "because"}
+            if candidates and not correct and prediction in completion_words:
                 extended = complete_semantic_prediction(
                     params, model_config, tokenizer,
                     prompt + " " + prediction, seed + i * 131, max_words=6,
@@ -3507,7 +3508,7 @@ def run_semantic_check(
                     context, test_type, subject, candidate["token"]
                 )
                 completion = None
-                if not candidate_ok:
+                if not candidate_ok and candidate["token"] in completion_words:
                     extended = complete_semantic_prediction(
                         params, model_config, tokenizer,
                         prompt + " " + candidate["token"],
@@ -14730,6 +14731,8 @@ class LiveWebDashboard:
         self._sections: Dict[str, str] = {}
         self._live = True
         self._updated = now()
+        self.reload_requested = False
+        self.reload_version: Optional[str] = None
         self.server: Optional[ThreadingHTTPServer] = None
         self.port: Optional[int] = None
         self.url: Optional[str] = None
@@ -14817,6 +14820,11 @@ class LiveWebDashboard:
             tmp.replace(path)
         except Exception:
             pass
+
+    def request_reload(self, version: Optional[str] = None) -> None:
+        with self._lock:
+            self.reload_requested = True
+            self.reload_version = version
 
     def snapshot(self) -> Dict[str, Any]:
         with self._lock:
@@ -15613,6 +15621,8 @@ class LiveWebDashboard:
                 if parsed.path == "/git_pull":
                     try:
                         response = git_pull_repository(PROJECT_ROOT)
+                        if response.get("changed"):
+                            dashboard.request_reload(response.get("version_after"))
                     except Exception as exc:
                         response = {"ok": False, "status": "error", "changed": False, "message": f"git pull failed: {exc}", "output": ""}
                 elif parsed.path == "/control":
@@ -16851,6 +16861,26 @@ def run_training(args: argparse.Namespace) -> None:
     plateau_bad = 0
     gpu_step_reported = False
 
+    def perform_auto_reload(step_value: int, reason: str) -> None:
+        console.print(
+            f"[magenta]{reason}[/] · saving checkpoint and resuming in a fresh process …"
+        )
+        save_checkpoint(
+            last_path, params, optimizer, step_value, best_val,
+            history, model_config, train_config, tokenizer, lr_multiplier,
+        )
+        update_web(True, force=True)
+        if web.server is not None:
+            try:
+                web.server.shutdown()
+                web.server.server_close()
+            except Exception:
+                pass
+        restart_argv = _auto_reload_argv(args, web.port)
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os.execv(sys.executable, [sys.executable, str(SCRIPT_PATH), *restart_argv])
+
     try:
         with Live(
             dashboard.render(),
@@ -16872,11 +16902,15 @@ def run_training(args: argparse.Namespace) -> None:
             auto_reload_version = CODE_VERSION
             last_auto_reload_check = time.time()
             while step < train_config.steps:
+                if web.reload_requested and not getattr(args, "no_auto_reload", False):
+                    perform_auto_reload(step, "reload requested")
                 if web.control.get("paused"):
                     dashboard.status = "paused"
                     live.update(dashboard.render())
                     update_web(True, force=True)
                     while web.control.get("paused"):
+                        if web.reload_requested and not getattr(args, "no_auto_reload", False):
+                            perform_auto_reload(step, "reload requested while paused")
                         time.sleep(0.2)
                     dashboard.status = "training"
                     live.update(dashboard.render())
@@ -17054,29 +17088,19 @@ def run_training(args: argparse.Namespace) -> None:
                 if should_eval or should_sample or should_save:
                     update_web(True, force=True)
 
-                if not getattr(args, "no_auto_reload", False) and time.time() - last_auto_reload_check >= 2.0:
+                if not getattr(args, "no_auto_reload", False) and (
+                    web.reload_requested or time.time() - last_auto_reload_check >= 2.0
+                ):
                     last_auto_reload_check = time.time()
                     current_version = code_version()
+                    if web.reload_requested:
+                        perform_auto_reload(step, "reload requested")
                     if current_version != auto_reload_version:
-                        console.print(
-                            f"[magenta]source change detected[/] · {auto_reload_version} → {current_version}\n"
-                            "saving checkpoint, stopping the dashboard, and resuming in a fresh process …"
+                        auto_reload_version = current_version
+                        perform_auto_reload(
+                            step,
+                            f"source change detected · {current_version}",
                         )
-                        save_checkpoint(
-                            last_path, params, optimizer, step, best_val,
-                            history, model_config, train_config, tokenizer, lr_multiplier,
-                        )
-                        update_web(True, force=True)
-                        if web.server is not None:
-                            try:
-                                web.server.shutdown()
-                                web.server.server_close()
-                            except Exception:
-                                pass
-                        restart_argv = _auto_reload_argv(args, web.port)
-                        sys.stdout.flush()
-                        sys.stderr.flush()
-                        os.execv(sys.executable, [sys.executable, str(SCRIPT_PATH), *restart_argv])
 
                 step += 1
                 if train_config.train_forever and step >= train_config.steps:

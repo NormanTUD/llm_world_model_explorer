@@ -547,6 +547,13 @@ drove each change, not just the feature.
 - Clicking the sidebar mini loss plot opens the full Plots tab.
 - Search results still auto-load Atlas when needed and preserve the hash route.
 
+## Stage 33 — reliable pull restart
+
+- Git pull now explicitly requests a training reload when files changed.
+- Reload requests are checked every step and inside the paused loop.
+- Negator semantic completion is restricted to negator/connector tokens, avoiding
+  long step-0 sampling stalls that delayed auto-reload.
+
 ## Open questions / risks
 
 - Tiny model may not encode much; be honest and show random-model baseline.

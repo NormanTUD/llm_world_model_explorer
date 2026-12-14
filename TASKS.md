@@ -298,3 +298,12 @@ with the opencode todo list.
       plots and playground output.
 - [x] Sidebar mini loss plot is clickable and opens the Plots tab.
 - [x] Verified search from sidebar navigates to Braid analysis and preserves hash.
+
+## 27. Git pull restart reliability
+
+- [x] `/git_pull` now explicitly requests training reload when files changed.
+- [x] Training checks the reload request at every step and while paused.
+- [x] Semantic completion for negators is limited to negator/connector tokens,
+      so step-0 sampling no longer blocks auto-reload for minutes.
+- [x] Live-tested source-change restart: checkpoint saved, process re-executed,
+      same run/port resumed from the saved step.

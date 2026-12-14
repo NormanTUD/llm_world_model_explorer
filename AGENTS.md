@@ -76,6 +76,8 @@ The user wants a scientific instrument that is also pleasant to use.
   the new axis, and explain in lay English that crossings depend on projection.
 - Provide a GUI **Git pull** action with visible spinner, “already up to date”
   and error output, and reload the same hash view after the new build is active.
+  A successful pull of changed files must request a training reload explicitly
+  (not rely only on polling), including when training is paused.
 - Explain arrows/graphs. A beautiful graph the user cannot interpret is a bug.
   Graphs must use the available canvas; do not let force-layout outliers squeeze
   the useful structure into a tiny corner.
