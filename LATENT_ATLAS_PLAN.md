@@ -478,6 +478,14 @@ drove each change, not just the feature.
 - The output of layer n is explicitly the start of the n→n+1 segment.
 - Shared PCA in all-dims mode keeps every layer in one coordinate system.
 
+## Stage 24 — internal graph scaling
+
+- Replaced max-absolute force-layout scaling with robust 4th/96th percentile
+  normalization.
+- This prevents a single outlier from collapsing the useful internal graph into
+  a tiny top-left cluster.
+- Verified the rendered graph spans almost the full canvas.
+
 ## Open questions / risks
 
 - Tiny model may not encode much; be honest and show random-model baseline.

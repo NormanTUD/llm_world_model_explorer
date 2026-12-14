@@ -211,3 +211,11 @@ with the opencode todo list.
 - [x] Layer order is encoded by a blue→gold colour ramp; input points are grey.
 - [x] All-dims mode uses one shared PCA for input and every layer, so the motion
       is visible in one coordinate system.
+
+## 18. Internal graph canvas scale
+
+- [x] Force-directed internal graph now uses robust percentile scaling instead of
+      max-absolute scaling, so one outlier cannot squeeze the graph into a tiny
+      top-left cluster.
+- [x] Verified non-transparent content spans most of the canvas (418×403 of
+      523×430 pixels on the test render).

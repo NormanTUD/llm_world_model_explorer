@@ -68,6 +68,8 @@ The user wants a scientific instrument that is also pleasant to use.
   scale with text colour switching at the midpoint; do not go back to low-
   contrast white-on-blue cells.
 - Explain arrows/graphs. A beautiful graph the user cannot interpret is a bug.
+  Graphs must use the available canvas; do not let force-layout outliers squeeze
+  the useful structure into a tiny corner.
 - Every clickable example prompt (Playground quick prompts, example generation,
   sampling) must use concepts that actually exist in the active ontology. Build
   these prompts from the graph; do not hard-code unrelated animals such as
