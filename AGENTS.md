@@ -60,6 +60,10 @@ The user wants a scientific instrument that is also pleasant to use.
   button where needed.
 - Keep focus during live re-renders. If a select/input is changed with arrow
   keys, the focused control must remain focused and usable.
+- Resume must restore the dashboard state (examples, semantic checks, histories,
+  latest metrics) before the first render. If that state is unavailable,
+  regenerate it immediately; never leave a resumed run stuck on “waiting for the
+  first …”.
 - Use contrast-aware colours. The logit lens uses a dark-blue→gold probability
   scale with text colour switching at the midpoint; do not go back to low-
   contrast white-on-blue cells.

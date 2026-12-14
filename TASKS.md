@@ -181,3 +181,13 @@ with the opencode todo list.
       context exists.
 - [x] Test suite asserts every clickable prompt uses only real concepts and that
       `whale` never appears in the 50-word world.
+
+## 15. Resume dashboard state
+
+- [x] Resuming a run hydrates `dashboard_state.json` examples, semantic results,
+      semantic history and latest metrics before the first web render.
+- [x] If the saved state is missing/incomplete, the resumed run generates a fresh
+      sample + semantic check immediately, so Examples/Semantic never stay on
+      “waiting for the first …”.
+- [x] Verified live on a resumed real run: Examples shows step-60 examples and
+      Semantic shows step-60 checks immediately.

@@ -457,6 +457,13 @@ drove each change, not just the feature.
   separately from the model’s continuation.
 - The automated suite checks that clickable prompts only use real concepts.
 
+## Stage 21 — resume continuity
+
+- Resume now hydrates examples, semantic results/history and latest metrics from
+  `dashboard_state.json` before the first render.
+- Missing/incomplete state triggers an immediate fresh sample + semantic check.
+- Verified on a real resumed run: no “waiting for the first sample/check” state.
+
 ## Open questions / risks
 
 - Tiny model may not encode much; be honest and show random-model baseline.

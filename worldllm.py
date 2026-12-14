@@ -15327,6 +15327,38 @@ def run_training(args: argparse.Namespace) -> None:
         dashboard.best_step = best_entry[0]
     dashboard.started = time.time()
 
+    if resume_payload is not None:
+        dashboard.step = start_step
+        if history["train"]:
+            dashboard.latest_train = history["train"][-1][1]
+        if history["val"]:
+            dashboard.latest_val = history["val"][-1][1]
+        saved_state_path = run_dir / "dashboard_state.json"
+        if saved_state_path.exists():
+            try:
+                saved = safe_json_load(saved_state_path)
+                dashboard.examples = list(saved.get("examples") or [])
+                dashboard.examples_step = saved.get("examples_step")
+                dashboard.semantic_results = list(saved.get("semantic_results") or [])
+                dashboard.semantic_accuracy = saved.get("semantic_accuracy")
+                dashboard.semantic_step = saved.get("semantic_step")
+                dashboard.semantic_hist = [tuple(item) for item in (saved.get("semantic_hist") or [])]
+                saved_metrics = saved.get("metrics") or {}
+                dashboard.latest_train = saved_metrics.get("latest_train", dashboard.latest_train)
+                dashboard.latest_val = saved_metrics.get("latest_val", dashboard.latest_val)
+                dashboard.latest_lr = saved_metrics.get("latest_lr", dashboard.latest_lr)
+                dashboard.latest_grad = saved_metrics.get("latest_grad", dashboard.latest_grad)
+                dashboard.latest_tok_s = saved_metrics.get("latest_tok_s", dashboard.latest_tok_s)
+            except UserError:
+                pass
+        # A deleted/incomplete dashboard state should not leave a resumed run
+        # stuck on “waiting for the first sample”.
+        if not dashboard.examples:
+            dashboard.set_examples(do_sample(start_step))
+        if not dashboard.semantic_results:
+            resumed_semantic, resumed_accuracy = do_semantic_check(start_step)
+            dashboard.set_semantic(resumed_semantic, resumed_accuracy)
+
     report_path = run_dir / "report.html"
     if _ACTIVE_WEB is not None and _ACTIVE_WEB.run_dir == run_dir:
         web = _ACTIVE_WEB
