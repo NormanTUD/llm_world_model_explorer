@@ -10073,9 +10073,30 @@ const Atlas = (function () {
       }
       temperature *= 0.985;
     }
-    const maxX = Math.max.apply(null, positions.map(point => Math.abs(point[0])).concat([1e-9]));
-    const maxY = Math.max.apply(null, positions.map(point => Math.abs(point[1])).concat([1e-9]));
-    return positions.map(point => [point[0] / maxX, point[1] / maxY]);
+    function quantile(values, fraction) {
+      const sorted = values.slice().sort((a, b) => a - b);
+      if (!sorted.length) return 0;
+      const position = (sorted.length - 1) * fraction;
+      const low = Math.floor(position);
+      const high = Math.ceil(position);
+      if (low === high) return sorted[low];
+      return sorted[low] + (sorted[high] - sorted[low]) * (position - low);
+    }
+    const xs = positions.map(point => point[0]);
+    const ys = positions.map(point => point[1]);
+    let x0 = quantile(xs, 0.04), x1 = quantile(xs, 0.96);
+    let y0 = quantile(ys, 0.04), y1 = quantile(ys, 0.96);
+    if (x1 - x0 < 1e-6) { x0 = Math.min.apply(null, xs); x1 = Math.max.apply(null, xs); }
+    if (y1 - y0 < 1e-6) { y0 = Math.min.apply(null, ys); y1 = Math.max.apply(null, ys); }
+    const cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
+    const sx = Math.max((x1 - x0) / 2, 1e-6);
+    const sy = Math.max((y1 - y0) / 2, 1e-6);
+    // Robust percentile scaling prevents one outlier from squeezing the rest of
+    // the internal graph into a tiny top-left cluster.
+    return positions.map(point => [
+      Math.max(-1.15, Math.min(1.15, (point[0] - cx) / sx)),
+      Math.max(-1.15, Math.min(1.15, (point[1] - cy) / sy))
+    ]);
   }
   function drawInternalGraph() {
     const left = id('atlas-onto-force');
