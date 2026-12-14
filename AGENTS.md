@@ -67,6 +67,9 @@ The user wants a scientific instrument that is also pleasant to use.
 - Use contrast-aware colours. The logit lens uses a dark-blue→gold probability
   scale with text colour switching at the midpoint; do not go back to low-
   contrast white-on-blue cells.
+- Provide a global search (`Ctrl/Cmd+K`) over tabs, Atlas subtabs and key cards.
+  Selecting a result must navigate to the view and highlight the target card;
+  update the URL hash as well.
 - Explain arrows/graphs. A beautiful graph the user cannot interpret is a bug.
   Graphs must use the available canvas; do not let force-layout outliers squeeze
   the useful structure into a tiny corner.

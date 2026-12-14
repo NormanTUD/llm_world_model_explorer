@@ -7150,6 +7150,16 @@ body {
 .trend { display: inline-block; margin-top: 2px; font-size: 10px; font-weight: 800; }
 .trend.down { color: var(--good); } .trend.up { color: var(--bad); } .trend.flat { color: var(--muted); }
 .topbar-actions { display: flex; align-items: center; gap: 10px; margin-top: 12px; flex-wrap: wrap; }
+.global-search { position: relative; max-width: 560px; margin-top: 11px; }
+#global-search { width: 100%; padding: 9px 12px; border-radius: 9px; border: 1px solid var(--line-2); background: rgba(2,6,23,.8); color: #e2e8f0; font: inherit; font-size: 12px; }
+#global-search:focus { outline: none; border-color: rgba(56,189,248,.55); box-shadow: 0 0 0 3px rgba(56,189,248,.10); }
+.search-results { display: none; position: absolute; top: calc(100% + 6px); left: 0; right: 0; z-index: 120; max-height: 360px; overflow: auto; padding: 5px; border: 1px solid rgba(56,189,248,.28); border-radius: 11px; background: #0b1220; box-shadow: 0 22px 60px rgba(0,0,0,.65); }
+.search-result { width: 100%; display: flex; justify-content: space-between; align-items: baseline; gap: 12px; padding: 8px 10px; border: 0; border-radius: 8px; background: transparent; color: #cbd5e1; font: inherit; text-align: left; cursor: pointer; }
+.search-result:hover, .search-result.active { background: rgba(56,189,248,.12); color: #f8fafc; }
+.search-result-label { font-size: 12px; font-weight: 650; }
+.search-result-hint { font-family: var(--mono); font-size: 8px; letter-spacing: .06em; color: var(--dim); text-transform: uppercase; }
+.search-focus { animation: search-pulse 2.6s ease; }
+@keyframes search-pulse { 0%, 100% { box-shadow: none; } 12%, 55% { box-shadow: 0 0 0 3px rgba(56,189,248,.38), 0 0 42px rgba(56,189,248,.18); } }
 #refresh-status, #save-status { font-size: 11px; }
 
 .primary {
@@ -7442,6 +7452,141 @@ function restoreRoute() {
 if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', restoreRoute);
 else restoreRoute();
 setTimeout(restoreRoute, 40);
+"""
+
+SEARCH_JS = r"""
+const SEARCH_ENTRIES = [
+  { label: 'Overview', tab: 'overview', keywords: 'dashboard health metrics loss trend', hint: 'Monitor' },
+  { label: 'Playground', tab: 'playground', keywords: 'prompt predict branches paths', hint: 'Monitor' },
+  { label: 'Control', tab: 'control', keywords: 'pause save milestone cpu memory', hint: 'Monitor' },
+  { label: 'Model summary', tab: 'model', target: 'model_summary', keywords: 'architecture parameters layers nested table', hint: 'Model' },
+  { label: 'Loss plot', tab: 'plots', target: 'loss_plot', keywords: 'loss zoom hover milestones', hint: 'Plots' },
+  { label: 'Learning rate plot', tab: 'plots', target: 'lr_plot', keywords: 'lr schedule onecycle zoom', hint: 'Plots' },
+  { label: 'Semantic accuracy plot', tab: 'plots', target: 'semantic_plot', keywords: 'semantic accuracy milestones zoom', hint: 'Plots' },
+  { label: 'Semantic checks', tab: 'semantic', keywords: 'clauses true false unknown ontology', hint: 'Data' },
+  { label: 'Examples', tab: 'examples', keywords: 'generated samples branches', hint: 'Data' },
+  { label: 'Random ontology tests', tab: 'random', keywords: 'random sequences cloze generation ontology', hint: 'Data' },
+  { label: 'Saved results', tab: 'saved', keywords: 'saved predictions', hint: 'Data' },
+  { label: 'Latent Atlas', tab: 'atlas', atlasSub: 'objects', keywords: 'internals objects planes', hint: 'Interpret' },
+  { label: 'Geometry of meaning', tab: 'atlas', atlasSub: 'geometry', keywords: 'pca situs graph concepts', hint: 'Latent Atlas' },
+  { label: 'Objects ↔ internals', tab: 'atlas', atlasSub: 'objects', keywords: 'identity token pca nearest', hint: 'Latent Atlas' },
+  { label: 'World-model lab', tab: 'atlas', atlasSub: 'world', keywords: 'neighbors ontology world model probes graph', hint: 'Latent Atlas' },
+  { label: 'Adjacency matrices', tab: 'atlas', atlasSub: 'world', target: 'atlas-card-adjacency', keywords: 'adjacency matrix graph residual mlp neuron activation model predictive power', hint: 'Latent Atlas · World-model lab' },
+  { label: 'Internal graph extraction', tab: 'atlas', atlasSub: 'world', target: 'atlas-card-internal-graph', keywords: 'internal graph knn concept vectors ontology reconstruction', hint: 'Latent Atlas · World-model lab' },
+  { label: 'Relation probe lab', tab: 'atlas', atlasSub: 'world', target: 'atlas-card-relation-probes', keywords: 'probe linear nonlinear parent depth can has property confusion', hint: 'Latent Atlas · World-model lab' },
+  { label: 'Behavior & surgery', tab: 'atlas', atlasSub: 'interventions', keywords: 'behavior surgery ablation questions', hint: 'Latent Atlas' },
+  { label: 'Arrows: ontology → internals', tab: 'atlas', atlasSub: 'arrows', keywords: 'bipartite sankey quiver layer fan attribution arrows', hint: 'Latent Atlas' },
+  { label: 'Residual trajectories', tab: 'atlas', atlasSub: 'trajectories', keywords: 'residual stream trajectory token path', hint: 'Latent Atlas' },
+  { label: 'Heads & FFN', tab: 'atlas', atlasSub: 'circuits', keywords: 'attention heads ffn cka logit lens rollout', hint: 'Latent Atlas' },
+  { label: 'Logit lens', tab: 'atlas', atlasSub: 'circuits', target: 'atlas-lens', keywords: 'logit lens probability token unembedding', hint: 'Latent Atlas · Heads & FFN' },
+  { label: 'Evidence: where is cat an animal?', tab: 'atlas', atlasSub: 'evidence', keywords: 'steering probe cka chain attribution tuned lens', hint: 'Latent Atlas' },
+  { label: 'Raw Atlas data', tab: 'atlas', atlasSub: 'raw', keywords: 'json download export raw arrays', hint: 'Latent Atlas' },
+  { label: 'Live prediction trace', tab: 'atlas', atlasSub: 'live', keywords: 'trace residual attention logit lens', hint: 'Latent Atlas' },
+  { label: 'Grid topology', tab: 'grid', keywords: 'grid pushforward persistence barcode landscape movement layers', hint: 'Interpret' },
+  { label: 'Grid movement', tab: 'grid', target: 'grid-results', keywords: 'movement trajectories arrows layers points', hint: 'Grid topology' },
+  { label: 'Milestones', tab: 'milestones', keywords: 'milestone compare snapshots A B', hint: 'Interpret' }
+];
+
+function searchEsc(value) {
+  return String(value == null ? '' : value).replace(/[&<>"']/g, ch => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+  }[ch]));
+}
+function searchTabExists(tab) {
+  return !!document.querySelector('.tab-button[data-tab="' + tab + '"]');
+}
+function searchResults(query) {
+  const tokens = String(query || '').toLowerCase().split(/\s+/).filter(Boolean);
+  if (!tokens.length) return [];
+  return SEARCH_ENTRIES
+    .filter(item => searchTabExists(item.tab))
+    .map(item => {
+      const haystack = (item.label + ' ' + item.keywords + ' ' + (item.hint || '')).toLowerCase();
+      let score = 0;
+      tokens.forEach(token => {
+        if (item.label.toLowerCase().includes(token)) score += 8;
+        if (haystack.includes(token)) score += 3;
+      });
+      return { item, score };
+    })
+    .filter(entry => entry.score > 0)
+    .sort((a, b) => b.score - a.score || a.item.label.localeCompare(b.item.label))
+    .slice(0, 10)
+    .map(entry => entry.item);
+}
+function focusSearchTarget(targetId) {
+  if (!targetId) return;
+  let attempts = 0;
+  const find = () => {
+    const target = document.getElementById(targetId);
+    if (target) {
+      target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      target.classList.add('search-focus');
+      setTimeout(() => target.classList.remove('search-focus'), 2600);
+      return;
+    }
+    if (attempts++ < 35) setTimeout(find, 100);
+  };
+  find();
+}
+function openSearchResult(item) {
+  const input = document.getElementById('global-search');
+  const results = document.getElementById('global-search-results');
+  if (results) results.style.display = 'none';
+  if (input) input.blur();
+  applyRoute(item.tab, item.atlasSub || null, true);
+  focusSearchTarget(item.target);
+}
+function setupGlobalSearch() {
+  const input = document.getElementById('global-search');
+  const results = document.getElementById('global-search-results');
+  if (!input || !results || input.dataset.bound === '1') return;
+  input.dataset.bound = '1';
+  let items = [];
+  let active = -1;
+  function render() {
+    if (!items.length) { results.style.display = 'none'; results.innerHTML = ''; return; }
+    results.innerHTML = items.map((item, index) =>
+      '<button type="button" class="search-result' + (index === active ? ' active' : '') + '" data-search-index="' + index + '">' +
+      '<span class="search-result-label">' + searchEsc(item.label) + '</span>' +
+      '<span class="search-result-hint">' + searchEsc(item.hint || '') + '</span>' +
+      '</button>'
+    ).join('');
+    results.style.display = 'block';
+    results.querySelectorAll('.search-result').forEach(button => {
+      button.addEventListener('click', () => openSearchResult(items[Number(button.dataset.searchIndex)]));
+    });
+  }
+  function update() {
+    items = searchResults(input.value);
+    active = items.length ? 0 : -1;
+    render();
+  }
+  input.addEventListener('input', update);
+  input.addEventListener('focus', update);
+  input.addEventListener('keydown', event => {
+    if (event.key === 'ArrowDown' && items.length) {
+      active = (active + 1) % items.length; render(); event.preventDefault();
+    } else if (event.key === 'ArrowUp' && items.length) {
+      active = (active - 1 + items.length) % items.length; render(); event.preventDefault();
+    } else if (event.key === 'Enter' && active >= 0 && items[active]) {
+      openSearchResult(items[active]); event.preventDefault();
+    } else if (event.key === 'Escape') {
+      results.style.display = 'none'; input.blur();
+    }
+  });
+  document.addEventListener('click', event => {
+    if (!results.contains(event.target) && event.target !== input) results.style.display = 'none';
+  });
+  document.addEventListener('keydown', event => {
+    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
+      event.preventDefault(); input.focus(); input.select(); update();
+    }
+  });
+}
+if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', setupGlobalSearch);
+else setupGlobalSearch();
+setTimeout(setupGlobalSearch, 60);
 """
 
 WEB_JS = """
@@ -9678,7 +9823,7 @@ const Atlas = (function () {
         '<div class="atlas-legend"><span><i style="background:#64748b"></i>ontology is-a</span><span><i style="background:#34d399"></i>internal NN · graph-related</span><span><i style="background:#fb7185"></i>internal NN · graph-far</span></div>' +
         '<div class="atlas-equation">' + math('N_k(v)=\\mathrm{kNN}_k(h_l(v)),\\qquad \\mathrm{precision@}k=\\frac{1}{|V|}\\sum_{v}\\frac{|\\{u\\in N_k(v): d_G(u,v)\\le 2\\}|}{k}', true) + '</div>' +
       '</div>' +
-      '<div class="atlas-card wide"><h3>Internal graph extraction · concept vectors only</h3>' +
+      '<div class="atlas-card wide" id="atlas-card-internal-graph"><h3>Internal graph extraction · concept vectors only</h3>' +
         '<div class="atlas-caption">This is an explicit graph extraction, not a visual metaphor. Left: the real ontology, laid out by its own edges. Right: a k-nearest-neighbour graph built <b>only from the internal concept vectors</b> at the selected stream, laid out by its own edges. A concept vector is the <b>residual stream at the concept token position</b>, averaged over a few templates — not a token embedding. Green internal edges connect concepts that are close in the ontology (distance ≤ 2); rose edges are graph-far. If the model has formed the ontology, the right graph should look like a noisy version of the left one.</div>' +
         '<div class="atlas-controls"><label>neighbours k <select id="atlas-internal-k"><option value="3" selected>3</option><option value="4">4</option><option value="5">5</option><option value="6">6</option><option value="8">8</option></select></label><label>layout <select id="atlas-internal-layout"><option value="force" selected>force-directed</option><option value="pca">PCA positions</option></select></label></div>' +
         '<div class="atlas-grid two">' +
@@ -9688,7 +9833,17 @@ const Atlas = (function () {
         '<div class="atlas-legend"><span><i style="background:#64748b"></i>real is-a</span><span><i style="background:#34d399"></i>internal edge · graph distance ≤ 2</span><span><i style="background:#fb7185"></i>internal edge · graph-far</span></div>' +
         '<div id="atlas-internal-stats" class="atlas-human" style="margin-top:10px"></div>' +
       '</div>' +
-      '<div class="atlas-card wide"><h3>Probe lab · train linear vs nonlinear</h3>' +
+      '<div class="atlas-card wide" id="atlas-card-adjacency"><h3>Adjacency matrices · graph / residual / MLP / model</h3>' +
+        '<div class="atlas-caption">Four views of the same concept set. <b>Real graph</b> is the ontology adjacency. <b>Residual kNN</b> is extracted from the internal concept vectors. <b>MLP kNN</b> is extracted from the hidden-unit activation profiles of the selected block. <b>Model behavior</b> is the parent probability matrix used by the model’s next-token read-out. Compare the patterns; this is where an internal graph would have to live.</div>' +
+        '<div class="atlas-grid two">' +
+          '<div class="atlas-card"><h4 class="atlas-mini-title">real ontology adjacency</h4><canvas id="atlas-adj-real" class="atlas-canvas heat" style="height:300px"></canvas></div>' +
+          '<div class="atlas-card"><h4 class="atlas-mini-title">residual concept kNN</h4><canvas id="atlas-adj-residual" class="atlas-canvas heat" style="height:300px"></canvas></div>' +
+          '<div class="atlas-card"><h4 class="atlas-mini-title">MLP activation kNN</h4><canvas id="atlas-adj-mlp" class="atlas-canvas heat" style="height:300px"></canvas></div>' +
+          '<div class="atlas-card"><h4 class="atlas-mini-title">model parent probabilities</h4><canvas id="atlas-adj-model" class="atlas-canvas heat" style="height:300px"></canvas></div>' +
+        '</div>' +
+        '<div id="atlas-adj-reading" class="atlas-human" style="margin-top:8px"></div>' +
+      '</div>' +
+      '<div class="atlas-card wide" id="atlas-card-relation-probes"><h3>Probe lab · train linear vs nonlinear</h3>' +
         '<div class="atlas-caption">The ontology is fully known, so the parent label is supervised. Both probes use the same standardized concept vectors and a deterministic train/test split. A linear ridge probe asks “is the parent linearly readable?”; a small tanh MLP asks “is it readable with one nonlinear layer?” Compare each score with the majority-class baseline.</div>' +
         '<div class="atlas-controls"><label>stream <select id="atlas-probe-layer">' + layerOptions + '</select></label><button class="ghost small" data-probe-kind="linear">Train linear probe</button><button class="ghost small" data-probe-kind="mlp">Train nonlinear probe</button><span id="atlas-probe-status" class="muted"></span></div>' +
         '<div id="atlas-probe-result" class="atlas-grid two"></div>' +
@@ -9799,6 +9954,7 @@ const Atlas = (function () {
     fillTokens();
     drawNeighborGraph();
     drawInternalGraph();
+    drawAdjacencyMatrices();
     const internalK = id('atlas-internal-k');
     if (internalK) internalK.addEventListener('change', () => drawInternalGraph());
     const internalLayout = id('atlas-internal-layout');
@@ -10267,6 +10423,66 @@ const Atlas = (function () {
         '<b>Precision@k vs ontology:</b> ' + (precision * 100).toFixed(0) + '% · ' +
         '<b>recall of real is-a edges:</b> ' + (recall * 100).toFixed(0) + '% (' + recovered + '/' + realPairs.length + ').<br>' +
         '<span class="muted">The left and right panels use the same extraction rule but different edge sets for the layout, so you can compare the actual graph structure rather than a hand-waved cluster.</span>';
+    }
+  }
+  function drawAdjacencyMatrices() {
+    if (!state.data) return;
+    const data = state.data;
+    const nodes = data.nodes || [];
+    const vectors = (data.concept_vectors || [])[state.layer] || [];
+    if (!nodes.length || !vectors.length) return;
+    const n = nodes.length;
+    const index = {};
+    nodes.forEach((node, i) => { index[node.id] = i; });
+    const real = Array.from({ length: n }, () => Array(n).fill(0));
+    (data.edges || []).forEach(edge => {
+      const a = index[edge.source], b = index[edge.target];
+      if (a == null || b == null) return;
+      real[a][b] = 1; real[b][a] = 1;
+    });
+    const cosine = (a, b) => {
+      if (!a || !b) return 0;
+      let dot = 0, na = 0, nb = 0;
+      for (let i = 0; i < a.length; i++) { dot += a[i] * b[i]; na += a[i] * a[i]; nb += b[i] * b[i]; }
+      return dot / Math.sqrt((na || 1) * (nb || 1));
+    };
+    function knnMatrix(rows, k) {
+      const matrix = Array.from({ length: n }, () => Array(n).fill(0));
+      for (let i = 0; i < n; i++) {
+        const ranked = [];
+        for (let j = 0; j < n; j++) if (i !== j) ranked.push({ j, value: cosine(rows[i], rows[j]) });
+        ranked.sort((a, b) => b.value - a.value);
+        ranked.slice(0, k).forEach(item => { matrix[i][item.j] = item.value; matrix[item.j][i] = Math.max(matrix[item.j][i], item.value); });
+      }
+      return matrix;
+    }
+    const residual = knnMatrix(vectors, 3);
+    const mlpLayers = data.concept_mlp_vectors || [];
+    const mlpIndex = Math.max(0, Math.min(mlpLayers.length - 1, state.layer - 1));
+    const mlp = mlpLayers.length ? knnMatrix(mlpLayers[mlpIndex] || [], 3) : null;
+    const model = Array.from({ length: n }, () => Array(n).fill(0));
+    const rm = data.relation_matrix;
+    if (rm && rm.subjects && rm.targets) {
+      rm.subjects.forEach((subject, row) => {
+        const source = index[subject];
+        if (source == null) return;
+        rm.targets.forEach((target, col) => {
+          const dest = index[target];
+          if (dest == null) return;
+          model[source][dest] = Number((rm.probabilities[row] || [])[col] || 0);
+        });
+      });
+    }
+    const labels = nodes.map(node => node.id);
+    const common = { height: 300, kind: 'sequential', from: '#0b1220', to: '#38bdf8', rowLabels: labels, colLabels: labels, rowEvery: 2, colEvery: 2, hitLabel: true };
+    drawHeatmap(id('atlas-adj-real'), real, { ...common, to: '#34d399' });
+    drawHeatmap(id('atlas-adj-residual'), residual, { ...common, to: '#38bdf8' });
+    if (mlp) drawHeatmap(id('atlas-adj-mlp'), mlp, { ...common, to: '#a78bfa' });
+    drawHeatmap(id('atlas-adj-model'), model, { ...common, to: '#fbbf24' });
+    const reading = id('atlas-adj-reading');
+    if (reading) {
+      reading.innerHTML = '<b>How to compare:</b> the real graph is the target structure; residual/MLP matrices are extracted only from internal states; the model matrix is behavioural. A strong world model should make residual and model adjacency resemble the real graph, not just look like arbitrary blocks. ' +
+        (mlp ? 'MLP layer used: <b>' + h((data.meta.layers || [])[Math.min(mlpIndex + 1, (data.meta.layers || []).length - 1)] || ('block ' + (mlpIndex + 1))) + '</b>.' : 'No MLP vectors stored for this snapshot.');
     }
   }
   function drawRelationMatrix() {
@@ -12251,7 +12467,7 @@ const Atlas = (function () {
       if (state.tab === 'trajectories') { const p = state.data.prompts[state.prompt]; if (p) { drawTrajectory(p); drawResidual(p); drawDims(p); } }
       if (state.tab === 'circuits') { const p = state.data.prompts[state.prompt]; if (p) { drawAttention(p, Math.min(state.block, state.data.meta.n_layer - 1), Math.min(state.head, state.data.meta.n_head - 1)); drawAttentionAll(p, Math.min(state.block, state.data.meta.n_layer - 1)); drawHeadRoles(p); drawFFN(p, Math.min(state.block, state.data.meta.n_layer - 1)); drawCKA(); drawLens(p); drawRollout(p); } }
       if (state.tab === 'objects') { drawIdentity(); drawObjectMap(); drawObjectRows(); }
-      if (state.tab === 'world') { drawNeighborGraph(); drawRelationMatrix(); drawPrecision(); drawMargins(); drawCausalLayer(); drawCausalHeads(); drawRank(); drawIntrinsic(); drawRsa(); drawProcrustes(); drawWrites(); }
+      if (state.tab === 'world') { drawNeighborGraph(); drawInternalGraph(); drawAdjacencyMatrices(); drawRelationMatrix(); drawPrecision(); drawMargins(); drawCausalLayer(); drawCausalHeads(); drawRank(); drawIntrinsic(); drawRsa(); drawProcrustes(); drawWrites(); }
       if (state.tab === 'interventions') { drawBehavior(); drawSurgery(); drawDendrogram(); drawDecodability(); }
       if (state.tab === 'arrows') { drawBipartite(); drawSankey(); drawQuiver(); drawLayerFan(); drawAttribution(); }
       if (state.tab === 'evidence') { drawSteering(); drawProbe(); drawLinearity(); drawChain(); drawDla(); drawTuned(); }
@@ -13590,6 +13806,7 @@ def _web_page(sections: Dict[str, str], live: bool, static: bool = False, atlas_
         '<header class="topbar">'
         f'<div id="header" class="topline">{sec("header")}</div>'
         f'<div id="topstats">{sec("topstats")}</div>'
+        + '<div class="global-search"><input id="global-search" type="search" placeholder="Search views…  Ctrl+K" autocomplete="off"><div id="global-search-results" class="search-results"></div></div>'
         + refresh_controls
         + '</header>'
     )
@@ -13658,6 +13875,7 @@ def _web_page(sections: Dict[str, str], live: bool, static: bool = False, atlas_
 
     scripts = f"<script>window.__WORLLM_VERSION__ = {json.dumps(CODE_VERSION)};</script>"
     scripts += f"<script>{TABS_JS}</script>"
+    scripts += f"<script>{SEARCH_JS}</script>"
     scripts += f"<script>{CHART_JS}</script>"
     if not static:
         scripts += f"<script>{WEB_JS}</script>"

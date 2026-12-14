@@ -126,6 +126,11 @@ dashboard to the local machine.
 
 Open the URL in your browser. The page updates live via `fetch` every second — **no reload needed**.
 
+Use the top-bar search (`Ctrl/Cmd+K`) to jump directly to views and cards,
+including “adjacency matrices”, “internal graph extraction”, “relation probe
+lab”, “logit lens” and “grid movement”. Results switch the tab/subtab and
+scroll/highlight the target card.
+
 The active page and Atlas subtab are written to the URL hash (for example
 `#examples` or `#atlas/world`), so a browser reload returns to the same view.
 The sidebar shows the current **build** hash. When the running server detects a
@@ -182,7 +187,9 @@ scientific instrument for the internals of the current model snapshot:
   object identity survives. The Atlas opens on the final stream by default and
   shows the selected stream in a badge everywhere.
 - **World-model lab** — internal k-nearest-neighbour graph overlaid on the
-  ontology, a counterfactual relation matrix `p(target | “subject is a/an”)`,
+  ontology, explicit **adjacency matrices** (real graph, residual kNN, MLP
+  activation kNN, model parent probabilities), a counterfactual relation matrix
+  `p(target | “subject is a/an”)`,
   a **model-only ontology reconstruction** next to the real graph (green =
   inferred edge matches, rose = different parent), a **relation-probe lab**
   that trains linear and nonlinear probes for direct parent, root depth,

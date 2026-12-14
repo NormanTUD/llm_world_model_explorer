@@ -495,6 +495,14 @@ drove each change, not just the feature.
   and re-execs with `--resume` on the same run/port.
 - `--no-auto-reload` opts out; live-tested end-to-end.
 
+## Stage 26 — global search and adjacency matrices
+
+- Added a top-bar search with keyboard navigation and aliases for analysis views.
+- Search results switch the main tab/Atlas subtab, update the hash and highlight
+  the target card.
+- Added adjacency heatmaps for the real graph, residual kNN, MLP activation kNN
+  and behavioural parent probabilities.
+
 ## Open questions / risks
 
 - Tiny model may not encode much; be honest and show random-model baseline.

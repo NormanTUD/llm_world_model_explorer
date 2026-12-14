@@ -231,3 +231,13 @@ with the opencode todo list.
       the dashboard and re-execs with `--resume` on the same run/port.
 - [x] `--no-auto-reload` disables the process restart.
 - [x] Live-tested: source edit triggered checkpoint + re-exec + resumed server.
+
+## 20. Global search and adjacency matrices
+
+- [x] Top-bar search with `Ctrl/Cmd+K`; results switch tab/subtab and scroll to
+      the target card.
+- [x] Search aliases include adjacency matrix, internal graph extraction,
+      relation probe lab, logit lens and grid movement.
+- [x] Added adjacency-matrix card in World-model lab: real graph, residual kNN,
+      MLP activation kNN and model parent probabilities, with hover heatmaps.
+- [x] Search result navigation uses the same hash router, so the URL updates too.
