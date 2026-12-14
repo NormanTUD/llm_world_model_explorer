@@ -368,6 +368,8 @@ DEFAULT_PROMPTS = [
     "a horse can eat",
     "a cow can eat a",
 ]
+DEFAULT_PROMPTS = [prompt for prompt in DEFAULT_PROMPTS if " can" not in prompt]
+
 
 # (prompt, test type, subject)
 SEMANTIC_TESTS = [
@@ -3211,24 +3213,20 @@ def build_prompt_examples(context: Optional[SemanticContext], limit: int = 30) -
         parent = ontology.nodes[node].get("parent")
         if parent:
             add_clause(f"{_quality_np_word(node)} is {_quality_np_word(parent)}")
-        if context.can_verbs.get(node):
-            for verb in sorted(context.can_verbs[node]):
-                objects = sorted(context.can_objects.get((node, verb), set()))
-                if objects:
-                    add_clause(f"{_quality_np_word(node)} can {verb} {_quality_np_word(objects[0])}")
-                else:
-                    add_clause(f"{_quality_np_word(node)} can {verb}")
-                if len(prompts) >= limit * 3:
-                    break
+        # Capability prompts are intentionally omitted: they end before a verb,
+        # and verbs are not part of the example repertoire.
         facts = sorted(obj for subj, obj in context.has_facts if subj == node)
         if facts:
             add_clause(f"{_quality_np_word(node)} has {_quality_np_word(facts[0])}")
         ancestors = ontology.ancestors(node)
         if len(ancestors) >= 2:
             add_clause(f"{_quality_np_word(node)} is {_quality_np_word(ancestors[0])} so it is {_quality_np_word(ancestors[1])}")
-        descendants = ontology.descendants(node)
-        if descendants:
-            add_clause(f"not every {node} is {_quality_np_word(descendants[0])}")
+        children = [
+            name for name, info in ontology.nodes.items()
+            if info.get("parent") == node
+        ]
+        if len(children) > 1:
+            add_clause(f"not every {node} is {_quality_np_word(children[0])}")
 
     # Pairwise negatives are guaranteed true when the two concepts are disjoint.
     pairs = []
@@ -7834,6 +7832,14 @@ ATLAS_CSS = r"""
 .grid-run-field { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
 .grid-results { display:grid; gap:16px; }
 .grid-compare-note { font-size:11.5px; line-height:1.5; color:var(--muted); padding:9px 11px; border:1px solid rgba(148,163,184,.12); border-radius:9px; background:rgba(2,6,23,.3); }
+.grid-motion-card { border:1px solid rgba(56,189,248,.22); border-radius:13px; background:linear-gradient(165deg,rgba(15,23,42,.9),rgba(8,14,26,.65)); padding:13px; margin-bottom:14px; }
+.grid-motion-head { display:flex; justify-content:space-between; gap:10px; align-items:flex-start; flex-wrap:wrap; margin-bottom:8px; }
+.grid-motion-head b { display:block; color:#f8fafc; font-size:13px; }
+.grid-motion-head span { display:block; margin-top:3px; font-family:var(--mono); font-size:9px; color:#7dd3fc; }
+.grid-motion-count { font-family:var(--mono); font-size:9px; color:var(--muted); }
+.grid-motion-legend { display:flex; flex-wrap:wrap; gap:8px; margin-top:7px; font-family:var(--mono); font-size:8.5px; color:var(--muted); }
+.grid-motion-legend span { display:inline-flex; align-items:center; gap:4px; }
+.grid-motion-legend i { display:inline-block; width:16px; height:4px; border-radius:999px; }
 .grid-layer-row { display:grid; grid-template-columns:repeat(auto-fit,minmax(360px,1fr)); gap:14px; }
 .grid-layer-card { border:1px solid rgba(148,163,184,.15); border-radius:13px; background:linear-gradient(170deg,rgba(15,23,42,.78),rgba(8,14,26,.55)); padding:13px; }
 .grid-card-head { display:flex; justify-content:space-between; align-items:flex-start; gap:10px; flex-wrap:wrap; margin-bottom:8px; }
@@ -8160,6 +8166,19 @@ const Atlas = (function () {
     ctx.restore();
   }
 
+  function drawArrowHead(ctx, fromX, fromY, toX, toY, color, size) {
+    const angle = Math.atan2(toY - fromY, toX - fromX);
+    const length = size || 7;
+    ctx.save();
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    ctx.moveTo(toX, toY);
+    ctx.lineTo(toX - length * Math.cos(angle - 0.42), toY - length * Math.sin(angle - 0.42));
+    ctx.lineTo(toX - length * Math.cos(angle + 0.42), toY - length * Math.sin(angle + 0.42));
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+  }
   function draw2D(canvas, scene, opts) {
     opts = opts || {};
     const pad = opts.pad == null ? 24 : opts.pad;
@@ -8212,6 +8231,14 @@ const Atlas = (function () {
         if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
       });
       ctx.stroke();
+      if (line.arrow && line.points.length >= 2) {
+        const previous = line.points[line.points.length - 2];
+        const last = line.points[line.points.length - 1];
+        drawArrowHead(
+          ctx, proj.x(previous.x), proj.y(previous.y),
+          proj.x(last.x), proj.y(last.y), line.color || COL.slate, line.arrowSize || 8
+        );
+      }
       ctx.restore();
     });
     const hits = [];
@@ -8299,6 +8326,14 @@ const Atlas = (function () {
         if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
       });
       ctx.stroke();
+      if (item.line.arrow && item.qs.length >= 2) {
+        const previous = item.qs[item.qs.length - 2];
+        const last = item.qs[item.qs.length - 1];
+        drawArrowHead(
+          ctx, proj.x(previous.x), proj.y(previous.y),
+          proj.x(last.x), proj.y(last.y), item.line.color || COL.slate, item.line.arrowSize || 8
+        );
+      }
       ctx.restore();
     });
     projectedPoints.sort((a, b) => a.q.depth - b.q.depth);
@@ -12398,6 +12433,8 @@ GRID_HTML = r"""
     <div class="grid-field">
       <div class="grid-label">movement</div>
       <label class="grid-check"><input id="grid-show-movement" type="checkbox" checked> input grid + arrows</label>
+      <label class="grid-label" for="grid-movement-points" style="margin-top:6px">movement points</label>
+      <select id="grid-movement-points"><option value="8">8</option><option value="16" selected>16</option><option value="32">32</option><option value="64">64</option><option value="0">all</option></select>
     </div>
     <div class="grid-field grid-run-field">
       <button id="grid-run" class="primary">Run grid topology</button>
@@ -12512,6 +12549,10 @@ function gridColor(value, lo, hi) {
   const hue = 205 - 165 * t;
   return 'hsl(' + hue.toFixed(0) + ' 82% ' + (35 + 30 * t).toFixed(0) + '%)';
 }
+function gridLayerColor(index, total) {
+  const t = total > 1 ? index / (total - 1) : 0;
+  return 'hsl(' + (205 - 165 * t).toFixed(0) + ' 85% ' + (48 + 18 * t).toFixed(0) + '%)';
+}
 async function initGridControls() {
   const layersHost = document.getElementById('grid-layers');
   if (!layersHost) return;
@@ -12575,6 +12616,10 @@ async function initGridControls() {
   if (movement) movement.addEventListener('change', () => {
     if (gridState.lastResults.length) renderGridResults(gridState.lastResults);
   });
+  const movementPoints = document.getElementById('grid-movement-points');
+  if (movementPoints) movementPoints.addEventListener('change', () => {
+    if (gridState.lastResults.length) renderGridResults(gridState.lastResults);
+  });
 }
 function gridSubset(items, index) {
   return items.map((item, itemIndex) => ({ item, itemIndex })).filter(entry => entry.item.layers && entry.item.layers[index]);
@@ -12626,6 +12671,22 @@ function renderGridResults(items) {
   if (!items.length) { host.innerHTML = '<div class="grid-empty">No result.</div>'; return; }
   const maxLayers = Math.max.apply(null, items.map(item => (item.layers || []).length).concat([0]));
   let html = '<div class="grid-compare-note">Cloud colour is the third display coordinate. Betti/landscape x-axis is the Rips threshold; barcodes are exact H0/H1 persistence intervals from a boundary-matrix reduction on a deterministic farthest-point sample (up to 64 points).</div>';
+  items.forEach((item, itemIndex) => {
+    const layers = item.layers || [];
+    const legend = '<span><i style="background:rgba(148,163,184,.65)"></i>input</span>' +
+      layers.map((layer, index) =>
+        '<span><i style="background:' + gridLayerColor(index, layers.length) + '"></i>' +
+        gridEsc(layer.layer_name || ('layer ' + layer.layer)) + '</span>'
+      ).join('');
+    html += '<div class="grid-motion-card">' +
+      '<div class="grid-motion-head"><div><b>movement through layers</b>' +
+      '<span>' + gridEsc(item.source || 'snapshot') + ' · output of layer n becomes input of layer n+1</span></div>' +
+      '<span class="grid-motion-count" id="grid-motion-count-' + itemIndex + '"></span></div>' +
+      '<canvas id="grid-motion-' + itemIndex + '" class="atlas-canvas" style="height:420px"></canvas>' +
+      '<div class="grid-motion-legend">' + legend + '</div>' +
+      '<div class="grid-caption">Arrows point in the direction of the pushforward. Each segment starts where the previous layer ended, so the line is the actual state trajectory.</div>' +
+      '</div>';
+  });
   for (let layerIndex = 0; layerIndex < maxLayers; layerIndex++) {
     const entries = gridSubset(items, layerIndex);
     if (!entries.length) continue;
@@ -12714,6 +12775,60 @@ function renderGridResults(items) {
         ], { height: 180, xMin: (layer.h1_landscape_x || [0])[0], xMax: (layer.h1_landscape_x || [1])[1], yMin: 0, xlabel: 'threshold', ylabel: 'landscape' });
       }
     });
+  });
+  items.forEach((item, itemIndex) => {
+    const canvas = document.getElementById('grid-motion-' + itemIndex);
+    if (!canvas || !window.Atlas) return;
+    const input = item.input_display || [];
+    const layers = item.layers || [];
+    if (!input.length || !layers.length) return;
+    const select = document.getElementById('grid-movement-points');
+    const wanted = select ? Number(select.value) : 16;
+    const count = wanted > 0 && wanted < input.length ? wanted : input.length;
+    const indices = [];
+    if (count >= input.length) {
+      for (let i = 0; i < input.length; i++) indices.push(i);
+    } else {
+      for (let i = 0; i < count; i++) indices.push(Math.round(i * (input.length - 1) / Math.max(1, count - 1)));
+    }
+    const kind = layers[0].display_kind || 'pca3d';
+    const points = [];
+    const lines = [];
+    indices.forEach(pointIndex => {
+      const positions = [input[pointIndex], ...layers.map(layer => (layer.display || [])[pointIndex] || [0, 0, 0])];
+      points.push({
+        x: positions[0][0], y: positions[0][1], z: positions[0][2] || 0,
+        color: 'rgba(148,163,184,.75)', r: 3.0,
+        html: '<b>input grid point</b><br>trajectory point ' + (pointIndex + 1)
+      });
+      for (let segment = 0; segment < positions.length - 1; segment++) {
+        const a = positions[segment];
+        const b = positions[segment + 1];
+        const color = gridLayerColor(segment, layers.length);
+        lines.push({
+          points: [
+            { x: a[0], y: a[1], z: a[2] || 0 },
+            { x: b[0], y: b[1], z: b[2] || 0 }
+          ],
+          color,
+          width: 1.5,
+          alpha: 0.58,
+          arrow: true,
+          arrowSize: 7
+        });
+        points.push({
+          x: b[0], y: b[1], z: b[2] || 0, color, r: 1.7,
+          html: '<b>' + gridEsc(layers[segment].layer_name || ('layer ' + (segment + 1))) + '</b><br>trajectory point ' + (pointIndex + 1)
+        });
+      }
+    });
+    if (kind === 'selected_2d' && window.Atlas.draw2D) {
+      window.Atlas.draw2D(canvas, { points, lines }, { height: 420, labels: false });
+    } else if (window.Atlas.draw3D) {
+      window.Atlas.draw3D(canvas, { points, lines }, { height: 420, labels: false });
+    }
+    const countLabel = document.getElementById('grid-motion-count-' + itemIndex);
+    if (countLabel) countLabel.textContent = indices.length + ' / ' + input.length + ' points';
   });
 }
 async function runGridTopology() {
@@ -15337,7 +15452,10 @@ def run_training(args: argparse.Namespace) -> None:
         if saved_state_path.exists():
             try:
                 saved = safe_json_load(saved_state_path)
-                dashboard.examples = list(saved.get("examples") or [])
+                dashboard.examples = [
+                    item for item in (saved.get("examples") or [])
+                    if len(item) > 0 and " can" not in str(item[0])
+                ]
                 dashboard.examples_step = saved.get("examples_step")
                 dashboard.semantic_results = list(saved.get("semantic_results") or [])
                 dashboard.semantic_accuracy = saved.get("semantic_accuracy")

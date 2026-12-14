@@ -464,6 +464,20 @@ drove each change, not just the feature.
 - Missing/incomplete state triggers an immediate fresh sample + semantic check.
 - Verified on a real resumed run: no “waiting for the first sample/check” state.
 
+## Stage 22 — example prompt repertoire
+
+- Removed capability (`can`) prompts from generated examples and quick prompts;
+  they require a verb, which is not part of the desired example repertoire.
+- Resumed examples are filtered so old `can` prompts do not reappear.
+- Test suite asserts no clickable prompt contains `can`.
+
+## Stage 23 — combined layer-motion plot
+
+- Grid topology now renders a single input→layer→layer movement plot with
+  directional arrows, layer colouring and selectable movement-point count.
+- The output of layer n is explicitly the start of the n→n+1 segment.
+- Shared PCA in all-dims mode keeps every layer in one coordinate system.
+
 ## Open questions / risks
 
 - Tiny model may not encode much; be honest and show random-model baseline.

@@ -72,6 +72,9 @@ The user wants a scientific instrument that is also pleasant to use.
   sampling) must use concepts that actually exist in the active ontology. Build
   these prompts from the graph; do not hard-code unrelated animals such as
   `whale` for the 50-word world.
+- Example prompts must not end with `can`: the next token would be a verb, and
+  verbs are not part of the desired example repertoire. Use is-a, not-a, has,
+  chain and property-style prompts instead.
 - Prefer labels like “readable / near baseline / not readable” next to numbers.
 - Keep static report and live dashboard behaviour clearly separated. Live-only
   tools (random tests, grid topology, milestones, playground) must not silently
@@ -140,6 +143,10 @@ Semantic checker standards:
   milestones, exact values.
 - “All dims” grid means a coordinate sweep over every embedding dimension, not a
   full Cartesian `resolution^C` grid. State this in the UI.
+- Grid topology must show the **state trajectory** in one plot: input → layer 1
+  output / layer 2 input → … → last layer, with directional arrows and a
+  selectable number of movement points. Never require the user to mentally join
+  separate per-layer clouds.
 - Selected 2–3 dims means a Cartesian grid over those dimensions and the plot
   shows those **same output dimensions**, not PCA.
 - All-dims mode shows results via PCA.

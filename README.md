@@ -240,7 +240,7 @@ The **Grid topology** tab (sidebar *Interpret*) pushes a residual grid through s
 - **selected 2–3 dims** — a Cartesian grid over the chosen dimensions; the plot shows those same output dimensions directly.
 - **all dims** — a coordinate sweep over every embedding dimension (others held at the concept mean); the result is shown in PCA.
 
-Choose layer checkboxes, resolution, span and an optional stored milestone for a live-vs-milestone comparison. Persistence is computed with a real GF(2) boundary-matrix reduction on a deterministic farthest-point sample of up to 64 points.
+Choose layer checkboxes, resolution, span and an optional stored milestone for a live-vs-milestone comparison. A single **movement plot** links the input to layer 1, then layer 2, … with directional arrows (layer n output = layer n+1 input); the number of shown trajectories is selectable (8/16/32/64/all). Persistence is computed with a real GF(2) boundary-matrix reduction on a deterministic farthest-point sample of up to 64 points.
 
 Every method card states its idea and shows a KaTeX-rendered formula.
 Right-click a formula to see and copy the exact raw LaTeX. If KaTeX cannot be

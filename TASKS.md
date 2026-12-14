@@ -191,3 +191,23 @@ with the opencode todo list.
       “waiting for the first …”.
 - [x] Verified live on a resumed real run: Examples shows step-60 examples and
       Semantic shows step-60 checks immediately.
+
+## 16. Example-prompt repertoire cleanup
+
+- [x] Removed `can` prompts from generated examples and clickable quick prompts,
+      because they end before a verb and verbs are outside the desired example
+      repertoire.
+- [x] `DEFAULT_PROMPTS` is filtered to remove capability prompts as well.
+- [x] Resumed dashboard state filters old `can` examples.
+- [x] Test suite asserts no clickable prompt contains `can`.
+
+## 17. One combined grid movement plot
+
+- [x] Grid topology now shows one movement canvas from input through every
+      selected layer, not only separate per-layer clouds.
+- [x] Each segment is drawn as an arrow; the output of layer n starts the next
+      segment into layer n+1.
+- [x] Movement point count is selectable (8, 16, 32, 64, all).
+- [x] Layer order is encoded by a blue→gold colour ramp; input points are grey.
+- [x] All-dims mode uses one shared PCA for input and every layer, so the motion
+      is visible in one coordinate system.

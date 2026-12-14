@@ -138,8 +138,10 @@ class SemanticOntologyAlignment(unittest.TestCase):
         allowed.update({"a", "an", "the", "is", "not", "can", "has", "every", "so", "it"})
         for prompt in prompts:
             self.assertNotIn("whale", prompt)
+            self.assertNotIn("can", prompt.split())
             unknown = [word for word in prompt.split() if word not in allowed]
             self.assertFalse(unknown, f"prompt {prompt!r} uses unknown words {unknown}")
+        self.assertTrue(all(" can" not in prompt for prompt in w.DEFAULT_PROMPTS))
 
     def test_random_sequences_are_graph_true(self) -> None:
         rows = w.build_random_sequences(
