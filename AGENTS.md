@@ -100,6 +100,9 @@ The user wants a scientific instrument that is also pleasant to use.
   the view. Include a visible build version; the browser must reload when the
   server reports a new version. Training should save/resume automatically when
   source files change (`--no-auto-reload` disables this).
+- Every server instance must have a unique `server_guid`. Serve `/health` with
+  `ready`/`server_verified`/GUID, self-test the new instance after binding, and
+  only reload the browser after it is truly ready and the GUID changed.
 
 ## 4. Architecture map
 

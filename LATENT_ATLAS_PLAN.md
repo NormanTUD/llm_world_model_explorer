@@ -580,6 +580,15 @@ drove each change, not just the feature.
   command builders, while still rejecting genuinely unknown arguments.
 - Added regression test for `--resume --run 002 002`.
 
+## Stage 38 — server GUID and readiness
+
+- Every server instance gets a unique GUID, exposed in the page, `/health` and
+  `/state`.
+- Added `/health` with readiness, self-test verification, version, run, step and
+  pid; server verifies itself after binding.
+- Browser and Git pull only reload after the new server is verified/ready and
+  its GUID differs; timeout leaves the page alone and reports an error.
+
 ## Open questions / risks
 
 - Tiny model may not encode much; be honest and show random-model baseline.

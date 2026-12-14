@@ -144,8 +144,10 @@ the hash route. Use `--no-auto-reload` to disable the process restart.
 The top bar also has a **Git pull** button. It runs `git pull --ff-only` in the
 repo containing `worldllm.py`, shows a spinner, reports “Already up to date” or
 the pull/error output, and waits for the new server build before reloading the
-same hash view. A dirty tree, detached HEAD or offline remote is reported in the
-overlay instead of being hidden.
+same hash view. Every server instance has a unique `server_guid` and exposes
+`/health` with `ready`/`server_verified`; the page only reloads after the new
+instance reports ready with a different GUID. A dirty tree, detached HEAD or
+offline remote is reported in the overlay instead of being hidden.
 
 The interface uses a persistent left sidebar with a mini loss plot and grouped navigation, plus a sticky top bar with the run status, live metric chips and an **Update now** button. The button regenerates examples and semantic checks immediately from the current model snapshot, without waiting for the next sample interval.
 

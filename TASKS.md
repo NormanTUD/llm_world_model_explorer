@@ -354,3 +354,14 @@ with the opencode todo list.
 - [x] `main()` tolerates a stray duplicated run id from older restart commands
       by ignoring an unknown token equal to `--run <id>`.
 - [x] Added parser regression coverage for a legacy `... --run 002 002` command.
+
+## 34. Server identity + readiness gate
+
+- [x] Each server instance gets a random `server_guid`; it appears in the page,
+      `/health` and `/state`.
+- [x] `/health` exposes `ok`, `ready`, `server_verified`, `server_guid`, version,
+      run id, step and pid.
+- [x] Server performs a local `/health` self-test after binding and verifies its
+      own GUID before marking the instance verified.
+- [x] Browser reload waits for `ready` + `server_verified` and a new GUID/version;
+      Git pull waits for the new instance and does not reload on timeout.
