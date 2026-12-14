@@ -394,9 +394,11 @@ Use the live dashboard tab **Random tests**, or the CLI:
 python3 worldllm.py random --run 001 --checkpoint best --random-count 20 --seed 1337 --max-clauses 2 --max-words 4
 ```
 
-`--max-clauses` controls how many true clauses are joined with `and`. The table
-shows the true target, the prompt, expected word, top-1/top-5 validity, the
-sampled continuation and the per-clause ontology verdict.
+`--max-clauses` controls how many true clauses are joined with `and`. Random
+targets use **entity/thing relations only** (is-a, not-a, can, cannot, has), not
+adjective properties such as “hot” or “big”. The table shows the true target,
+expected word, top-1/top-5 validity, the sampled continuation and the per-clause
+ontology verdict; the hidden prompt is available on hover.
 
 Run the full content-quality suite on a saved model at any time:
 

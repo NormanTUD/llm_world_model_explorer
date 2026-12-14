@@ -425,6 +425,18 @@ drove each change, not just the feature.
 - Probe lab now trains linear and nonlinear probes for all usable ontology
   relations, with human-readable explanations and confusion matrices.
 
+## Stage 18 — thing-only random tests and internal graph extraction
+
+- Random tests exclude adjective/property targets; only entity relations are
+  sampled.
+- Random results are compact and distinguish “target true by graph” from
+  “model continuation true/false”.
+- World-model lab now includes an explicit internal graph extraction: real
+  ontology graph vs. kNN graph built only from internal concept vectors, with
+  force/PCA layouts and precision/recall.
+- Fixed edge normalization that previously hid all real ontology edges from the
+  extraction statistics.
+
 ## Open questions / risks
 
 - Tiny model may not encode much; be honest and show random-model baseline.

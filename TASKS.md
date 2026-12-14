@@ -143,3 +143,18 @@ with the opencode todo list.
       is-a membership, can-verbs, possession and properties.
 - [x] Each relation gets linear + nonlinear probes, stratified test split,
       English explanation, verdict and expandable confusion matrices.
+
+## 12. Thing-only random tests and internal graph extraction
+
+- [x] Random tests now sample only entity/thing relations: is-a, not-a, can,
+      cannot, has. Adjective/property targets such as “hot”/“big” are excluded.
+- [x] Random result table is compact: no duplicated prompt column; prompt is
+      available on hover, target is explicitly marked “true by graph”.
+- [x] Added **Internal graph extraction** in World-model lab: real ontology graph
+      vs. kNN graph built only from internal concept vectors, force-directed or
+      PCA layout, with precision/recall and graph-distance stats.
+- [x] Clarified “Internal neighborhoods ↔ ontology”: nodes are ontology
+      concepts, positions are PCA of internal residual concept vectors, and
+      visible blocks are internal-similarity regions, not token/attention blocks.
+- [x] Fixed real-edge normalization in internal graph extraction (edges are
+      child→parent, so filtering by index order erased all real edges).

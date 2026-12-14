@@ -143,6 +143,14 @@ Semantic checker standards:
     runtime. Show the sample size; never call the sampled result “all points”.
 - Do not replace exact persistence with Betti-curve approximations unless the UI
   explicitly labels it approximate.
+- Random ontology tests must sample only **entity/thing relations** (is-a,
+  not-a, can, cannot, has). Do not use adjective/property targets such as “hot”
+  or “big” in random tests; they are not things.
+- The “Internal neighborhoods ↔ ontology” panel must state explicitly that
+  nodes are ontology concepts, positions are PCA of internal residual concept
+  vectors, and visible clusters are not layers/heads. Prefer an explicit
+  internal-graph extraction (kNN from concept vectors, compared with the real
+  graph) over unexplained clusters.
 - Probe lab must cover all usable ontology relations, not just parent:
   direct parent, root depth, transitive is-a membership, can-verbs, possession,
   properties. Train both linear and nonlinear probes, use a stratified test

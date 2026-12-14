@@ -3107,7 +3107,7 @@ def _random_target_sequence(
         subject, adj = rng.choice(facts)
         return f"{np_word(subject)} is {adj}", "property"
 
-    makers = [make_is_a, make_not_a, make_can, make_cannot, make_has, make_property]
+    makers = [make_is_a, make_not_a, make_can, make_cannot, make_has]
     clauses: List[str] = []
     categories: List[str] = []
     for _ in range(max(1, max_clauses)):
@@ -7706,6 +7706,9 @@ ATLAS_CSS = r"""
 .random-stat span { display:block; font-family:var(--mono); font-size:8px; letter-spacing:.1em; text-transform:uppercase; color:var(--muted); }
 .random-stat b { display:block; margin-top:3px; font-size:18px; color:#f8fafc; }
 .random-table td { vertical-align:top; }
+.random-target-valid { display:inline-block; margin-top:4px; font-family:var(--mono); font-size:7.5px; letter-spacing:.08em; text-transform:uppercase; color:#86efac; }
+.random-table details summary { cursor:pointer; color:#7dd3fc; font-family:var(--mono); font-size:8.5px; }
+.random-table details[open] { max-width:340px; color:var(--muted); font-size:10px; line-height:1.45; }
 .random-table code { font-size:10.5px; }
 .atlas-badge.valid { border-color:rgba(74,222,128,.35); color:#86efac; }
 @media (max-width: 720px) { .random-summary { grid-template-columns:1fr 1fr; } }
@@ -9448,11 +9451,21 @@ const Atlas = (function () {
     const bestRelated = Math.max.apply(null, wm.precision_related[state.layer] || [0]);
     el.innerHTML =
       '<div class="atlas-card wide"><h3>Internal neighborhoods ↔ ontology</h3>' +
-        '<div class="atlas-caption">Grey edges are the real is-a graph. Coloured edges are the <b>three nearest internal concepts</b>. Green means the internal neighbour is a parent, child or sibling; rose means it is semantically far in the graph. A coherent world model should make green edges dominate.</div>' +
+        '<div class="atlas-caption"><b>What is plotted:</b> nodes are ontology concepts, not tokens; positions are a 2-D PCA projection of the <b>internal residual-stream concept vectors</b> at the selected stream. Grey edges are the real is-a graph; green/rose edges are the three nearest internal concepts (green = graph-related, rose = graph-far). The visible clusters/blocks are not layers or attention heads — they are regions where the model’s high-dimensional concept vectors are similar, so a “block” can mix concepts from different ontology branches.</div>' +
         '<div class="atlas-controls"><label>stream <select id="atlas-world-layer">' + layerOptions + '</select></label><span class="atlas-badge" id="atlas-world-badge">stream: —</span></div>' +
         '<canvas id="atlas-neighbor-canvas" class="atlas-canvas" style="height:440px"></canvas>' +
         '<div class="atlas-legend"><span><i style="background:#64748b"></i>ontology is-a</span><span><i style="background:#34d399"></i>internal NN · graph-related</span><span><i style="background:#fb7185"></i>internal NN · graph-far</span></div>' +
         '<div class="atlas-equation">' + math('N_k(v)=\\mathrm{kNN}_k(h_l(v)),\\qquad \\mathrm{precision@}k=\\frac{1}{|V|}\\sum_{v}\\frac{|\\{u\\in N_k(v): d_G(u,v)\\le 2\\}|}{k}', true) + '</div>' +
+      '</div>' +
+      '<div class="atlas-card wide"><h3>Internal graph extraction · concept vectors only</h3>' +
+        '<div class="atlas-caption">This is an explicit graph extraction, not a visual metaphor. Left: the real ontology, laid out by its own edges. Right: a k-nearest-neighbour graph built <b>only from the internal concept vectors</b> at the selected stream, laid out by its own edges. Green internal edges connect concepts that are close in the ontology (distance ≤ 2); rose edges are graph-far. If the model has formed the ontology, the right graph should look like a noisy version of the left one.</div>' +
+        '<div class="atlas-controls"><label>neighbours k <select id="atlas-internal-k"><option value="3" selected>3</option><option value="4">4</option><option value="5">5</option><option value="6">6</option><option value="8">8</option></select></label><label>layout <select id="atlas-internal-layout"><option value="force" selected>force-directed</option><option value="pca">PCA positions</option></select></label></div>' +
+        '<div class="atlas-grid two">' +
+          '<div><h4 class="atlas-mini-title">real ontology graph</h4><canvas id="atlas-onto-force" class="atlas-canvas" style="height:430px"></canvas></div>' +
+          '<div><h4 class="atlas-mini-title">extracted internal graph</h4><canvas id="atlas-internal-force" class="atlas-canvas" style="height:430px"></canvas></div>' +
+        '</div>' +
+        '<div class="atlas-legend"><span><i style="background:#64748b"></i>real is-a</span><span><i style="background:#34d399"></i>internal edge · graph distance ≤ 2</span><span><i style="background:#fb7185"></i>internal edge · graph-far</span></div>' +
+        '<div id="atlas-internal-stats" class="atlas-human" style="margin-top:10px"></div>' +
       '</div>' +
       '<div class="atlas-card wide"><h3>Probe lab · train linear vs nonlinear</h3>' +
         '<div class="atlas-caption">The ontology is fully known, so the parent label is supervised. Both probes use the same standardized concept vectors and a deterministic train/test split. A linear ridge probe asks “is the parent linearly readable?”; a small tanh MLP asks “is it readable with one nonlinear layer?” Compare each score with the majority-class baseline.</div>' +
@@ -9564,6 +9577,11 @@ const Atlas = (function () {
     });
     fillTokens();
     drawNeighborGraph();
+    drawInternalGraph();
+    const internalK = id('atlas-internal-k');
+    if (internalK) internalK.addEventListener('change', () => drawInternalGraph());
+    const internalLayout = id('atlas-internal-layout');
+    if (internalLayout) internalLayout.addEventListener('change', () => drawInternalGraph());
     drawReconstruction();
     const reconThreshold = id('atlas-recon-threshold');
     if (reconThreshold) reconThreshold.addEventListener('input', drawReconstruction);
@@ -9844,6 +9862,171 @@ const Atlas = (function () {
     }
   }
 
+  function graphDistances(nodes, edges) {
+    const n = nodes.length;
+    const index = {};
+    nodes.forEach((node, i) => { index[node.id] = i; });
+    const dist = Array.from({ length: n }, () => Array(n).fill(Infinity));
+    for (let i = 0; i < n; i++) dist[i][i] = 0;
+    (edges || []).forEach(edge => {
+      const a = index[edge.source], b = index[edge.target];
+      if (a == null || b == null) return;
+      dist[a][b] = 1;
+      dist[b][a] = 1;
+    });
+    for (let k = 0; k < n; k++) {
+      for (let i = 0; i < n; i++) {
+        if (!Number.isFinite(dist[i][k])) continue;
+        for (let j = 0; j < n; j++) {
+          if (dist[i][k] + dist[k][j] < dist[i][j]) dist[i][j] = dist[i][k] + dist[k][j];
+        }
+      }
+    }
+    return { dist, index };
+  }
+  function forceLayout(n, edges, initial, iterations) {
+    if (!n) return [];
+    let positions = initial && initial.length === n
+      ? initial.map(point => [Number(point[0] || 0), Number(point[1] || 0)])
+      : Array.from({ length: n }, (_, i) => [Math.cos(i * 2 * Math.PI / n), Math.sin(i * 2 * Math.PI / n)]);
+    const maxAbs = Math.max.apply(null, positions.map(point => Math.max(Math.abs(point[0]), Math.abs(point[1]))).concat([1e-9]));
+    positions = positions.map(point => [point[0] / maxAbs, point[1] / maxAbs]);
+    const area = 4.0;
+    const k = Math.sqrt(area / Math.max(1, n));
+    let temperature = 0.18;
+    for (let iter = 0; iter < iterations; iter++) {
+      const disp = positions.map(() => [0, 0]);
+      for (let i = 0; i < n; i++) {
+        for (let j = i + 1; j < n; j++) {
+          let dx = positions[i][0] - positions[j][0];
+          let dy = positions[i][1] - positions[j][1];
+          let distance = Math.sqrt(dx * dx + dy * dy);
+          if (distance < 1e-6) { dx = 1e-4; dy = 1e-4; distance = 1e-4; }
+          const force = (k * k) / distance;
+          disp[i][0] += dx / distance * force;
+          disp[i][1] += dy / distance * force;
+          disp[j][0] -= dx / distance * force;
+          disp[j][1] -= dy / distance * force;
+        }
+      }
+      edges.forEach(([a, b]) => {
+        if (a == null || b == null) return;
+        let dx = positions[a][0] - positions[b][0];
+        let dy = positions[a][1] - positions[b][1];
+        let distance = Math.sqrt(dx * dx + dy * dy);
+        if (distance < 1e-6) { dx = 1e-4; dy = 1e-4; distance = 1e-4; }
+        const force = (distance * distance) / k;
+        disp[a][0] -= dx / distance * force;
+        disp[a][1] -= dy / distance * force;
+        disp[b][0] += dx / distance * force;
+        disp[b][1] += dy / distance * force;
+      });
+      for (let i = 0; i < n; i++) {
+        const length = Math.sqrt(disp[i][0] ** 2 + disp[i][1] ** 2) || 1;
+        const step = Math.min(length, temperature);
+        positions[i][0] += disp[i][0] / length * step;
+        positions[i][1] += disp[i][1] / length * step;
+      }
+      temperature *= 0.985;
+    }
+    const maxX = Math.max.apply(null, positions.map(point => Math.abs(point[0])).concat([1e-9]));
+    const maxY = Math.max.apply(null, positions.map(point => Math.abs(point[1])).concat([1e-9]));
+    return positions.map(point => [point[0] / maxX, point[1] / maxY]);
+  }
+  function drawInternalGraph() {
+    const left = id('atlas-onto-force');
+    const right = id('atlas-internal-force');
+    if (!left || !right || !state.data) return;
+    const data = state.data;
+    const nodes = data.nodes || [];
+    const vectors = (data.concept_vectors || [])[state.layer] || [];
+    if (!nodes.length || !vectors.length) {
+      const size = prep(left, 430);
+      label(size.ctx, 'no internal concept vectors', size.w / 2, size.h / 2, '#64748b', 12, 'center');
+      return;
+    }
+    const n = nodes.length;
+    const kSelect = id('atlas-internal-k');
+    const layoutSelect = id('atlas-internal-layout');
+    const k = kSelect ? Number(kSelect.value) : 3;
+    const layoutMode = layoutSelect ? layoutSelect.value : 'force';
+    const { dist, index } = graphDistances(nodes, data.edges || []);
+    const cosine = (a, b) => {
+      let dot = 0, na = 0, nb = 0;
+      for (let i = 0; i < a.length; i++) { dot += a[i] * b[i]; na += a[i] * a[i]; nb += b[i] * b[i]; }
+      return dot / Math.sqrt((na || 1) * (nb || 1));
+    };
+    const internalPairs = [];
+    const seenPairs = new Set();
+    for (let i = 0; i < n; i++) {
+      const ranked = [];
+      for (let j = 0; j < n; j++) {
+        if (i === j) continue;
+        ranked.push({ j, value: cosine(vectors[i], vectors[j]) });
+      }
+      ranked.sort((a, b) => b.value - a.value);
+      ranked.slice(0, k).forEach(item => {
+        const key = i < item.j ? i + ':' + item.j : item.j + ':' + i;
+        if (seenPairs.has(key)) return;
+        seenPairs.add(key);
+        internalPairs.push({ a: i, b: item.j, cosine: item.value, distance: dist[i][item.j] });
+      });
+    }
+    const realPairs = [];
+    (data.edges || []).forEach(edge => {
+      const a = index[edge.source], b = index[edge.target];
+      if (a != null && b != null) realPairs.push(a < b ? [a, b] : [b, a]);
+    });
+    const pca = (data.concept_pca || [])[state.layer] || [];
+    const init = nodes.map((node, i) => pca[i] ? [pca[i][0], pca[i][1]] : [0, 0]);
+    let leftPositions, rightPositions;
+    if (layoutMode === 'pca') {
+      leftPositions = init;
+      rightPositions = init;
+    } else {
+      leftPositions = forceLayout(n, realPairs, init, 240);
+      rightPositions = forceLayout(n, internalPairs.map(pair => [pair.a, pair.b]), init, 240);
+    }
+    const maxDepth = Math.max.apply(null, nodes.map(node => node.depth || 0).concat([0]));
+    function sceneFor(positions, edges, internal) {
+      const points = nodes.map((node, i) => ({
+        x: positions[i][0], y: positions[i][1], z: 0, label: node.id,
+        color: depthColor(node.depth || 0, maxDepth), r: 4.0,
+        html: '<b>' + h(node.id) + '</b><br>parent: ' + h(node.parent || '—') + '<br>stream: ' + h(data.meta.layers[state.layer])
+      }));
+      const lines = edges.map(edge => {
+        const a = internal ? edge.a : edge[0];
+        const b = internal ? edge.b : edge[1];
+        const related = internal ? (edge.distance >= 1 && edge.distance <= 2) : true;
+        return {
+          points: [{ x: positions[a][0], y: positions[a][1], z: 0 }, { x: positions[b][0], y: positions[b][1], z: 0 }],
+          color: internal ? (related ? '#34d399' : '#fb7185') : 'rgba(100,116,139,.65)',
+          width: internal ? 1.2 : 1.1,
+          alpha: internal ? (related ? 0.6 : 0.45) : 0.5,
+          dash: internal && !related ? [4, 4] : null
+        };
+      });
+      return { points, lines };
+    }
+    draw2D(left, sceneFor(leftPositions, realPairs, false), { height: 430, labels: true, labelSize: 8.5 });
+    draw2D(right, sceneFor(rightPositions, internalPairs, true), { height: 430, labels: true, labelSize: 8.5 });
+    const exact = internalPairs.filter(pair => pair.distance === 1).length;
+    const related = internalPairs.filter(pair => pair.distance >= 1 && pair.distance <= 2).length;
+    const far = internalPairs.length - related;
+    const realSet = new Set(realPairs.map(pair => pair[0] + ':' + pair[1]));
+    const internalSet = new Set(internalPairs.map(pair => pair.a < pair.b ? pair.a + ':' + pair.b : pair.b + ':' + pair.a));
+    const recovered = realPairs.filter(pair => internalSet.has(pair[0] + ':' + pair[1])).length;
+    const precision = internalPairs.length ? related / internalPairs.length : 0;
+    const recall = realPairs.length ? recovered / realPairs.length : 0;
+    const host = id('atlas-internal-stats');
+    if (host) {
+      host.innerHTML = '<b>Extraction result:</b> ' + internalPairs.length + ' internal kNN edges · ' +
+        exact + ' exact parent/child · ' + related + ' graph-related (distance ≤ 2) · ' + far + ' graph-far.<br>' +
+        '<b>Precision@k vs ontology:</b> ' + (precision * 100).toFixed(0) + '% · ' +
+        '<b>recall of real is-a edges:</b> ' + (recall * 100).toFixed(0) + '% (' + recovered + '/' + realPairs.length + ').<br>' +
+        '<span class="muted">The left and right panels use the same extraction rule but different edge sets for the layout, so you can compare the actual graph structure rather than a hand-waved cluster.</span>';
+    }
+  }
   function drawRelationMatrix() {
     const canvas = id('atlas-relation-canvas');
     if (!canvas || !state.data || !state.data.relation_matrix) return;
@@ -12465,19 +12648,19 @@ function renderRandomResults(data) {
     return '<tr class="' + (row.generated_correct ? '' : 'semantic-wrong') + '">' +
       '<td class="num">' + (index + 1) + '</td>' +
       '<td><span class="atlas-badge">' + randomEsc(row.category) + '</span></td>' +
-      '<td><code>' + randomEsc(row.target) + '</code></td>' +
-      '<td><code>' + randomEsc(row.prompt) + '</code></td>' +
+      '<td title="prompt: ' + randomEsc(row.prompt) + '"><code>' + randomEsc(row.target) + '</code><br>' +
+      '<span class="random-target-valid">target true by graph</span></td>' +
       '<td><b>' + randomEsc(row.expected) + '</b></td>' +
       '<td>' + randomBadge(row.top1_valid, row.top1) + '</td>' +
       '<td>' + alternatives + '</td>' +
       '<td><code>' + randomEsc(row.continuation || '—') + '</code><br>' + randomBadge(row.generated_correct) + '</td>' +
-      '<td class="rule">' + randomEsc(row.generated_summary || '') + '</td>' +
+      '<td class="rule"><details><summary>why</summary>' + randomEsc(row.generated_summary || '') + '</details></td>' +
       '</tr>';
   }).join('');
   host.innerHTML = summary +
-    '<div class="grid-compare-note">Each target is a true sentence generated from the graph. Cloze checks whether a top candidate makes the prompt true; generation checks the entire sampled continuation.</div>' +
-    '<div style="overflow:auto"><table class="data random-table"><thead><tr><th>#</th><th>category</th><th>true target sequence</th><th>prompt</th><th>expected</th><th>top1</th><th>top5 candidates</th><th>generated</th><th>generated rule</th></tr></thead><tbody>' +
-    (body || '<tr><td colspan="9" class="muted">no random sequences generated</td></tr>') +
+    '<div class="grid-compare-note">Each target is a true sentence generated from the graph; the target itself is therefore valid. Cloze checks whether a top candidate makes the hidden final word valid; generation checks the model’s sampled continuation. Only entity/thing relations are sampled (is-a, not-a, can, cannot, has), not adjectives like “hot” or “big”.</div>' +
+    '<div style="overflow:auto"><table class="data random-table"><thead><tr><th>#</th><th>category</th><th>true target sequence</th><th>expected</th><th>top1</th><th>top5 candidates</th><th>model generated</th><th>why</th></tr></thead><tbody>' +
+    (body || '<tr><td colspan="8" class="muted">no random sequences generated</td></tr>') +
     '</tbody></table></div>';
 }
 async function runRandomSequences() {
