@@ -503,6 +503,14 @@ drove each change, not just the feature.
 - Added adjacency heatmaps for the real graph, residual kNN, MLP activation kNN
   and behavioural parent probabilities.
 
+## Stage 27 — adjacency matrix options
+
+- Expanded adjacency analysis to eight labelled matrices covering real graph,
+  symmetric/directed residual kNN, MLP activations, model probabilities/top-1,
+  residual-minus-real and cross-layer mean.
+- Added stream/layer and k-neighbour controls.
+- Search navigation auto-loads the Atlas snapshot before focusing the card.
+
 ## Open questions / risks
 
 - Tiny model may not encode much; be honest and show random-model baseline.

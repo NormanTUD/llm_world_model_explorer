@@ -241,3 +241,14 @@ with the opencode todo list.
 - [x] Added adjacency-matrix card in World-model lab: real graph, residual kNN,
       MLP activation kNN and model parent probabilities, with hover heatmaps.
 - [x] Search result navigation uses the same hash router, so the URL updates too.
+
+## 21. Adjacency matrix options
+
+- [x] Adjacency card now shows eight labelled matrices: real graph, symmetric
+      residual kNN, directed residual kNN, MLP activation kNN, model parent
+      probabilities, model top-1 graph, residual-minus-real difference, and mean
+      residual kNN across layers.
+- [x] Stream/layer selector and k-neighbour selector; changing them redraws the
+      matrices and keeps focus.
+- [x] Difference matrix explains rose = internal-only, blue = real-only.
+- [x] Search “adjacency” now auto-loads the Atlas snapshot if needed.

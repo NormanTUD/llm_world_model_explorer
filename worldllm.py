@@ -7415,19 +7415,39 @@ function readRoute() {
   if (raw.startsWith('atlas/')) return { tab: 'atlas', sub: raw.slice('atlas/'.length) };
   return { tab: raw.split('/')[0], sub: null };
 }
+function ensureAtlasLoaded() {
+  if (!window.Atlas) return;
+  if (window.Atlas.state && window.Atlas.state.data) return;
+  const loadButton = document.getElementById('atlas-load');
+  if (loadButton && !loadButton.disabled) {
+    loadButton.click();
+    return;
+  }
+  if (window.Atlas.load) window.Atlas.load(false);
+}
 function applyRoute(tab, sub, updateHash) {
   const button = document.querySelector('.tab-button[data-tab="' + tab + '"]');
   if (!button) return false;
   document.querySelectorAll('.tab-button').forEach(b => b.classList.toggle('active', b === button));
   document.querySelectorAll('.tab-pane').forEach(p => p.classList.toggle('active', p.id === 'pane-' + tab));
   if (updateHash) writeRoute(tab, sub);
-  if (tab === 'atlas' && sub) {
-    const applySub = () => {
-      const subButton = document.querySelector('.atlas-subtab[data-atlas-tab="' + sub + '"]');
-      if (subButton) subButton.click();
-    };
-    if (window.Atlas && window.Atlas.state && window.Atlas.state.data) applySub();
-    else setTimeout(applySub, 120);
+  if (tab === 'atlas') {
+    if (sub !== 'live') {
+      ensureAtlasLoaded();
+      setTimeout(ensureAtlasLoaded, 150);
+      setTimeout(ensureAtlasLoaded, 800);
+    }
+    if (sub) {
+      const applySub = () => {
+        const subButton = document.querySelector('.atlas-subtab[data-atlas-tab="' + sub + '"]');
+        if (subButton) subButton.click();
+      };
+      if (window.Atlas && window.Atlas.state && window.Atlas.state.data) applySub();
+      else {
+        setTimeout(applySub, 180);
+        setTimeout(applySub, 900);
+      }
+    }
   }
   return true;
 }
@@ -8075,6 +8095,7 @@ ATLAS_CSS = r"""
 @media (max-width: 1180px) { .grid-controls { grid-template-columns:1fr 1fr; } .grid-field-wide { grid-column:span 2; } }
 .arrow-reading .atlas-human { font-size:11.5px; line-height:1.55; color:#cbd5e1; padding:9px 10px; border:1px solid rgba(148,163,184,.13); border-radius:9px; background:rgba(2,6,23,.3); }
 .arrow-reading .atlas-human b { color:#e2e8f0; }
+.adj-desc { font-size:10px; line-height:1.45; color:var(--muted); margin:2px 0 6px; min-height:28px; }
 .atlas-mini-title { margin:0 0 6px; font-family:var(--mono); font-size:9px; letter-spacing:.1em; text-transform:uppercase; color:#94a3b8; text-align:center; }
 .atlas-human { font-size:11px; color:var(--muted); line-height:1.6; }
 .atlas-human b { color:#e2e8f0; }
@@ -9834,12 +9855,17 @@ const Atlas = (function () {
         '<div id="atlas-internal-stats" class="atlas-human" style="margin-top:10px"></div>' +
       '</div>' +
       '<div class="atlas-card wide" id="atlas-card-adjacency"><h3>Adjacency matrices · graph / residual / MLP / model</h3>' +
-        '<div class="atlas-caption">Four views of the same concept set. <b>Real graph</b> is the ontology adjacency. <b>Residual kNN</b> is extracted from the internal concept vectors. <b>MLP kNN</b> is extracted from the hidden-unit activation profiles of the selected block. <b>Model behavior</b> is the parent probability matrix used by the model’s next-token read-out. Compare the patterns; this is where an internal graph would have to live.</div>' +
+        '<div class="atlas-caption">Compare every candidate graph on the same concept set. <b>Real graph</b> is the ontology. <b>Residual kNN</b> is extracted from internal concept vectors. <b>MLP kNN</b> comes from hidden-unit activation profiles. <b>Model matrices</b> come from the next-token parent probabilities. Use the stream selector to inspect a single layer or the mean across all layers.</div>' +
+        '<div class="atlas-controls"><label>stream <select id="atlas-adj-layer">' + layerOptions + '</select></label><label>k neighbours <select id="atlas-adj-k"><option value="2">2</option><option value="3" selected>3</option><option value="4">4</option><option value="5">5</option><option value="6">6</option><option value="8">8</option></select></label><span id="atlas-adj-status" class="muted"></span></div>' +
         '<div class="atlas-grid two">' +
-          '<div class="atlas-card"><h4 class="atlas-mini-title">real ontology adjacency</h4><canvas id="atlas-adj-real" class="atlas-canvas heat" style="height:300px"></canvas></div>' +
-          '<div class="atlas-card"><h4 class="atlas-mini-title">residual concept kNN</h4><canvas id="atlas-adj-residual" class="atlas-canvas heat" style="height:300px"></canvas></div>' +
-          '<div class="atlas-card"><h4 class="atlas-mini-title">MLP activation kNN</h4><canvas id="atlas-adj-mlp" class="atlas-canvas heat" style="height:300px"></canvas></div>' +
-          '<div class="atlas-card"><h4 class="atlas-mini-title">model parent probabilities</h4><canvas id="atlas-adj-model" class="atlas-canvas heat" style="height:300px"></canvas></div>' +
+          '<div class="atlas-card"><h4 class="atlas-mini-title">real ontology adjacency</h4><div class="adj-desc">Binary is-a graph. 1 = child/parent pair.</div><canvas id="atlas-adj-real" class="atlas-canvas heat" style="height:280px"></canvas></div>' +
+          '<div class="atlas-card"><h4 class="atlas-mini-title" id="atlas-adj-residual-title">residual concept kNN · symmetric</h4><div class="adj-desc">Undirected union of kNN edges from residual concept vectors.</div><canvas id="atlas-adj-residual" class="atlas-canvas heat" style="height:280px"></canvas></div>' +
+          '<div class="atlas-card"><h4 class="atlas-mini-title" id="atlas-adj-directed-title">residual concept kNN · directed</h4><div class="adj-desc">Row i = the k nearest internal concepts to concept i.</div><canvas id="atlas-adj-directed" class="atlas-canvas heat" style="height:280px"></canvas></div>' +
+          '<div class="atlas-card"><h4 class="atlas-mini-title" id="atlas-adj-mlp-title">MLP activation kNN</h4><div class="adj-desc">kNN from the hidden-unit activation profile at this block.</div><canvas id="atlas-adj-mlp" class="atlas-canvas heat" style="height:280px"></canvas></div>' +
+          '<div class="atlas-card"><h4 class="atlas-mini-title">model parent probabilities</h4><div class="adj-desc">p(parent target | “child is a/an”), final read-out.</div><canvas id="atlas-adj-model" class="atlas-canvas heat" style="height:280px"></canvas></div>' +
+          '<div class="atlas-card"><h4 class="atlas-mini-title">model top-1 parent graph</h4><div class="adj-desc">Binary argmax of the model parent probabilities.</div><canvas id="atlas-adj-model-top" class="atlas-canvas heat" style="height:280px"></canvas></div>' +
+          '<div class="atlas-card"><h4 class="atlas-mini-title" id="atlas-adj-diff-title">residual minus real</h4><div class="adj-desc">Rose = internal-only edge; blue = real-only edge; dark = agreement.</div><canvas id="atlas-adj-diff" class="atlas-canvas heat" style="height:280px"></canvas></div>' +
+          '<div class="atlas-card"><h4 class="atlas-mini-title">mean residual kNN · all layers</h4><div class="adj-desc">Average symmetric kNN adjacency across every stream.</div><canvas id="atlas-adj-mean" class="atlas-canvas heat" style="height:280px"></canvas></div>' +
         '</div>' +
         '<div id="atlas-adj-reading" class="atlas-human" style="margin-top:8px"></div>' +
       '</div>' +
@@ -9959,6 +9985,16 @@ const Atlas = (function () {
     if (internalK) internalK.addEventListener('change', () => drawInternalGraph());
     const internalLayout = id('atlas-internal-layout');
     if (internalLayout) internalLayout.addEventListener('change', () => drawInternalGraph());
+    const adjLayer = id('atlas-adj-layer');
+    if (adjLayer) adjLayer.addEventListener('change', () => {
+      drawAdjacencyMatrices();
+      refocus('atlas-adj-layer');
+    });
+    const adjK = id('atlas-adj-k');
+    if (adjK) adjK.addEventListener('change', () => {
+      drawAdjacencyMatrices();
+      refocus('atlas-adj-k');
+    });
     drawReconstruction();
     const reconThreshold = id('atlas-recon-threshold');
     if (reconThreshold) reconThreshold.addEventListener('input', drawReconstruction);
@@ -10429,37 +10465,58 @@ const Atlas = (function () {
     if (!state.data) return;
     const data = state.data;
     const nodes = data.nodes || [];
-    const vectors = (data.concept_vectors || [])[state.layer] || [];
-    if (!nodes.length || !vectors.length) return;
+    if (!nodes.length) return;
+    const layerSelect = id('atlas-adj-layer');
+    const kSelect = id('atlas-adj-k');
+    const layers = data.meta.layers || [];
+    const layerIndex = layerSelect ? Math.max(0, Math.min(Number(layerSelect.value), layers.length - 1)) : state.layer;
+    const k = kSelect ? Number(kSelect.value) : 3;
+    const vectors = (data.concept_vectors || [])[layerIndex] || [];
+    if (!vectors.length) return;
     const n = nodes.length;
     const index = {};
     nodes.forEach((node, i) => { index[node.id] = i; });
-    const real = Array.from({ length: n }, () => Array(n).fill(0));
-    (data.edges || []).forEach(edge => {
-      const a = index[edge.source], b = index[edge.target];
-      if (a == null || b == null) return;
-      real[a][b] = 1; real[b][a] = 1;
-    });
+    const status = id('atlas-adj-status');
+    if (status) status.textContent = 'stream ' + (layers[layerIndex] || layerIndex) + ' · k=' + k;
     const cosine = (a, b) => {
       if (!a || !b) return 0;
       let dot = 0, na = 0, nb = 0;
       for (let i = 0; i < a.length; i++) { dot += a[i] * b[i]; na += a[i] * a[i]; nb += b[i] * b[i]; }
       return dot / Math.sqrt((na || 1) * (nb || 1));
     };
-    function knnMatrix(rows, k) {
+    function directedKnn(rows, neighbours) {
       const matrix = Array.from({ length: n }, () => Array(n).fill(0));
       for (let i = 0; i < n; i++) {
         const ranked = [];
         for (let j = 0; j < n; j++) if (i !== j) ranked.push({ j, value: cosine(rows[i], rows[j]) });
         ranked.sort((a, b) => b.value - a.value);
-        ranked.slice(0, k).forEach(item => { matrix[i][item.j] = item.value; matrix[item.j][i] = Math.max(matrix[item.j][i], item.value); });
+        ranked.slice(0, Math.max(1, neighbours)).forEach(item => { matrix[i][item.j] = item.value; });
       }
       return matrix;
     }
-    const residual = knnMatrix(vectors, 3);
+    function symmetrize(matrix) {
+      return matrix.map((row, i) => row.map((value, j) => Math.max(value, matrix[j][i] || 0)));
+    }
+    function averageMatrices(matrices) {
+      if (!matrices.length) return Array.from({ length: n }, () => Array(n).fill(0));
+      return matrices[0].map((row, i) => row.map((_value, j) =>
+        matrices.reduce((sum, matrix) => sum + (matrix[i][j] || 0), 0) / matrices.length
+      ));
+    }
+    const real = Array.from({ length: n }, () => Array(n).fill(0));
+    (data.edges || []).forEach(edge => {
+      const a = index[edge.source], b = index[edge.target];
+      if (a == null || b == null) return;
+      real[a][b] = 1; real[b][a] = 1;
+    });
+    const residualDirected = directedKnn(vectors, k);
+    const residual = symmetrize(residualDirected);
     const mlpLayers = data.concept_mlp_vectors || [];
-    const mlpIndex = Math.max(0, Math.min(mlpLayers.length - 1, state.layer - 1));
-    const mlp = mlpLayers.length ? knnMatrix(mlpLayers[mlpIndex] || [], 3) : null;
+    const mlpIndex = Math.max(0, Math.min(mlpLayers.length - 1, layerIndex - 1));
+    const mlp = mlpLayers.length ? symmetrize(directedKnn(mlpLayers[mlpIndex] || [], k)) : null;
+    const meanResidual = averageMatrices(
+      (data.concept_vectors || []).map(layer => symmetrize(directedKnn(layer || [], k)))
+    );
     const model = Array.from({ length: n }, () => Array(n).fill(0));
     const rm = data.relation_matrix;
     if (rm && rm.subjects && rm.targets) {
@@ -10473,18 +10530,57 @@ const Atlas = (function () {
         });
       });
     }
+    const modelTop = Array.from({ length: n }, () => Array(n).fill(0));
+    model.forEach((row, i) => {
+      let best = -1, bestValue = -Infinity;
+      row.forEach((value, j) => { if (i !== j && value > bestValue) { best = j; bestValue = value; } });
+      if (best >= 0) modelTop[i][best] = 1;
+    });
+    const diff = real.map((row, i) => row.map((value, j) => {
+      const internal = residual[i][j] > 0 ? 1 : 0;
+      if (value && internal) return 0;
+      if (internal) return 1;
+      if (value) return -1;
+      return 0;
+    }));
     const labels = nodes.map(node => node.id);
-    const common = { height: 300, kind: 'sequential', from: '#0b1220', to: '#38bdf8', rowLabels: labels, colLabels: labels, rowEvery: 2, colEvery: 2, hitLabel: true };
+    const common = { height: 280, kind: 'sequential', from: '#0b1220', to: '#38bdf8', rowLabels: labels, colLabels: labels, rowEvery: 2, colEvery: 2, hitLabel: true };
     drawHeatmap(id('atlas-adj-real'), real, { ...common, to: '#34d399' });
-    drawHeatmap(id('atlas-adj-residual'), residual, { ...common, to: '#38bdf8' });
-    if (mlp) drawHeatmap(id('atlas-adj-mlp'), mlp, { ...common, to: '#a78bfa' });
+    drawHeatmap(id('atlas-adj-residual'), residual, common);
+    drawHeatmap(id('atlas-adj-directed'), residualDirected, common);
+    drawHeatmap(id('atlas-adj-mlp'), mlp || Array.from({ length: n }, () => Array(n).fill(0)), { ...common, to: '#a78bfa' });
     drawHeatmap(id('atlas-adj-model'), model, { ...common, to: '#fbbf24' });
+    drawHeatmap(id('atlas-adj-model-top'), modelTop, { ...common, to: '#fbbf24' });
+    drawHeatmap(id('atlas-adj-diff'), diff, { ...common, kind: 'diverging' });
+    drawHeatmap(id('atlas-adj-mean'), meanResidual, { ...common, to: '#34d399' });
+    const streamName = layers[layerIndex] || ('stream ' + layerIndex);
+    const mlpName = layers[Math.min(mlpIndex + 1, layers.length - 1)] || ('block ' + (mlpIndex + 1));
+    const residualTitle = id('atlas-adj-residual-title');
+    if (residualTitle) residualTitle.textContent = 'residual concept kNN · symmetric · ' + streamName;
+    const directedTitle = id('atlas-adj-directed-title');
+    if (directedTitle) directedTitle.textContent = 'residual concept kNN · directed · ' + streamName;
+    const diffTitle = id('atlas-adj-diff-title');
+    if (diffTitle) diffTitle.textContent = 'residual minus real · ' + streamName;
+    const mlpTitle = id('atlas-adj-mlp-title');
+    if (mlpTitle) mlpTitle.textContent = 'MLP activation kNN · ' + (mlp ? mlpName : 'unavailable');
+    const residualBinary = residual.map(row => row.map(value => value > 0 ? 1 : 0));
+    const realEdges = real.reduce((sum, row) => sum + row.reduce((a, b) => a + b, 0), 0) / 2;
+    const internalEdges = residualBinary.reduce((sum, row) => sum + row.reduce((a, b) => a + b, 0), 0) / 2;
+    let matched = 0;
+    residualBinary.forEach((row, i) => row.forEach((value, j) => { if (j > i && value && real[i][j]) matched += 1; }));
+    const precision = internalEdges ? matched / internalEdges : 0;
+    const recall = realEdges ? matched / realEdges : 0;
     const reading = id('atlas-adj-reading');
     if (reading) {
-      reading.innerHTML = '<b>How to compare:</b> the real graph is the target structure; residual/MLP matrices are extracted only from internal states; the model matrix is behavioural. A strong world model should make residual and model adjacency resemble the real graph, not just look like arbitrary blocks. ' +
-        (mlp ? 'MLP layer used: <b>' + h((data.meta.layers || [])[Math.min(mlpIndex + 1, (data.meta.layers || []).length - 1)] || ('block ' + (mlpIndex + 1))) + '</b>.' : 'No MLP vectors stored for this snapshot.');
+      reading.innerHTML = '<b>Selected stream:</b> ' + h(streamName) + ' · <b>k:</b> ' + k +
+        '<br><b>Residual kNN vs real graph:</b> precision ' + (precision * 100).toFixed(0) + '% · recall ' +
+        (recall * 100).toFixed(0) + '% (' + matched + '/' + realEdges + ' real edges recovered; ' +
+        internalEdges + ' internal edges).<br>' +
+        'Rose in the difference matrix = internal-only edge; blue = real-only edge; dark = both or neither. ' +
+        'The model matrices are behavioural read-outs, not causal proofs.';
     }
   }
+
   function drawRelationMatrix() {
     const canvas = id('atlas-relation-canvas');
     if (!canvas || !state.data || !state.data.relation_matrix) return;
