@@ -185,6 +185,9 @@ python3 generate_ontology_50.py --out /tmp/ontology_world_50.txt
 python3 -m py_compile worldllm.py atlas_analysis.py generate_ontology_50.py
 bash -n start_test_run enable_gpu.sh
 
+# Fast semantic/ontology alignment suite (thousands of cases)
+python3 -m unittest discover -s tests -v
+
 # Train (short CPU smoke run)
 python3 worldllm.py train --run smoke --out /tmp/worldllm-runs \
   --data /tmp/ontology_world_50.txt --device cpu --steps 60 \
@@ -218,15 +221,17 @@ crash when `--data` is omitted.
 A feature is not done when it renders once. It is done when:
 
 1. It compiles: `py_compile` and `bash -n`.
-2. It has a real smoke test on a fresh short run where applicable.
-3. It works in a real browser (Playwright) with **no `pageerror` and no
+2. It passes `python3 -m unittest discover -s tests -v` (semantic/ontology
+   alignment, thousands of cases, fast enough for pre-commit).
+3. It has a real smoke test on a fresh short run where applicable.
+4. It works in a real browser (Playwright) with **no `pageerror` and no
    unexpected console errors**.
-4. It works in the static report if it is part of the static report.
-5. Loading/error states were tested, not only the happy path.
-6. The semantic/generator guarantees still hold. Re-validate all generated
+5. It works in the static report if it is part of the static report.
+6. Loading/error states were tested, not only the happy path.
+7. The semantic/generator guarantees still hold. Re-validate all generated
    sentences after generator changes.
-7. `README.md`, `LATENT_ATLAS_PLAN.md` and `TASKS.md` are updated.
-8. Remaining limitations are stated honestly in the final answer.
+8. `README.md`, `LATENT_ATLAS_PLAN.md` and `TASKS.md` are updated.
+9. Remaining limitations are stated honestly in the final answer.
 
 Minimum verification for changes touching UI:
 

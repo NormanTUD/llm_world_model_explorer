@@ -437,6 +437,17 @@ drove each change, not just the feature.
 - Fixed edge normalization that previously hid all real ontology edges from the
   extraction statistics.
 
+## Stage 19 — fast automated ontology/checker suite
+
+- Added `tests/test_semantic_alignment.py`, generating a fresh corpus and
+  checking thousands of true/false cases against the same checker used by the app.
+- Coverage includes is-a closure, disjointness matrix, capabilities, possession,
+  properties, pronoun chains, unknown-premise conditionals and 1,500 random
+  graph-true targets.
+- Added `.githooks/pre-commit` and a GitHub Actions workflow.
+- Playground now treats prompts ending in `.`/`!`/`?` as check-only and reports
+  `conditional` when a premise is unknown but the conclusion is entailed.
+
 ## Open questions / risks
 
 - Tiny model may not encode much; be honest and show random-model baseline.

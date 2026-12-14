@@ -2935,6 +2935,23 @@ def evaluate_text(
     return overall, summary, results
 
 
+def semantic_verdict(
+    overall: bool,
+    clauses: Sequence[Tuple[str, Optional[bool], str]],
+    ended_properly: bool = True,
+) -> str:
+    if overall:
+        return "correct"
+    if not ended_properly or not clauses:
+        return "wrong"
+    statuses = [ok for _clause, ok, _rule in clauses]
+    if any(ok is False for ok in statuses):
+        return "wrong"
+    if any(ok is None for ok in statuses):
+        return "conditional" if any(ok is True for ok in statuses) else "unknown"
+    return "wrong"
+
+
 def evaluate_live_example(
     prompt: str,
     continuation: str,
@@ -6259,28 +6276,16 @@ def _grid_topology_data(
                 if len(chosen) >= 2:
                     break
         chosen = chosen[:3]
-        if len(chosen) == 2:
-            axes = [
-                _np.linspace(center[dim] - half[dim], center[dim] + half[dim], resolution)
-                for dim in chosen
-            ]
-            mesh = _np.meshgrid(*axes, indexing="ij")
-            points = _np.tile(mean, (resolution ** 2, 1))
-            for axis_index, dim in enumerate(chosen):
-                points[:, dim] = mesh[axis_index].ravel()
-        else:
-            axes = [
-                _np.linspace(center[dim] - half[dim], center[dim] + half[dim], resolution)
-                for dim in chosen
-            ]
-            mesh = _np.meshgrid(*axes, indexing="ij")
-            points = _np.tile(mean, (resolution ** 3, 1))
-            for axis_index, dim in enumerate(chosen):
-                points[:, dim] = mesh[axis_index].ravel()
+        axes = [
+            _np.linspace(center[dim] - half[dim], center[dim] + half[dim], resolution)
+            for dim in chosen
+        ]
+        mesh = _np.meshgrid(*axes, indexing="ij")
+        points = _np.tile(mean, (resolution ** len(chosen), 1))
+        for axis_index, dim in enumerate(chosen):
+            points[:, dim] = mesh[axis_index].ravel()
         axis_labels = [f"dim {dim}" for dim in chosen]
     else:
-        # "All dimensions": a coordinate sweep through every embedding dimension.
-        # A full Cartesian grid over all dims would be astronomically large.
         rows = [mean.copy()]
         for dim in range(width):
             for value in _np.linspace(center[dim] - half[dim], center[dim] + half[dim], resolution):
@@ -6289,24 +6294,40 @@ def _grid_topology_data(
                 rows.append(point)
         points = _np.asarray(rows, dtype=_np.float64)
         axis_labels = ["PC1", "PC2", "PC3"]
+
     current = points
-    results = []
     previous_layer = 0
+    states: List[Tuple[int, np.ndarray]] = []
     layer_names = _atlas_layer_labels(config)
     for layer in sorted({max(0, min(int(item), config.n_layer)) for item in layers}):
         while previous_layer < layer:
             current = _push_points_through_block(params, config, current, previous_layer)
             previous_layer += 1
-        pca_coords, explained, _ = _pca_fit(current, 3)
-        if pca_coords.shape[1] < 3:
-            pca_coords = _np.pad(pca_coords, ((0, 0), (0, 3 - pca_coords.shape[1])))
-        if mode == "selected":
-            display = current[:, chosen]
-            display_kind = "selected_2d" if len(chosen) == 2 else "selected_3d"
-        else:
-            display = pca_coords
-            display_kind = "pca3d"
-        persistence = atlas_analysis.rips_persistence(current, max_points=64, steps=50)
+        states.append((layer, current.copy()))
+
+    if mode == "selected":
+        input_display = points[:, chosen]
+        displays = [state[:, chosen] for _layer, state in states]
+        display_kind = "selected_2d" if len(chosen) == 2 else "selected_3d"
+        explained_all = []
+    else:
+        combined = _np.vstack([points] + [state for _layer, state in states])
+        coords, explained, _ = _pca_fit(combined, 3)
+        if coords.shape[1] < 3:
+            coords = _np.pad(coords, ((0, 0), (0, 3 - coords.shape[1])))
+        input_display = coords[: len(points)]
+        displays = []
+        offset = len(points)
+        for _layer, state in states:
+            displays.append(coords[offset : offset + len(state)])
+            offset += len(state)
+        display_kind = "pca3d"
+        explained_all = [_atlas_clean(value, 4) for value in explained]
+
+    results = []
+    for index, (layer, state) in enumerate(states):
+        display = displays[index]
+        persistence = atlas_analysis.rips_persistence(state, max_points=64, steps=50)
         if persistence is None:
             persistence = {
                 "thresholds": [], "betti0": [], "betti1": [],
@@ -6315,26 +6336,27 @@ def _grid_topology_data(
                 "h1_finite_intervals": [], "h0_infinite": 0, "h1_infinite": 0,
                 "n": 0, "subsampled": False,
             }
+        displacement = float(_np.linalg.norm(display - input_display, axis=1).mean()) if len(display) == len(input_display) else 0.0
         results.append({
             "layer": layer,
             "layer_name": layer_names[layer] if layer < len(layer_names) else f"stream {layer}",
-            "points": _atlas_nested(pca_coords, 4),
             "display": _atlas_nested(display, 4),
             "display_kind": display_kind,
             "axis_labels": axis_labels,
-            "explained": [_atlas_clean(value, 4) for value in explained],
+            "mean_display_displacement": _atlas_clean(displacement, 4),
             "persistence": persistence,
             "betti": persistence,
             "h1_intervals": persistence.get("h1_intervals", []),
             "h1_landscape_x": persistence.get("h1_landscape_x", []),
             "h1_landscape": persistence.get("h1_landscape", []),
         })
+
     tda_points = results[0]["persistence"].get("n", 0) if results else 0
     note = (
-        "All embedding dimensions are swept one axis at a time (others at the concept mean) "
-        "and the result is shown in PCA. "
+        "All embedding dimensions are swept one axis at a time (others at the concept mean), "
+        "and input + every selected layer are projected with one shared PCA so the movement is comparable. "
         if mode == "all" else
-        "The grid spans the selected 2–3 dimensions; the plot shows those same output dimensions. "
+        "The grid spans the selected 2–3 dimensions; the plot shows those same output dimensions and connects each input point to its pushed position. "
     )
     note += (
         f"Exact Rips persistence for H0/H1 is computed on a deterministic farthest-point sample "
@@ -6345,6 +6367,11 @@ def _grid_topology_data(
         "dims": chosen,
         "resolution": resolution,
         "span": span,
+        "input_display": _atlas_nested(input_display, 4),
+        "input_axis_labels": axis_labels,
+        "display_kind": display_kind,
+        "grid_points": int(len(points)),
+        "explained": explained_all,
         "layers": results,
         "note": note,
         "source": "grid",
@@ -7200,6 +7227,7 @@ body {
 .badge.ok { background: rgba(5,46,22,.8); color: var(--good); border: 1px solid #166534; }
 .badge.bad { background: rgba(69,10,10,.8); color: var(--bad); border: 1px solid #991b1b; }
 .badge.unknown { background: rgba(120,53,15,.65); color: #fbbf24; border: 1px solid #92400e; }
+.badge.warn { background: rgba(120,53,15,.55); color: #fbbf24; border: 1px solid #92400e; }
 .muted { color: var(--dim); font-style: italic; }
 .chart { width: 100%; height: auto; display: block; }
 .chart-interactive { position: relative; border-radius: 12px; overflow: hidden; }
@@ -7505,9 +7533,13 @@ async function runPlayground() {
       outEl.innerHTML = '<div class="muted">' + escapeHtml(data.error) + '</div>';
     } else {
       lastPlaygroundResult = data;
-      const overall = data.correct
+      const overall = data.verdict === 'correct'
         ? '<span class="badge ok">correct</span>'
-        : '<span class="badge bad">wrong</span>';
+        : data.verdict === 'conditional'
+          ? '<span class="badge warn">conditional</span>'
+          : data.verdict === 'unknown'
+            ? '<span class="badge unknown">unknown</span>'
+            : '<span class="badge bad">wrong</span>';
       const rows = (data.clauses || []).map(item => {
         const ok = item.status === 'true'
           ? '<span class="badge ok">true</span>'
@@ -7520,15 +7552,16 @@ async function runPlayground() {
       outEl.innerHTML =
         '<div class="custom-line"><code>' + escapeHtml(data.prompt) + '</code>' +
         ' <b>' + escapeHtml(data.continuation) + '</b></div>' +
-        '<div>' + overall + ' <span class="muted">' + data.words +
-        ' generated words</span></div>' +
+        '<div>' + overall + ' <span class="muted">' + (data.check_only ? 'complete sentence check · no extra words generated' : data.words + ' generated words') + '</span></div>' +
         '<table class="data"><thead><tr><th>check</th><th>clause</th><th>rule</th>' +
         '</tr></thead><tbody>' +
         (rows || '<tr><td colspan="3" class="muted">no checkable clause</td></tr>') +
         '</tbody></table>' +
-        '<div class="branch-title">top 5 next-word paths</div>' +
-        '<div class="branch-caption">Each card is a word the model could choose next. The bar is its conditional probability; indentation shows a second word after that branch. This is the local branching tree, not a sampled sentence.</div>' +
-        '<div class="branch-tree">' + renderBranches(data.branches || [], 0) + '</div>';
+        (data.check_only
+          ? '<div class="branch-title">complete sentence check</div><div class="branch-caption">The prompt already ends with a sentence marker, so the checker evaluates it directly and no extra word is generated.</div>'
+          : '<div class="branch-title">top 5 next-word paths</div>' +
+            '<div class="branch-caption">Each card is a word the model could choose next. The bar is its conditional probability; indentation shows a second word after that branch. This is the local branching tree, not a sampled sentence.</div>' +
+            '<div class="branch-tree">' + renderBranches(data.branches || [], 0) + '</div>');
       const traceEl = document.getElementById('custom-trace');
       if (traceEl && window.Atlas && data.trace) {
         traceEl.innerHTML = '';
@@ -9458,7 +9491,7 @@ const Atlas = (function () {
         '<div class="atlas-equation">' + math('N_k(v)=\\mathrm{kNN}_k(h_l(v)),\\qquad \\mathrm{precision@}k=\\frac{1}{|V|}\\sum_{v}\\frac{|\\{u\\in N_k(v): d_G(u,v)\\le 2\\}|}{k}', true) + '</div>' +
       '</div>' +
       '<div class="atlas-card wide"><h3>Internal graph extraction · concept vectors only</h3>' +
-        '<div class="atlas-caption">This is an explicit graph extraction, not a visual metaphor. Left: the real ontology, laid out by its own edges. Right: a k-nearest-neighbour graph built <b>only from the internal concept vectors</b> at the selected stream, laid out by its own edges. Green internal edges connect concepts that are close in the ontology (distance ≤ 2); rose edges are graph-far. If the model has formed the ontology, the right graph should look like a noisy version of the left one.</div>' +
+        '<div class="atlas-caption">This is an explicit graph extraction, not a visual metaphor. Left: the real ontology, laid out by its own edges. Right: a k-nearest-neighbour graph built <b>only from the internal concept vectors</b> at the selected stream, laid out by its own edges. A concept vector is the <b>residual stream at the concept token position</b>, averaged over a few templates — not a token embedding. Green internal edges connect concepts that are close in the ontology (distance ≤ 2); rose edges are graph-far. If the model has formed the ontology, the right graph should look like a noisy version of the left one.</div>' +
         '<div class="atlas-controls"><label>neighbours k <select id="atlas-internal-k"><option value="3" selected>3</option><option value="4">4</option><option value="5">5</option><option value="6">6</option><option value="8">8</option></select></label><label>layout <select id="atlas-internal-layout"><option value="force" selected>force-directed</option><option value="pca">PCA positions</option></select></label></div>' +
         '<div class="atlas-grid two">' +
           '<div><h4 class="atlas-mini-title">real ontology graph</h4><canvas id="atlas-onto-force" class="atlas-canvas" style="height:430px"></canvas></div>' +
@@ -12286,6 +12319,10 @@ GRID_HTML = r"""
       <label class="grid-label" for="grid-milestone">compare milestone</label>
       <select id="grid-milestone"><option value="">live snapshot only</option></select>
     </div>
+    <div class="grid-field">
+      <div class="grid-label">movement</div>
+      <label class="grid-check"><input id="grid-show-movement" type="checkbox" checked> input grid + arrows</label>
+    </div>
     <div class="grid-field grid-run-field">
       <button id="grid-run" class="primary">Run grid topology</button>
       <span id="grid-status" class="muted">ready</span>
@@ -12388,7 +12425,7 @@ MILESTONES_HTML = r"""
 """
 
 GRID_JS = r"""
-const gridState = { info: null, milestones: [] };
+const gridState = { info: null, milestones: [], lastResults: [] };
 function gridEsc(value) {
   return String(value == null ? '' : value).replace(/[&<>"']/g, ch => ({
     '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
@@ -12458,6 +12495,10 @@ async function initGridControls() {
   });
   const run = document.getElementById('grid-run');
   if (run) run.addEventListener('click', runGridTopology);
+  const movement = document.getElementById('grid-show-movement');
+  if (movement) movement.addEventListener('change', () => {
+    if (gridState.lastResults.length) renderGridResults(gridState.lastResults);
+  });
 }
 function gridSubset(items, index) {
   return items.map((item, itemIndex) => ({ item, itemIndex })).filter(entry => entry.item.layers && entry.item.layers[index]);
@@ -12503,6 +12544,9 @@ function drawGridBarcode(canvas, intervals, title) {
 function renderGridResults(items) {
   const host = document.getElementById('grid-results');
   if (!host) return;
+  gridState.lastResults = items;
+  const movementToggle = document.getElementById('grid-show-movement');
+  const showMovement = !movementToggle || movementToggle.checked;
   if (!items.length) { host.innerHTML = '<div class="grid-empty">No result.</div>'; return; }
   const maxLayers = Math.max.apply(null, items.map(item => (item.layers || []).length).concat([0]));
   let html = '<div class="grid-compare-note">Cloud colour is the third display coordinate. Betti/landscape x-axis is the Rips threshold; barcodes are exact H0/H1 persistence intervals from a boundary-matrix reduction on a deterministic farthest-point sample (up to 64 points).</div>';
@@ -12518,14 +12562,15 @@ function renderGridResults(items) {
         '<span>' + gridEsc(layer.layer_name || ('layer ' + layer.layer)) + '</span></div>' +
         '<div class="grid-card-kpis"><span>max β1 <b>' + (curve.max_betti1 || 0) + '</b></span>' +
         '<span>max β0 <b>' + (curve.max_betti0 || 0) + '</b></span>' +
-        '<span>H1 intervals <b>' + ((layer.h1_intervals || []).length) + '</b></span></div></div>' +
+        '<span>H1 intervals <b>' + ((layer.h1_intervals || []).length) + '</b></span>' +
+        '<span>mean move <b>' + (layer.mean_display_displacement == null ? '–' : Number(layer.mean_display_displacement).toFixed(3)) + '</b></span></div></div>' +
         '<canvas id="grid-cloud-' + layerIndex + '-' + itemIndex + '" class="atlas-canvas" style="height:250px"></canvas>' +
         '<div class="grid-chart-grid">' +
           '<canvas id="grid-betti-' + layerIndex + '-' + itemIndex + '" class="atlas-canvas" style="height:180px"></canvas>' +
           '<canvas id="grid-barcode-' + layerIndex + '-' + itemIndex + '" class="atlas-canvas" style="height:180px"></canvas>' +
           '<canvas id="grid-landscape-' + layerIndex + '-' + itemIndex + '" class="atlas-canvas" style="height:180px"></canvas>' +
         '</div>' +
-        '<div class="grid-caption">grid ' + (item.resolution || '?') + '³ · dims ' + (item.dims || []).join(', ') + ' · span ' + item.span + '× · ' + gridEsc(item.note || '') + '</div>' +
+        '<div class="grid-caption">' + (item.mode === 'all' ? 'all-dims coordinate sweep · ' + (item.grid_points || '?') + ' points' : 'grid ' + (item.resolution || '?') + '³ · dims ' + (item.dims || []).join(', ')) + ' · span ' + item.span + '× · ' + (showMovement ? 'grey points = input grid, arrows = movement into this stream. ' : '') + gridEsc(item.note || '') + '</div>' +
       '</div>';
     });
     html += '</div>';
@@ -12541,17 +12586,37 @@ function renderGridResults(items) {
         const zs = points.map(point => point[2] || 0);
         const lo = Math.min.apply(null, zs.concat([0]));
         const hi = Math.max.apply(null, zs.concat([0]));
+        const inputPoints = showMovement ? (item.input_display || []) : [];
         const scenePoints = points.map(point => ({
-          x: point[0], y: point[1], z: point[2],
-          color: gridColor(point[2] || 0, lo, hi), r: 2.6,
-          html: '<b>grid point</b><br>' + gridEsc(labels[0] || 'x') + ' ' + Number(point[0] || 0).toFixed(2) +
+          x: point[0], y: point[1], z: point[2] || 0,
+          color: gridColor(point[2] || 0, lo, hi), r: 2.8,
+          html: '<b>pushed grid point</b><br>' + gridEsc(labels[0] || 'x') + ' ' + Number(point[0] || 0).toFixed(2) +
             ' · ' + gridEsc(labels[1] || 'y') + ' ' + Number(point[1] || 0).toFixed(2) +
             ' · ' + gridEsc(labels[2] || 'z') + ' ' + Number(point[2] || 0).toFixed(2)
         }));
+        const movementLines = [];
+        if (inputPoints.length === points.length) {
+          inputPoints.forEach((point, pointIndex) => {
+            const pushed = points[pointIndex];
+            scenePoints.push({
+              x: point[0], y: point[1], z: point[2] || 0,
+              color: 'rgba(148,163,184,.42)', r: 1.5,
+              html: '<b>input grid point</b><br>' + gridEsc(labels[0] || 'x') + ' ' + Number(point[0] || 0).toFixed(2) +
+                ' · ' + gridEsc(labels[1] || 'y') + ' ' + Number(point[1] || 0).toFixed(2)
+            });
+            movementLines.push({
+              points: [
+                { x: point[0], y: point[1], z: point[2] || 0 },
+                { x: pushed[0], y: pushed[1], z: pushed[2] || 0 }
+              ],
+              color: 'rgba(56,189,248,.18)', width: 0.9, alpha: 0.38
+            });
+          });
+        }
         if (kind === 'selected_2d' && window.Atlas.draw2D) {
-          window.Atlas.draw2D(cloud, { points: scenePoints }, { height: 250, labels: false });
+          window.Atlas.draw2D(cloud, { points: scenePoints, lines: movementLines }, { height: 250, labels: false });
         } else if (window.Atlas.draw3D) {
-          window.Atlas.draw3D(cloud, { points: scenePoints }, { height: 250, labels: false });
+          window.Atlas.draw3D(cloud, { points: scenePoints, lines: movementLines }, { height: 250, labels: false });
         }
       }
       const curve = layer.betti || {};
@@ -13992,9 +14057,13 @@ class LiveWebDashboard:
             return {"error": "model is not ready yet"}
         max_words = max(1, min(64, int(max_words)))
         temperature = max(0.0, min(2.0, float(temperature)))
+        check_only = bool(re.search(r"[.!?]$", prompt))
         rng = np.random.default_rng()
         trace = None
-        if with_trace:
+        if check_only:
+            continuation = ""
+            words = 0
+        elif with_trace:
             trace = _trace_prediction(
                 params, config, tokenizer, prompt, max_words, temperature, top_k, rng
             )
@@ -14011,6 +14080,7 @@ class LiveWebDashboard:
                 top_k,
                 rng,
             )
+        full_text = (prompt + " " + continuation).strip()
         if context is not None:
             overall, summary, clauses = evaluate_text(prompt, continuation, context)
         else:
@@ -14019,16 +14089,23 @@ class LiveWebDashboard:
             "prompt": prompt,
             "continuation": continuation,
             "words": words,
+            "check_only": check_only,
             "correct": bool(overall),
+            "verdict": semantic_verdict(bool(overall), clauses, full_text.endswith(".")),
             "summary": summary,
             "clauses": [
-                {"clause": clause, "correct": bool(ok), "rule": rule}
+                {
+                    "clause": clause,
+                    "correct": ok,
+                    "status": "true" if ok is True else "false" if ok is False else "unknown",
+                    "rule": rule,
+                }
                 for clause, ok, rule in clauses
             ],
         }
         if trace is not None:
             result["trace"] = trace
-        result["branches"] = _branch_preview(params, config, tokenizer, prompt, width=5, depth=2)
+        result["branches"] = [] if check_only else _branch_preview(params, config, tokenizer, prompt, width=5, depth=2)
         return result
 
     def start(self, port: int = 8765, host: str = "0.0.0.0") -> str:

@@ -8,6 +8,9 @@
 #   ./start_test_run --layers=4 --heads=4 --dims=128
 #   ./start_test_run --data world.txt
 #   ./start_test_run --data ontology_world_50.txt --epochs=1000 --recreate_ontology_file=5mb
+#   ./start_test_run --resume --run 001          # continue the SAME run
+#   ./start_test_run --init-run 001 --epochs 30  # NEW run warm-started from run 001
+#   ./start_test_run --init-from runs/run_001/model_last.pkl --epochs 30
 #
 # --recreate_ontology_file=5mb regenerates the ontology data file to roughly
 # 5 MB before training (skipped when it is already about that size).

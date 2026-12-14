@@ -32,7 +32,22 @@ If you omit `--run`, the trainer automatically picks the next free run number: `
 
 ## One-command start script
 
-`./start_test_run` clears the terminal and starts a tuned 3-layer / 4-head / 128-dim run on `ontology_world_50.txt`, with a ~500 KB curriculum corpus, content-weighted loss, simple-to-complex curriculum, one-cycle LR (rise for 30% of the run, then cosine decay) and automatic GPU detection. It passes `--run auto` by default, so every invocation creates the next free run; pass `--run <id>` to choose a run explicitly, or `--resume` to continue one.
+`./start_test_run` clears the terminal and starts a tuned 3-layer / 4-head / 128-dim run on `ontology_world_50.txt`, with a ~500 KB curriculum corpus, content-weighted loss, simple-to-complex curriculum, one-cycle LR (rise for 30% of the run, then cosine decay) and automatic GPU detection. It passes `--run auto` by default, so every invocation creates the next free run.
+
+Load an existing model through the start script:
+
+```bash
+# Continue the SAME run, including optimizer state and step counter
+./start_test_run --resume --run 001
+
+# Start a NEW run from an existing model, with a fresh optimizer/step counter
+./start_test_run --init-run 001 --epochs 30
+
+# Same, but from a checkpoint path and using the best checkpoint
+./start_test_run --init-from runs/run_001/model_last.pkl --init-checkpoint best --epochs 30
+```
+
+Use `--resume` to keep training the same run. Use `--init-run` / `--init-from` when you want a new run that begins with the old weights. The start script forwards all of these flags to `worldllm.py train`.
 
 ```bash
 ./start_test_run
@@ -65,6 +80,27 @@ Every parameter can be overridden, in both forms:
 ```bash
 NO_CLEAR=1 ./start_test_run --steps 20
 ```
+
+## Automated semantic tests
+
+A fast ontology/checker alignment suite generates a fresh true corpus and then
+checks thousands of positive and negative cases (is-a closure, not-a matrix,
+capabilities, possession, properties, pronoun chains, random graph-true
+sequences and the unknown-premise conditional rule).
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+The suite runs in well under two seconds locally and is wired into
+`.githooks/pre-commit`. Enable it once with:
+
+```bash
+git config core.hooksPath .githooks
+```
+
+The same suite runs in GitHub Actions on every push and pull request
+(`.github/workflows/tests.yml`).
 
 ## Live browser dashboard
 

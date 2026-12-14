@@ -158,3 +158,17 @@ with the opencode todo list.
       visible blocks are internal-similarity regions, not token/attention blocks.
 - [x] Fixed real-edge normalization in internal graph extraction (edges are
       child→parent, so filtering by index order erased all real edges).
+
+## 13. Fast semantic/ontology alignment test suite
+
+- [x] `tests/test_semantic_alignment.py` generates a fresh true corpus and checks
+      thousands of positive/negative cases in under two seconds.
+- [x] Covers generated corpus, is-a closure, not-a matrix, capabilities,
+      possession, properties, pronoun chains, unknown-premise conditional logic
+      and 1,500 random graph-true targets.
+- [x] `./.githooks/pre-commit` runs compile + suite; configured via
+      `git config core.hooksPath .githooks`.
+- [x] GitHub Actions workflow runs the same suite on every push/PR.
+- [x] Playground complete-sentence prompts are now check-only: no extra word is
+      generated, and unknown premise + valid conclusion shows as `conditional`,
+      not `wrong`.
