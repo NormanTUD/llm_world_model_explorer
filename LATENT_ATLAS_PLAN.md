@@ -561,6 +561,19 @@ drove each change, not just the feature.
   top1/top5 sit directly under the score.
 - Category bars remain below the tables.
 
+## Stage 35 — restart argument fix
+
+- Fixed `_auto_reload_argv` treating boolean `--resume` as if it consumed the
+  next argument, which swallowed `--run` and left the run id as a stray
+  positional argument (`unrecognized arguments: 002`).
+- Added a regression test for `--resume --run 002`.
+
+## Stage 36 — wrongness severity ordering
+
+- Wrong semantic rows are sorted by wrong top-5 count, then wrong probability
+  mass, then prompt alphabetically.
+- Wrong rows display their wrong-candidate count and probability mass.
+
 ## Open questions / risks
 
 - Tiny model may not encode much; be honest and show random-model baseline.

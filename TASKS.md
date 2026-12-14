@@ -331,3 +331,19 @@ with the opencode todo list.
 - [x] Summary shows top1/top5 correct counts plus explicit correct/wrong/total
       badges.
 - [x] Category bars remain below the wrong-first table.
+
+## 31. Fix auto-reload CLI argument rebuild
+
+- [x] `--resume` is treated as a boolean flag when rebuilding restart argv,
+      not as a value-taking flag that swallows the following `--run`.
+- [x] Prevents the re-exec command from containing a stray `002` and failing
+      with `unrecognized arguments: 002`.
+- [x] Added regression test covering `--resume --run 002`.
+
+## 32. Semantic wrongness ordering
+
+- [x] Wrong semantic checks are sorted by number of wrong top-5 candidates
+      (most wrong first), then by total probability mass on wrong candidates,
+      then alphabetically by prompt.
+- [x] Each wrong row shows `wrong top5: N/5 · P%`.
+- [x] Added regression coverage for the ordering.

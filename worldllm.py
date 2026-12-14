@@ -6198,6 +6198,13 @@ def _probe_explanation(label: str, kind: str, result: Dict[str, Any]) -> str:
     return text
 
 
+def _semantic_wrongness_key(item: Dict[str, Any]) -> Tuple[int, float, str]:
+    alternatives = item.get("alternatives") or []
+    wrong = [alt for alt in alternatives if not alt.get("correct")]
+    wrong_mass = sum(float(alt.get("p", 0) or 0) for alt in wrong)
+    return (-len(wrong), -wrong_mass, str(item.get("prompt", "")).lower())
+
+
 def _training_health(
     train_hist: Sequence[Tuple[int, float]],
     val_hist: Sequence[Tuple[int, float]],
@@ -7068,6 +7075,7 @@ def _web_sections(state: Dict[str, Any]) -> Dict[str, str]:
             bucket[0] += 1
             bucket[1] += 1 if ok else 0
             bucket[2] += 1 if any_ok else 0
+            wrong_alts = [alt for alt in alternatives if not alt.get("correct")]
             prepared.append({
                 "i": i,
                 "prompt": prompt,
@@ -7077,6 +7085,8 @@ def _web_sections(state: Dict[str, Any]) -> Dict[str, str]:
                 "category": category,
                 "alternatives": alternatives,
                 "any_ok": any_ok,
+                "wrong_count": len(wrong_alts),
+                "wrong_probability": sum(float(alt.get("p", 0) or 0) for alt in wrong_alts),
             })
         def alt_badge(alt):
             completion = alt.get("completion")
@@ -7100,7 +7110,9 @@ def _web_sections(state: Dict[str, Any]) -> Dict[str, str]:
                     f'<td><code>{html_escape(item["prediction"] or "-")}</code></td>'
                     f'<td>{alt_badges}</td>'
                     f'<td class="rule">{html_escape(item["rule"])}</td>'
-                    f'<td>{_web_badge(item["ok"])}</td></tr>'
+                    f'<td>{_web_badge(item["ok"])}'
+                    + (f'<br><small class="wrong-count">wrong top5: {item["wrong_count"]}/{len(item["alternatives"])} · {item["wrong_probability"] * 100:.0f}%</small>' if not item["ok"] else "")
+                    + '</td></tr>'
                 )
             return (
                 '<table class="data"><thead><tr><th>#</th><th>category</th><th>prompt</th>'
@@ -7108,7 +7120,10 @@ def _web_sections(state: Dict[str, Any]) -> Dict[str, str]:
                 + "".join(rows)
                 + "</tbody></table>"
             )
-        wrong_items = [item for item in prepared if not item["ok"]]
+        wrong_items = sorted(
+            (item for item in prepared if not item["ok"]),
+            key=_semantic_wrongness_key,
+        )
         correct_items = [item for item in prepared if item["ok"]]
         cat_cards = []
         for category in sorted(category_stats):
@@ -14529,6 +14544,7 @@ QUALITY_CSS = r"""
 .qc-bar i { display:block; height:100%; border-radius:999px; transition:width .45s ease; }
 .semantic-wrong td { background:rgba(251,113,133,.045) !important; }
 .semantic-counts { display:flex; flex-wrap:wrap; gap:7px; margin:-4px 0 14px; }
+.wrong-count { display:inline-block; margin-top:3px; font-family:var(--mono); font-size:8px; color:#fda4af; white-space:nowrap; }
 .semantic-section-title { margin:16px 0 8px !important; color:#fda4af !important; font-size:11px !important; letter-spacing:.08em; text-transform:uppercase; }
 .semantic-all-good { padding:11px 13px; border:1px solid rgba(74,222,128,.28); border-radius:10px; background:rgba(34,197,94,.07); color:#86efac; font-size:12px; }
 .semantic-correct-details { margin:12px 0 4px; border:1px solid rgba(148,163,184,.14); border-radius:10px; padding:9px 11px; background:rgba(2,6,23,.28); }

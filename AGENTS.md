@@ -91,7 +91,8 @@ The user wants a scientific instrument that is also pleasant to use.
 - Prefer labels like “readable / near baseline / not readable” next to numbers.
 - Semantic-check tables list wrong sentences first and keep correct checks in a
   separate collapsible section; the overview should expose correct/total and
-  top1/top5 counts at a glance.
+  top1/top5 counts at a glance. Sort wrong rows by severity: more wrong top-5
+  candidates first, then higher wrong-probability mass, then alphabetical prompt.
 - Keep static report and live dashboard behaviour clearly separated. Live-only
   tools (random tests, grid topology, milestones, playground) must not silently
   appear broken in the static report.

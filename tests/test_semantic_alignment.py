@@ -175,6 +175,25 @@ class SemanticOntologyAlignment(unittest.TestCase):
         self.assertEqual(restart[run_index + 1], "002")
         self.assertNotIn("002", restart[:run_index])
 
+    def test_zz_wrongness_sort_order(self) -> None:
+        def item(prompt, correct_flags, probabilities):
+            return {
+                "prompt": prompt,
+                "ok": False,
+                "alternatives": [
+                    {"token": str(i), "p": p, "correct": ok}
+                    for i, (p, ok) in enumerate(zip(probabilities, correct_flags))
+                ],
+            }
+        rows = [
+            item("zeta", [True, True, False, False, False], [0.1, 0.1, 0.2, 0.2, 0.1]),
+            item("alpha", [False, False, False, False, True], [0.1, 0.1, 0.1, 0.1, 0.1]),
+            item("beta", [False, False, False, False, False], [0.1, 0.1, 0.1, 0.1, 0.1]),
+            item("gamma", [False, False, False, False, False], [0.2, 0.2, 0.1, 0.1, 0.1]),
+        ]
+        ordered = sorted(rows, key=w._semantic_wrongness_key)
+        self.assertEqual([row["prompt"] for row in ordered], ["gamma", "beta", "alpha", "zeta"])
+
     def test_zz_case_count(self) -> None:
         self.assertGreater(type(self).checked, 4000)
 
