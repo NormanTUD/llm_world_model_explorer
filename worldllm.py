@@ -37,6 +37,7 @@ import time
 import traceback
 import urllib.request
 import threading
+import uuid
 from html import escape as html_escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
@@ -7840,7 +7841,15 @@ async function tick() {
   try {
     const res = await fetch('/state', { cache: 'no-store' });
     const data = await res.json();
-    if (data.version && window.__WORLLM_VERSION__ && data.version !== window.__WORLLM_VERSION__) {
+    const pageVersion = window.__WORLLM_VERSION__ || '';
+    const pageGuid = window.__WORLLM_SERVER_GUID__ || '';
+    const versionChanged = !!(data.version && pageVersion && data.version !== pageVersion);
+    const guidChanged = !!(data.server_guid && pageGuid && data.server_guid !== pageGuid);
+    if (versionChanged || guidChanged) {
+      if (data.ready === false || data.server_verified === false) {
+        setTimeout(tick, 500);
+        return;
+      }
       location.reload();
       return;
     }
@@ -13023,22 +13032,26 @@ async function runGitPull() {
       gitPullShow('Already up to date', data.message || 'Nothing new to pull.', data.output || '', false, true);
       return;
     }
-    gitPullShow('Code updated', 'Waiting for the server to load the new build …', data.output || '', true, true);
+    gitPullShow('Code updated', 'Waiting for the new server instance to be ready …', data.output || '', true, true);
     const targetVersion = data.version_after || '';
+    const oldGuid = window.__WORLLM_SERVER_GUID__ || '';
     const started = Date.now();
     const waitForServer = async () => {
       try {
-        const stateRes = await fetch('/state', { cache: 'no-store' });
-        const state = await stateRes.json();
-        if (state.version && (!targetVersion || state.version === targetVersion)) {
-          gitPullShow('Reloading', 'Loading the new build at the same view …', data.output || '', true, true);
-          setTimeout(() => location.reload(), 300);
+        const healthRes = await fetch('/health', { cache: 'no-store' });
+        const health = await healthRes.json();
+        const newGuid = health.server_guid || '';
+        const newVersion = health.version || '';
+        const versionOk = !targetVersion || newVersion === targetVersion;
+        const guidOk = !oldGuid || (newGuid && newGuid !== oldGuid);
+        if (health.ok && health.ready && health.server_verified !== false && versionOk && guidOk) {
+          gitPullShow('Reloading', 'New instance is ready · loading the same view …', data.output || '', true, true);
+          setTimeout(() => location.reload(), 700);
           return;
         }
       } catch (err) {}
-      if (Date.now() - started > 20000) {
-        gitPullShow('Reloading', 'Server did not report the new build in time; reloading anyway.', data.output || '', true, true);
-        setTimeout(() => location.reload(), 400);
+      if (Date.now() - started > 60000) {
+        gitPullShow('New server not ready', 'Timed out waiting for the new server instance. Check the shell output; the page was not reloaded.', data.output || '', false, false);
         return;
       }
       setTimeout(waitForServer, 700);
@@ -14554,7 +14567,7 @@ QUALITY_CSS = r"""
 """
 
 
-def _web_page(sections: Dict[str, str], live: bool, static: bool = False, atlas_data: Optional[Dict[str, Any]] = None) -> str:
+def _web_page(sections: Dict[str, str], live: bool, static: bool = False, atlas_data: Optional[Dict[str, Any]] = None, server_guid: Optional[str] = None) -> str:
     def sec(section_id: str) -> str:
         return sections.get(section_id, "")
 
@@ -14603,7 +14616,7 @@ def _web_page(sections: Dict[str, str], live: bool, static: bool = False, atlas_
         + nav
         + '<div class="sidebar-footer"><div class="muted">'
         'Updates live without reload. Use Update now for fresh examples and semantic checks.'
-        f'</div><div class="build-tag">build {CODE_VERSION}</div></div>'
+        f'</div><div class="build-tag">build {CODE_VERSION}' + (f' · instance {server_guid[:8]}' if server_guid else '') + '</div></div>'
         '</aside>'
     )
 
@@ -14678,7 +14691,7 @@ def _web_page(sections: Dict[str, str], live: bool, static: bool = False, atlas_
         + '</main>'
     )
 
-    scripts = f"<script>window.__WORLLM_VERSION__ = {json.dumps(CODE_VERSION)};</script>"
+    scripts = f"<script>window.__WORLLM_VERSION__ = {json.dumps(CODE_VERSION)}; window.__WORLLM_SERVER_GUID__ = {json.dumps(server_guid or '')};</script>"
     scripts += f"<script>{TABS_JS}</script>"
     scripts += f"<script>{SEARCH_JS}</script>"
     scripts += f"<script>{CHART_JS}</script>"
@@ -14808,6 +14821,9 @@ class LiveWebDashboard:
         self._sections: Dict[str, str] = {}
         self._live = True
         self._updated = now()
+        self._ready = False
+        self._server_verified = False
+        self.server_guid = uuid.uuid4().hex
         self.reload_requested = False
         self.reload_version: Optional[str] = None
         self.server: Optional[ThreadingHTTPServer] = None
@@ -14864,6 +14880,7 @@ class LiveWebDashboard:
             self._state = full
             self._live = bool(full.get("live", True))
             self._updated = full["updated"]
+            self._ready = True
             self.params_snapshot = {key: value.copy() for key, value in self.params.items()}
             self._persist_state(full)
 
@@ -14910,13 +14927,16 @@ class LiveWebDashboard:
                 "live": self._live,
                 "updated": self._updated,
                 "version": CODE_VERSION,
+                "ready": self._ready,
+                "server_verified": self._server_verified,
+                "server_guid": self.server_guid,
             }
 
     def page_html(self) -> str:
         with self._lock:
             sections = dict(self._sections)
             live = self._live
-        return _web_page(sections, live=live, static=False)
+        return _web_page(sections, live=live, static=False, server_guid=self.server_guid)
 
     def static_html(self) -> str:
         with self._lock:
@@ -15465,6 +15485,22 @@ class LiveWebDashboard:
                 if parsed.path in ("/", "/index.html"):
                     body = dashboard.page_html()
                     ctype = "text/html"
+                elif parsed.path in ("/health", "/ready"):
+                    with dashboard._lock:
+                        ready = bool(dashboard._ready)
+                        verified = bool(dashboard._server_verified)
+                        step = dashboard._state.get("step")
+                    body = json.dumps({
+                        "ok": True,
+                        "ready": ready,
+                        "server_verified": verified,
+                        "server_guid": dashboard.server_guid,
+                        "version": CODE_VERSION,
+                        "run_id": dashboard.run_id,
+                        "step": step,
+                        "pid": os.getpid(),
+                    }, ensure_ascii=True)
+                    ctype = "application/json"
                 elif parsed.path == "/state":
                     body = json.dumps(dashboard.snapshot(), ensure_ascii=True)
                     ctype = "application/json"
@@ -15781,6 +15817,24 @@ class LiveWebDashboard:
             self.public_url = None
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
+        # Verify that the newly started server really answers and that we are
+        # talking to this exact instance (not a stale process on the same port).
+        deadline = time.time() + 5.0
+        health_url = f"http://127.0.0.1:{self.port}/health"
+        while time.time() < deadline:
+            try:
+                with urllib.request.urlopen(health_url, timeout=0.5) as response:
+                    payload = json.loads(response.read().decode("utf-8"))
+                if payload.get("ok") and payload.get("server_guid") == self.server_guid:
+                    self._server_verified = True
+                    break
+            except Exception:
+                time.sleep(0.05)
+        if not self._server_verified:
+            console.print(
+                "[yellow]Server self-test did not confirm this instance; "
+                "browser reload will wait for /health.[/]"
+            )
         return self.url
 
 
