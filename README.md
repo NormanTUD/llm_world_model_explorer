@@ -14,6 +14,16 @@ python3 worldllm.py --help
 python3 worldllm.py train --run smoke --steps 20 --batch 8 --block-size 32 --layers 1 --heads 2 --dims 32 --mlp-mult 2 --warmup 2 --eval-interval 10 --sample-interval 10 --save-interval 10 --log-interval 1
 ```
 
+Switch the whole pipeline to valid, logically consistent Prolog programs with
+one flag (or use the standalone Prolog generator):
+
+```bash
+python3 worldllm.py prolog --count 5 --seed 1337 --depth 4 --out /tmp/prolog-programs
+python3 worldllm.py prolog --count 1 --out /tmp/prolog.pl --query "pfad(a, e)"
+python3 worldllm.py train --run plog --prolog --steps 100 --batch-size 8 --block-size 64 --layers 2 --heads 2 --dims 64 --no-plot
+python3 worldllm.py prolog --run plog --count 2 --query "pfad(a, e)"
+```
+
 The terminal live view is intentionally compact: it shows **loss + step/epoch + progress**. Everything else is in the live browser dashboard, which is much richer and updates live without reload:
 
 - full `model.summary()` table and architecture tree,
@@ -598,6 +608,10 @@ The MLP hidden size defaults to **4 x dims** (`--mlp-mult 4`). Set it explicitly
 | `--train-forever` | keep training until early stopping | off |
 | `--early-stop-patience` | stop after N epochs without val improvement | `0` (off) |
 | `--no-continue-prompt` | don't ask to continue when a run finishes | off |
+| `--prolog` | activate Prolog mode: generate a Prolog corpus, use the Prolog tokenizer, execute queries and predict their answers | off |
+| `--prolog-depth` | maximum reasoning depth (path length) of generated Prolog programs, e.g. `22` for long-horizon probes | `8` |
+| `--prolog-programs` | number of generated Prolog programs in the training corpus | `80` |
+| `--prolog-queries` | executed query/answer examples per generated program | `3` |
 
 Use either `--epochs` or `--steps`, not both. `--train-forever` is used without either one.
 
@@ -690,13 +704,106 @@ With `plateau`, the LR is multiplied by `--plateau-factor` after `--plateau-pati
 --tokenizer chars
 ```
 
+```bash
+--tokenizer prolog
+```
+
 - `word-chars` (default): whole words plus each space, comma and dot as separate tokens.
 - `word`: whole words plus comma/dot; spaces are implicit.
 - `chars`: every character separately.
+- `prolog`: case-preserving Prolog atoms/variables identifiers plus `:-`, `?-`, parentheses, comma, dot, newline and spaces. `--prolog` selects this tokenizer automatically.
 
 Example for `word-chars`: `a dog is a mammal.` becomes `a`, ` `, `dog`, ` `, `is`, ` `, `a`, ` `, `mammal`, `.`
 
 Changing the tokenizer requires a new run (it changes the vocabulary). Resume keeps the tokenizer stored in the checkpoint.
+
+## Prolog mode
+
+Prolog mode turns the ontology graph into executable Horn clauses with simple
+atom names (`a`, `b`, `c`, …), generates arbitrarily many valid and logically
+consistent programs, executes queries with a built-in definite-clause Prolog
+interpreter and compares the exact Prolog answer with the language model's
+next-token prediction:
+
+```prolog
+% program 0 seed 1337 depth 4
+kante(a, b).
+kante(b, c).
+kante(b, d).
+kante(d, e).
+
+pfad(X, Y) :-
+    kante(X, Y).
+
+pfad(X, Z) :-
+    kante(X, Y),
+    pfad(Y, Z).
+```
+
+Every generated program is validated before use:
+
+- syntax parses as Prolog facts/rules (`.` terminated, parenthesised terms),
+- predicates have consistent arities and rules are safe (head variables bound in the body),
+- `kante/2` facts are ground simple lowercase atoms, without self-loops, cycles or duplicates,
+- no contradictory positive/negative fact pairs are present; `pfad/2` recursion is guaranteed to terminate on the acyclic edge graph.
+
+The built-in engine supports definite clauses (facts, rules, conjunction,
+recursion) and is an honest subset, not full SWI-Prolog. It returns exact
+answers such as `true.`, `false.` and all bindings for `pfad(a, X)`; generated
+`.pl` files are valid SWI-Prolog programs. Negation, cuts, arithmetic and
+unbounded cyclic programs are not executed by the built-in engine.
+
+Standalone commands:
+
+```bash
+# Generate arbitrary many valid programs with exact executed answers
+python3 worldllm.py prolog --count 10 --seed 7 --depth 6 --out /tmp/prolog-programs
+
+# Save one SWI-compatible .pl file and its .prolog.json dictionary sidecar
+python3 worldllm.py prolog --count 1 --seed 3 --depth 4 --out /tmp/world.pl --query "pfad(a, e)"
+
+# Convert an existing ontology sidecar to a Prolog program and execute its queries
+python3 worldllm.py prolog --data ontology_world_50.txt --source ontology --out /tmp/ontology.pl
+
+# Train in Prolog mode (uses the default generated Prolog corpus, Prolog tokenizer and dict)
+python3 worldllm.py train --run plog --prolog --steps 100 --batch-size 8 --block-size 64 --layers 2 --heads 2 --dims 64 --no-plot
+
+# Probe a trained model on fresh Prolog programs: exact answer vs model prediction
+python3 worldllm.py prolog --run plog --count 4 --depth 5 --query "pfad(a, e)"
+```
+
+When `--prolog` is active:
+
+- `--data` omitted: a deterministic Prolog corpus
+  `runs/prolog_corpus_run_<id>.pl` plus `.prolog.json` sidecar is generated using
+  `--prolog-programs`, `--prolog-depth`, `--prolog-queries` and `--seed`.
+- `--data ontology_world_50.txt`: the ontology is converted to an acyclic
+  `kante/2` + `pfad/2` program with an atom→concept dictionary and combined with fresh
+  generated Prolog programs.
+- `--data file.pl`: an existing Prolog program/corpus is used.
+- the tokenizer is forced to `prolog` (case-preserving) unless it already is,
+  and curriculum reordering is disabled so programs, queries and answers stay
+  in their real sequential order.
+- `config.json` gets `train.prolog=true`, the new Prolog fields and a top-level
+  `prolog` dict with settings, summary, `source_program`, `source_answers`,
+  `dictionary` and artifact paths; `run_<id>/prolog/` stores `program.pl`,
+  `dictionary.json` and `answers.json`.
+- semantic checks, examples and random tests use **Prolog execution as ground
+  truth**. Prompts include the program and `?- query.`; the model predicts the
+  answer tokens (first-token top-1/top-5 and full continuation), while Prolog
+  execution produces the exact `true.` / `false.` / binding answer.
+- the dashboard gets a **Prolog** tab in *Interpret*. Its switch moves between
+  the graph-theoretic investigation view and Prolog. The live panel can generate
+  fresh programs, execute queries, show the dictionary/consistency badges and
+  compare the exact answer with model predictions; the static report embeds a
+  saved Prolog bundle. The live HTTP endpoints are `GET /prolog` (also
+  `/prolog_generate`) and `POST /prolog`/`/prolog_query`.
+
+This follows the evaluation style of long-horizon Prolog deduction probing
+(arXiv:2610.11592) by making reasoning depth configurable up to 22, and treats
+next-token prediction as proof extension by modus ponens
+(arXiv:2608.08145): the ground truth is always an executed Prolog derivation,
+never model vibes.
 
 ## Inference and play
 
@@ -855,6 +962,7 @@ runs/run_001/
   model_best.pkl
   metrics.jsonl
   samples.txt
+  prolog/            # Prolog mode only: program.pl, dictionary.json, answers.json
 ```
 
 Automatic run numbers (default):

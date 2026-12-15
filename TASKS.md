@@ -365,3 +365,38 @@ with the opencode todo list.
       own GUID before marking the instance verified.
 - [x] Browser reload waits for `ready` + `server_verified` and a new GUID/version;
       Git pull waits for the new instance and does not reload on timeout.
+
+
+## 35. Prolog mode: valid programs, execution and prediction
+
+- [x] Added `prolog_world.py`: simple-atom (`a`, `b`, `c`, …) acyclic program
+      generator with `kante/2` facts and `pfad/2` rules, arbitrary `--count`,
+      deterministic `--seed`, configurable `--depth` up to 22.
+- [x] Added syntax/consistency validation: safe rules, consistent arities,
+      ground simple-atom facts, no self-loops/cycles/duplicates, no obvious
+      contradictory facts; `pfad/2` recursion terminates on the acyclic graph.
+- [x] Added built-in definite-clause Prolog engine with exact `true.`/`false.`
+      and all variable bindings; generated programs are SWI-Prolog compatible
+      and the engine subset limitation is documented honestly.
+- [x] Added `worldllm.py prolog` CLI for program generation, ontology
+      conversion, exact query execution and optional model prediction
+      (`--run`).
+- [x] Added `--prolog` flag anywhere (before/after subcommand) and Prolog
+      tokenizer preserving case and `:-`/`?-` symbols.
+- [x] `train --prolog` generates a deterministic Prolog corpus + `.prolog.json`
+      sidecar (or converts `--data` ontology / accepts `.pl`), disables
+      curriculum reordering, sets `train.prolog=true`, writes the Prolog dict
+      into `config.json` and `run_<id>/prolog/`.
+- [x] Prolog semantic checks/examples/random tests execute real Prolog queries
+      and compare them with model next-token predictions (first token top-1/top5
+      and generated continuation).
+- [x] Added Prolog dashboard tab with graph-theoretic ↔ Prolog switch, loading
+      state, dictionary/consistency display, executed answers, model prediction
+      comparison, live `/prolog` GET/POST and static embedded snapshot.
+- [x] Added `tests/test_prolog.py` covering sample program, invalid/cyclic
+      rejection, deterministic generation, depth 22 execution, corpus sidecar
+      roundtrip, model-answer checking, tokenizer, parser flags, config dict and
+      artifacts.
+- [x] Verified compile, unit suite, Prolog CLI, short Prolog training runs
+      (random corpus and ontology conversion), Prolog `sample`/`check`/`test`/
+      `random`, live HTTP `/prolog` GET/POST and static report embedding.

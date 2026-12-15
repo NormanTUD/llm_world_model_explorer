@@ -57,6 +57,7 @@ VENV_DIR = PROJECT_ROOT / ".venv-worldllm"
 _VERSION_FILES = (
     "worldllm.py",
     "atlas_analysis.py",
+    "prolog_world.py",
     "generate_ontology_50.py",
     "start_test_run",
     "enable_gpu.sh",
@@ -402,6 +403,7 @@ import autograd.numpy as np  # noqa: E402
 from autograd import grad  # noqa: E402
 import numpy as _np  # noqa: E402  (plain numpy for analysis / linear algebra)
 import atlas_analysis  # noqa: E402
+import prolog_world  # noqa: E402
 
 try:  # optional GPU backend, still in this file
     import torch  # noqa: E402
@@ -430,6 +432,7 @@ TOKEN_PATTERNS = {
     "word": re.compile(r"[a-z]+|[.,]"),
     "word-chars": re.compile(r"[a-z]+|[ ,.]"),
     "chars": re.compile(r"[a-z ,.]"),
+    "prolog": re.compile(r":-|\?-|[A-Za-z_][A-Za-z0-9_]*|[(),.\n ]|\S"),
 }
 TOKEN_RE = TOKEN_PATTERNS["word"]
 VALID_RUN_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
@@ -556,6 +559,10 @@ class TrainConfig:
     train_forever: bool = False
     early_stop_patience: int = 0
     no_continue_prompt: bool = False
+    prolog: bool = False
+    prolog_depth: int = 8
+    prolog_programs: int = 80
+    prolog_queries: int = 3
 
 
 def mlp_hidden_size(config: ModelConfig) -> int:
@@ -662,12 +669,14 @@ class WordTokenizer:
     @classmethod
     def from_text(cls, text: str, mode: str = "word-chars") -> "WordTokenizer":
         pattern = TOKEN_PATTERNS[mode]
-        tokens = sorted(set(pattern.findall(text.lower())))
+        source = text if mode == "prolog" else text.lower()
+        tokens = sorted(set(pattern.findall(source)))
         return cls(["<pad>", "<unk>", *tokens], mode)
 
     def encode(self, text: str) -> List[int]:
         pattern = TOKEN_PATTERNS[self.mode]
-        tokens = pattern.findall(text.lower())
+        source = text if self.mode == "prolog" else text.lower()
+        tokens = pattern.findall(source)
         return [self.stoi.get(token, self.unk_id) for token in tokens]
 
     def decode(self, ids: Sequence[int]) -> str:
@@ -685,7 +694,7 @@ class WordTokenizer:
                 else:
                     parts.append(token)
             return " ".join(parts)
-        # word-chars and chars both store spaces/punctuation explicitly.
+        # word-chars, chars and prolog store spacing/punctuation explicitly.
         return "".join(
             self.itos.get(int(raw), "")
             for raw in ids
@@ -693,6 +702,8 @@ class WordTokenizer:
         )
 
     def is_word_token(self, token: str) -> bool:
+        if self.mode == "prolog":
+            return bool(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", token))
         return bool(re.fullmatch(r"[a-z]+", token))
 
     def to_dict(self) -> Dict[str, Any]:
@@ -727,6 +738,32 @@ def encode_and_split(text: str, tokenizer: WordTokenizer, val_fraction: float = 
     data = np.asarray(ids, dtype=np.int64)
     split = max(1, int(len(data) * (1.0 - val_fraction)))
     split = min(split, len(data) - 1)
+    return data[:split], data[split:]
+
+
+def encode_prolog_split(
+    text: str,
+    tokenizer: WordTokenizer,
+    block_size: int,
+    val_fraction: float = 0.1,
+):
+    ids = tokenizer.encode(text)
+    if len(ids) < 16:
+        raise UserError(
+            f"Prolog data is too small ({len(ids)} tokens).",
+            "Generate more Prolog programs (--prolog-programs), or lower --block-size.",
+        )
+    data = np.asarray(ids, dtype=np.int64)
+    min_side = max(2, int(block_size) + 2)
+    val_count = max(min_side, int(len(data) * val_fraction))
+    val_count = min(val_count, max(1, len(data) - min_side))
+    split = len(data) - val_count
+    if split <= block_size + 1 or len(data) - split <= block_size + 1:
+        raise UserError(
+            f"Prolog data has {len(data)} tokens, too little for block size {block_size} "
+            "on both train and validation split.",
+            "Lower --block-size, pass a larger --data file, or use --prolog-programs with more programs.",
+        )
     return data[:split], data[split:]
 
 
@@ -1436,6 +1473,13 @@ def print_model_summary(
         ("early_stop_patience", train_config.early_stop_patience),
         ("continue_prompt", not train_config.no_continue_prompt),
     ]
+    if getattr(train_config, "prolog", False):
+        rows.extend([
+            ("prolog", True),
+            ("prolog_depth", getattr(train_config, "prolog_depth", 8)),
+            ("prolog_programs", getattr(train_config, "prolog_programs", 80)),
+            ("prolog_queries", getattr(train_config, "prolog_queries", 3)),
+        ])
     for key, value in rows:
         info.add_row(key, str(value))
     console.print(info)
@@ -2242,7 +2286,7 @@ def generate_for_prompt(
     rng: np.random.Generator,
 ) -> Tuple[str, int]:
     prompt_ids_text = prompt
-    if tokenizer.mode != "word" and prompt_ids_text and not prompt_ids_text.endswith(" "):
+    if tokenizer.mode not in ("word", "prolog") and prompt_ids_text and not prompt_ids_text.endswith(" "):
         prompt_ids_text += " "
     ids = tokenizer.encode(prompt_ids_text)
     if not ids:
@@ -2669,7 +2713,7 @@ def predict_top_words(
     k: int = 5,
 ) -> List[Dict[str, Any]]:
     text = prompt
-    if tokenizer.mode != "word" and text and not text.endswith(" "):
+    if tokenizer.mode not in ("word", "prolog") and text and not text.endswith(" "):
         text += " "
     ids = tokenizer.encode(text)
     if not ids:
@@ -3585,6 +3629,346 @@ def print_semantic_table(
 
 
 # ---------------------------------------------------------------------------
+# Prolog mode: executable programs, answers and next-token prediction
+# ---------------------------------------------------------------------------
+
+
+def predict_top_prolog_tokens(
+    params: Dict[str, np.ndarray],
+    model_config: ModelConfig,
+    tokenizer: WordTokenizer,
+    prompt: str,
+    k: int = 5,
+) -> List[Dict[str, Any]]:
+    ids = tokenizer.encode(prompt)
+    if not ids:
+        ids = [tokenizer.unk_id]
+    ids = ids[-model_config.block_size :]
+    idx = np.asarray([ids], dtype=np.int64)
+    logits = forward_logits(params, model_config, idx, train=False)
+    logits = np.asarray(logits[0, -1, :], dtype=np.float64)
+    for token_id, token in tokenizer.itos.items():
+        if token in ("<pad>", "<unk>") or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", token):
+            logits[token_id] = -np.inf
+    finite = np.isfinite(logits)
+    if not finite.any():
+        return []
+    shifted = logits - np.max(logits[finite])
+    exp_scores = np.where(finite, np.exp(shifted), 0.0)
+    total = exp_scores.sum()
+    if total <= 0:
+        return []
+    probs = exp_scores / total
+    order = np.argsort(np.where(finite, probs, -np.inf))[::-1]
+    out: List[Dict[str, Any]] = []
+    for token_id in order:
+        if not np.isfinite(logits[token_id]):
+            break
+        out.append({
+            "token": tokenizer.itos.get(int(token_id), ""),
+            "p": float(probs[token_id]),
+        })
+        if len(out) >= k:
+            break
+    return out
+
+
+def build_prolog_quality_tests(
+    context: Optional[prolog_world.PrologContext],
+    limit: int = 100,
+):
+    if context is None:
+        return []
+    return context.quality_tests(limit)
+
+
+def build_prolog_prompt_examples(
+    context: Optional[prolog_world.PrologContext],
+    limit: int = 30,
+) -> List[str]:
+    if context is None:
+        return []
+    return context.prompt_examples(limit)
+
+
+def generate_prolog_examples(
+    params: Dict[str, np.ndarray],
+    model_config: ModelConfig,
+    tokenizer: WordTokenizer,
+    context: prolog_world.PrologContext,
+    prompts: Sequence[str],
+    max_words: int,
+    temperature: float,
+    top_k: int,
+    seed: int,
+    branch_k: int = 5,
+) -> List[Tuple[str, str, int, bool, str, List[Dict[str, Any]]]]:
+    results: List[Tuple[str, str, int, bool, str, List[Dict[str, Any]]]] = []
+    for i, prompt in enumerate(prompts):
+        rng = np.random.default_rng(seed + i * 17)
+        continuation, words = generate_for_prompt(
+            params,
+            model_config,
+            tokenizer,
+            prompt,
+            max_words,
+            temperature,
+            top_k,
+            rng,
+        )
+        ok, rule, info = context.evaluate(prompt, continuation)
+        branches = predict_top_prolog_tokens(
+            params, model_config, tokenizer, prompt, k=max(1, branch_k)
+        )
+        expected_token = str(info.get("expected_token") or "")
+        for alt in branches:
+            alt["correct"] = bool(expected_token and alt.get("token") == expected_token)
+            alt["completion"] = None
+        results.append((prompt, continuation, words, bool(ok), rule, branches))
+    return results
+
+
+def run_prolog_semantic_check(
+    params: Dict[str, np.ndarray],
+    model_config: ModelConfig,
+    tokenizer: WordTokenizer,
+    context: prolog_world.PrologContext,
+    seed: int = 1337,
+    tests: Optional[Sequence[Dict[str, Any]]] = None,
+    top_k: int = 5,
+) -> Tuple[List[Tuple[str, str, str, bool, str, List[Dict[str, Any]], bool]], float]:
+    selected_tests = list(tests) if tests is not None else context.quality_tests(100)
+    results: List[Tuple[str, str, str, bool, str, List[Dict[str, Any]], bool]] = []
+    for i, test in enumerate(selected_tests):
+        prompt = str(test.get("prompt", ""))
+        category = str(test.get("category") or test.get("query_kind") or "prolog")
+        expected = test.get("expected") or test.get("answer")
+        if not expected:
+            info = context.answer_prompt(prompt)
+            expected = info.get("expected", "")
+        expected_token = str(test.get("expected_token") or prolog_world.first_answer_token(str(expected or "")))
+        rng = np.random.default_rng(seed + i * 13)
+        continuation, _words = generate_for_prompt(
+            params,
+            model_config,
+            tokenizer,
+            prompt,
+            max_words=24,
+            temperature=0.0,
+            top_k=0,
+            rng=rng,
+        )
+        ok, rule, info = context.evaluate(prompt, continuation, expected=str(expected or ""))
+        candidates = predict_top_prolog_tokens(
+            params, model_config, tokenizer, prompt, k=max(1, top_k)
+        )
+        alternatives: List[Dict[str, Any]] = []
+        for candidate in candidates:
+            candidate_ok = bool(expected_token and candidate.get("token") == expected_token)
+            alternatives.append({
+                "token": candidate.get("token", ""),
+                "p": candidate.get("p", 0.0),
+                "correct": candidate_ok,
+                "rule": (
+                    f"matches expected first token {expected_token!r}"
+                    if candidate_ok
+                    else f"expected first token {expected_token!r}"
+                ),
+                "completion": None,
+            })
+        prediction = continuation.strip() or (
+            candidates[0]["token"] if candidates else ""
+        )
+        any_ok = bool(ok or any(alt.get("correct") for alt in alternatives))
+        results.append(
+            (prompt, prediction, rule, bool(ok), category, alternatives, any_ok)
+        )
+    total = len(results)
+    correct_count = sum(1 for item in results if len(item) > 3 and item[3])
+    accuracy = correct_count / total if total else 0.0
+    return results, accuracy
+
+
+def run_prolog_random_check(
+    params: Dict[str, np.ndarray],
+    model_config: ModelConfig,
+    tokenizer: WordTokenizer,
+    context: prolog_world.PrologContext,
+    count: int = 20,
+    seed: Optional[int] = None,
+    max_depth: int = 8,
+    max_words: int = 12,
+    temperature: float = 0.7,
+    top_k: int = 5,
+) -> Dict[str, Any]:
+    use_seed = seed if seed is not None else 1337
+    tests = context.random_tests(
+        count=count, seed=use_seed, max_depth=max_depth, queries_per_program=1
+    )
+    gen_rng = np.random.default_rng(use_seed)
+    rows: List[Dict[str, Any]] = []
+    top1_hits = 0
+    top5_hits = 0
+    generation_hits = 0
+    for item in tests:
+        prompt = item["prompt"]
+        expected = item["expected"]
+        expected_token = item.get("expected_token") or prolog_world.first_answer_token(expected)
+        alternatives = predict_top_prolog_tokens(
+            params, model_config, tokenizer, prompt, k=max(1, top_k)
+        )
+        for alt in alternatives:
+            alt["valid"] = bool(expected_token and alt.get("token") == expected_token)
+        top1_valid = bool(alternatives and alternatives[0].get("valid"))
+        top5_valid = any(alt.get("valid") for alt in alternatives)
+        top1_hits += 1 if top1_valid else 0
+        top5_hits += 1 if top5_valid else 0
+        continuation, words = generate_for_prompt(
+            params,
+            model_config,
+            tokenizer,
+            prompt,
+            max_words,
+            temperature,
+            top_k,
+            gen_rng,
+        )
+        ok, summary, info = context.evaluate(prompt, continuation, expected=expected)
+        generation_hits += 1 if ok else 0
+        rows.append({
+            **item,
+            "target": item.get("query", item.get("target", "")),
+            "prompt": prompt,
+            "expected": expected,
+            "category": item.get("category", item.get("query_kind", "prolog")),
+            "top1": alternatives[0]["token"] if alternatives else "",
+            "top1_valid": top1_valid,
+            "top5_valid": top5_valid,
+            "alternatives": alternatives,
+            "continuation": continuation,
+            "words": words,
+            "generated_correct": bool(ok),
+            "generated_summary": summary,
+            "generated_clauses": [
+                {
+                    "clause": f"?- {item.get('query', '')}.",
+                    "correct": bool(ok),
+                    "status": "true" if ok else "false",
+                    "rule": summary,
+                }
+            ],
+        })
+    total = len(rows)
+    return {
+        "count": total,
+        "seed": seed,
+        "mode": "prolog",
+        "max_depth": max_depth,
+        "top1_accuracy": top1_hits / total if total else 0.0,
+        "top5_accuracy": top5_hits / total if total else 0.0,
+        "generation_accuracy": generation_hits / total if total else 0.0,
+        "rows": rows,
+    }
+
+
+def evaluate_prolog_live(
+    context: prolog_world.PrologContext,
+    prompt: str,
+    continuation: str,
+) -> Tuple[bool, str, List[Tuple[str, Optional[bool], str]]]:
+    info = context.answer_prompt(prompt)
+    if not info.get("valid"):
+        return False, f"Prolog execution failed: {info.get('error')}", []
+    ok, rule, info = context.evaluate(prompt, continuation)
+    clause = f"?- {info.get('query_text', '')}."
+    return bool(ok), rule, [(clause, bool(ok), rule)]
+
+
+def ensure_prolog_run_artifacts(
+    run_dir: pathlib.Path,
+    train_config: TrainConfig,
+    prolog_context: Optional[prolog_world.PrologContext],
+    semantic_context: Optional[SemanticContext],
+    data_path: pathlib.Path,
+) -> Optional[Dict[str, Any]]:
+    if not getattr(train_config, "prolog", False):
+        return None
+    bundle: Dict[str, Any] = {
+        "mode": "prolog",
+        "depth": getattr(train_config, "prolog_depth", 8),
+        "programs": getattr(train_config, "prolog_programs", 80),
+        "queries": getattr(train_config, "prolog_queries", 3),
+        "data": str(data_path),
+        "engine": "builtin definite-clause Prolog subset (programs are SWI-Prolog compatible)",
+    }
+    source_program = None
+    source_answers: List[Dict[str, Any]] = []
+    consistency: Dict[str, Any] = {}
+    dictionary: Dict[str, Any] = {}
+    if prolog_context is not None:
+        bundle["summary"] = prolog_context.summary_dict()
+        dictionary = prolog_context.dictionary
+        if prolog_context.programs:
+            first = prolog_context.programs[0]
+            source_program = first.get("program")
+            consistency = first.get("consistency", {})
+            source_answers = prolog_world.answer_program_queries(first)
+    elif semantic_context is not None and semantic_context.ontology is not None:
+        program = prolog_world.program_from_ontology(semantic_context.ontology.nodes)
+        source_program = program["program"]
+        consistency = program.get("consistency", {})
+        dictionary = program.get("dictionary", {})
+        source_answers = prolog_world.answer_program_queries(program)
+        bundle["summary"] = {
+            "mode": "prolog",
+            "program_count": 1,
+            "example_count": len(source_answers),
+            "consistent": bool(consistency.get("ok")),
+            "max_depth": program.get("depth", 0),
+            "engine": bundle["engine"],
+            "dictionary": dictionary,
+        }
+    prolog_dir = run_dir / "prolog"
+    prolog_dir.mkdir(parents=True, exist_ok=True)
+    if source_program:
+        (prolog_dir / "program.pl").write_text(source_program, encoding="utf-8")
+    (prolog_dir / "dictionary.json").write_text(
+        json.dumps(dictionary, indent=2), encoding="utf-8"
+    )
+    (prolog_dir / "answers.json").write_text(
+        json.dumps(source_answers, indent=2), encoding="utf-8"
+    )
+    bundle["dictionary"] = dictionary
+    bundle["source_program"] = source_program
+    bundle["source_answers"] = source_answers
+    bundle["consistency"] = consistency
+    bundle["consistent"] = bool(consistency.get("ok", False))
+    bundle["program_path"] = str(prolog_dir / "program.pl")
+    bundle["dictionary_path"] = str(prolog_dir / "dictionary.json")
+    bundle["answers_path"] = str(prolog_dir / "answers.json")
+    bundle["sidecar"] = str(prolog_world.prolog_sidecar_for(data_path))
+    config_path = run_dir / "config.json"
+    if config_path.exists():
+        try:
+            config = safe_json_load(config_path)
+            config["prolog"] = bundle
+            config_path.write_text(json.dumps(config, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+    return bundle
+
+
+def render_prolog_cli_bundle(bundle: Dict[str, Any]) -> str:
+    program = str(bundle.get("source_program") or "")
+    answers = bundle.get("source_answers") or []
+    lines = [program.rstrip(), "", "% answers (executed by the built-in Prolog subset):"]
+    for item in answers:
+        lines.append(f"% ?- {item.get('query')}.")
+        lines.append(str(item.get("answer", "error.")))
+    return "\n".join(lines).rstrip() + "\n"
+
+
+# ---------------------------------------------------------------------------
 # training
 # ---------------------------------------------------------------------------
 
@@ -3765,6 +4149,17 @@ def ensure_run_artifacts(
 
 def _web_badge(ok: bool) -> str:
     return '<span class="badge ok">correct</span>' if ok else '<span class="badge bad">wrong</span>'
+
+
+def _web_prompt_cell(prompt: Any) -> str:
+    text = str(prompt or "")
+    if "\n?-" in text:
+        query = text[text.rfind("?-") + 2 :].strip()
+        return (
+            f'<span title="{html_escape(text)}"><code>?- {html_escape(query)}</code>'
+            '<br><small class="muted">full Prolog program on hover</small></span>'
+        )
+    return f'<code>{html_escape(text)}</code>'
 
 
 def _web_svg_chart(
@@ -7042,7 +7437,7 @@ def _web_sections(state: Dict[str, Any]) -> Dict[str, str]:
                 for alt in branches[:5]
             ) or '<span class="muted">–</span>'
             rows.append(
-                f'<tr><td class="num">{i}</td><td><code>{html_escape(prompt)}</code></td>'
+                f'<tr><td class="num">{i}</td><td>{_web_prompt_cell(prompt)}</td>'
                 f'<td><code>{html_escape(continuation)}</code></td>'
                 f'<td class="num">{words}</td><td>{_web_badge(correct)}</td>'
                 f'<td>{alt_badges}</td>'
@@ -7107,7 +7502,7 @@ def _web_sections(state: Dict[str, Any]) -> Dict[str, str]:
                 rows.append(
                     f'<tr class="{row_class}"><td class="num">{number}</td>'
                     f'<td><span class="atlas-badge">{html_escape(item["category"])}</span></td>'
-                    f'<td><code>{html_escape(item["prompt"])}</code></td>'
+                    f'<td>{_web_prompt_cell(item["prompt"])}</td>'
                     f'<td><code>{html_escape(item["prediction"] or "-")}</code></td>'
                     f'<td>{alt_badges}</td>'
                     f'<td class="rule">{html_escape(item["rule"])}</td>'
@@ -7178,7 +7573,7 @@ def _web_sections(state: Dict[str, Any]) -> Dict[str, str]:
             rows.append(
                 f'<tr><td class="num">{i}</td>'
                 f'<td><b>{html_escape(str(item.get("name", "unnamed")))}</b></td>'
-                f'<td><code>{html_escape(str(item.get("prompt", "")))}</code></td>'
+                f'<td>{_web_prompt_cell(item.get("prompt", ""))}</td>'
                 f'<td><code>{html_escape(str(item.get("continuation", "")))}</code></td>'
                 f'<td>{_web_badge(bool(item.get("correct", False)))}</td>'
                 f'<td class="num">{item.get("step", "-")}</td>'
@@ -7726,6 +8121,7 @@ const SEARCH_ENTRIES = [
   { label: 'Live prediction trace', tab: 'atlas', atlasSub: 'live', keywords: 'trace residual attention logit lens', hint: 'Latent Atlas' },
   { label: 'Grid topology', tab: 'grid', keywords: 'grid pushforward persistence barcode landscape movement layers', hint: 'Interpret' },
   { label: 'Braid analysis', tab: 'braids', keywords: 'braid token movement time layers pca strands crossings trajectory', hint: 'Interpret' },
+  { label: 'Prolog programs & answers', tab: 'prolog', keywords: 'prolog kante pfad logic consistent execute predict horn clauses reasoning depth', hint: 'Interpret' },
   { label: 'Braid 3-D plot', tab: 'braids', target: 'braid-3d', keywords: 'braid 3d pca layer time strands', hint: 'Braid analysis' },
   { label: 'Braid 2-D plot', tab: 'braids', target: 'braid-2d', keywords: 'braid 2d pc1 time crossings', hint: 'Braid analysis' },
   { label: 'Grid movement', tab: 'grid', target: 'grid-results', keywords: 'movement trajectories arrows layers points', hint: 'Grid topology' },
@@ -8180,8 +8576,13 @@ async function loadQuickPrompts() {
     const data = await res.json();
     const prompts = data.prompts || [];
     if (!prompts.length) throw new Error(data.error || 'no ontology prompts');
+    const quickLabel = prompt => {
+      const queryIndex = prompt.lastIndexOf('?-');
+      const raw = queryIndex >= 0 ? prompt.slice(queryIndex).trim() : prompt;
+      return raw.length > 72 ? raw.slice(0, 69) + '…' : raw;
+    };
     host.innerHTML = '<span>try:</span>' + prompts.map(prompt =>
-      '<button class="ghost" data-prompt="' + escapeHtml(prompt) + '">' + escapeHtml(prompt) + '</button>'
+      '<button class="ghost" title="' + escapeHtml(prompt) + '" data-prompt="' + escapeHtml(prompt) + '">' + escapeHtml(quickLabel(prompt)) + '</button>'
     ).join('');
     bindQuickPrompts();
   } catch (err) {
@@ -10071,6 +10472,7 @@ const Atlas = (function () {
     const rankNow = wm.effective_rank[state.layer];
     const bestRelated = Math.max.apply(null, wm.precision_related[state.layer] || [0]);
     el.innerHTML =
+      '<div style="display:flex;justify-content:flex-end;margin-bottom:8px"><button class="ghost small" onclick="if(window.applyRoute) applyRoute(\'prolog\', null, true); else window.location.hash=\'#prolog\'">Switch to Prolog logic →</button></div>' +
       '<div class="atlas-card wide"><h3>Internal neighborhoods ↔ ontology</h3>' +
         '<div class="atlas-caption"><b>What is plotted:</b> nodes are ontology concepts, not tokens; positions are a 2-D PCA projection of the <b>internal residual-stream concept vectors</b> at the selected stream. Grey edges are the real is-a graph; green/rose edges are the three nearest internal concepts (green = graph-related, rose = graph-far). The visible clusters/blocks are not layers or attention heads — they are regions where the model’s high-dimensional concept vectors are similar, so a “block” can mix concepts from different ontology branches.</div>' +
         '<div class="atlas-controls"><label>stream <select id="atlas-world-layer">' + layerOptions + '</select></label><span class="atlas-badge" id="atlas-world-badge">stream: —</span></div>' +
@@ -14567,7 +14969,283 @@ QUALITY_CSS = r"""
 """
 
 
-def _web_page(sections: Dict[str, str], live: bool, static: bool = False, atlas_data: Optional[Dict[str, Any]] = None, server_guid: Optional[str] = None) -> str:
+PROLOG_CSS = r"""
+.prolog-switch { display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:14px; padding-bottom:12px; border-bottom:1px solid var(--line); }
+.prolog-mode-btn { border:1px solid var(--line-2); background:rgba(2,6,23,.45); color:#94a3b8; border-radius:999px; padding:8px 14px; font:inherit; font-size:12px; font-weight:700; cursor:pointer; }
+.prolog-mode-btn:hover { color:#f8fafc; border-color:rgba(56,189,248,.4); }
+.prolog-mode-btn.active { color:#04111f; border-color:transparent; background:linear-gradient(135deg,#5eead4,#38bdf8 55%,#818cf8); box-shadow:0 8px 22px rgba(56,189,248,.18); }
+.prolog-view[hidden] { display:none; }
+.prolog-controls { display:flex; flex-wrap:wrap; align-items:end; gap:10px; margin:12px 0; }
+.prolog-controls label { display:flex; flex-direction:column; gap:4px; font-family:var(--mono); font-size:8.5px; letter-spacing:.08em; text-transform:uppercase; color:var(--muted); }
+.prolog-controls input, .prolog-controls select { min-width:84px; padding:8px 10px; border-radius:9px; border:1px solid var(--line-2); background:rgba(2,6,23,.75); color:#e2e8f0; font:inherit; }
+.prolog-controls input[type=text] { min-width:230px; }
+.prolog-code { white-space:pre-wrap; word-break:break-word; background:#020617; border:1px solid #1e293b; border-radius:10px; padding:11px; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:10.5px; line-height:1.55; color:#cbd5e1; max-height:360px; overflow:auto; }
+.prolog-grid { display:grid; grid-template-columns:minmax(0,1.15fr) minmax(0,.85fr); gap:14px; margin-top:12px; align-items:start; }
+.prolog-card { border:1px solid rgba(148,163,184,.15); border-radius:13px; background:linear-gradient(165deg,rgba(15,23,42,.82),rgba(8,14,26,.6)); padding:13px; min-width:0; }
+.prolog-card h3 { margin-top:0 !important; }
+.prolog-badge-ok { color:#86efac; border-color:rgba(74,222,128,.35); background:rgba(34,197,94,.08); }
+.prolog-badge-bad { color:#fda4af; border-color:rgba(251,113,133,.35); background:rgba(244,63,94,.08); }
+.prolog-answer { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; color:#86efac; }
+.prolog-loading { display:flex; align-items:center; gap:9px; color:var(--muted); font-size:12px; padding:14px 0; }
+.prolog-generated-card { border:1px solid rgba(56,189,248,.18); border-radius:11px; padding:11px; margin-top:10px; background:rgba(2,6,23,.35); }
+.prolog-generated-head { display:flex; justify-content:space-between; gap:10px; flex-wrap:wrap; align-items:center; margin-bottom:7px; font-family:var(--mono); font-size:9px; color:#7dd3fc; }
+@media (max-width: 980px) { .prolog-grid { grid-template-columns:1fr; } }
+"""
+
+PROLOG_HTML = r"""
+<div class="panel" id="prolog-panel">
+  <div class="prolog-switch" role="tablist" aria-label="Analysis mode">
+    <button id="prolog-mode-graph" class="prolog-mode-btn" role="tab" aria-selected="false">Graph-theoretic investigation</button>
+    <button id="prolog-mode-prolog" class="prolog-mode-btn active" role="tab" aria-selected="true">Prolog</button>
+    <span id="prolog-mode-badge" class="atlas-badge">mode: Prolog</span>
+  </div>
+  <div id="prolog-view-graph" class="prolog-view" hidden>
+    <div class="grid-intro">
+      <b>Graph-theoretic investigation.</b> The ontology is treated as a directed graph: nodes are concepts, edges are parent relations, and graph-theoretic views inspect adjacency matrices, distances, neighbourhoods and spectra inside the model. Use this switch to move to Prolog, where the same graph becomes executable logic (facts + rules). Any generated program is a valid, logically consistent Prolog program; queries are executed by the built-in definite-clause interpreter to obtain exact Prolog answers.
+    </div>
+    <div id="prolog-graph-summary" class="atlas-human" style="margin:12px 0"></div>
+    <div style="display:flex; gap:10px; flex-wrap:wrap">
+      <button id="prolog-open-atlas" class="ghost small">Open full graph-theoretic lab (Latent Atlas)</button>
+      <button id="prolog-switch-to-prolog" class="primary small">Switch to Prolog</button>
+    </div>
+  </div>
+  <div id="prolog-view-prolog" class="prolog-view">
+    <div class="grid-intro">
+      <b>Prolog mode.</b> Facts are <code>kante(a, b).</code> with simple atom names (a, b, c, …); the rules define direct and transitive reachability with <code>pfad(X, Y)</code> / <code>pfad(X, Z)</code>. Programs are generated as acyclic graphs, validated for syntax, safe rules and logical consistency, and executed for real: a query like <code>?- pfad(a, e).</code> returns <code>true.</code> or <code>false.</code>, and variable queries return all bindings. The language model predicts the answer tokens; the exact answer always comes from Prolog execution, never from the model. Long chains probe long-horizon deductive reasoning (compare arXiv:2610.11592); next-token prediction is treated as proof extension modus ponens (compare arXiv:2608.08145).
+    </div>
+    <div id="prolog-static-note" class="atlas-note warn" hidden>Static report: showing the saved Prolog program, dictionary and executed answers. Live generation, custom queries and model-prediction refresh require the live dashboard.</div>
+    <div class="prolog-controls">
+      <label>count <input id="prolog-count" type="number" min="1" max="20" step="1" value="3"></label>
+      <label>seed <input id="prolog-seed" type="number" value="1337"></label>
+      <label>reasoning depth <input id="prolog-depth" type="number" min="1" max="22" step="1" value="4"></label>
+      <label>query (optional) <input id="prolog-query" type="text" placeholder="pfad(a, e)"></label>
+      <button id="prolog-run" class="primary">Generate &amp; execute</button>
+      <span id="prolog-status" class="muted">ready</span>
+    </div>
+    <div id="prolog-results"><div class="muted">Loading Prolog bundle …</div></div>
+  </div>
+</div>
+"""
+
+PROLOG_JS = r"""
+let PROLOG_DATA = window.__PROLOG_DATA__ || null;
+const PROLOG_STATIC = !!window.__PROLOG_STATIC__;
+const PROLOG_INITIAL_MODE = window.__PROLOG_MODE__ ? 'prolog' : 'graph';
+function prologEsc(value) {
+  return String(value == null ? '' : value).replace(/[&<>"']/g, ch => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+  }[ch]));
+}
+function prologSetMode(mode) {
+  const graphView = document.getElementById('prolog-view-graph');
+  const prologView = document.getElementById('prolog-view-prolog');
+  const graphBtn = document.getElementById('prolog-mode-graph');
+  const prologBtn = document.getElementById('prolog-mode-prolog');
+  const badge = document.getElementById('prolog-mode-badge');
+  if (!graphView || !prologView) return;
+  graphView.hidden = mode !== 'graph';
+  prologView.hidden = mode !== 'prolog';
+  if (graphBtn) { graphBtn.classList.toggle('active', mode === 'graph'); graphBtn.setAttribute('aria-selected', mode === 'graph' ? 'true' : 'false'); }
+  if (prologBtn) { prologBtn.classList.toggle('active', mode === 'prolog'); prologBtn.setAttribute('aria-selected', mode === 'prolog' ? 'true' : 'false'); }
+  if (badge) badge.textContent = 'mode: ' + (mode === 'graph' ? 'graph-theoretic investigation' : 'Prolog');
+}
+function prologSummaryCards(data) {
+  const summary = (data && data.summary) || {};
+  const generated = (data && data.generated) || [];
+  const sourceAnswers = (data && data.source_answers) || [];
+  const cards = [
+    ['programs in corpus', summary.program_count != null ? summary.program_count : '—'],
+    ['examples', summary.example_count != null ? summary.example_count : sourceAnswers.length],
+    ['logically consistent', summary.consistent === false ? 'no' : 'yes'],
+    ['max depth', summary.max_depth != null ? summary.max_depth : '—'],
+    ['generated now', generated.length],
+    ['engine', summary.engine || (data && data.engine) || 'builtin Prolog subset']
+  ];
+  return '<div class="atlas-metrics">' + cards.map(item =>
+    '<div class="atlas-metric"><div class="k">' + prologEsc(item[0]) + '</div><div class="v">' + prologEsc(item[1]) + '</div></div>'
+  ).join('') + '</div>';
+}
+function prologAnswerTable(answers, title) {
+  const rows = (answers || []).map(item => {
+    const consistency = item.valid === false ? 'error' : '';
+    return '<tr class="' + (item.valid === false ? 'semantic-wrong' : '') + '">' +
+      '<td><code>' + prologEsc(item.query || item.query_text || '') + '</code></td>' +
+      '<td class="prolog-answer">' + prologEsc(item.answer || item.expected || 'error.') + '</td>' +
+      '<td><span class="atlas-badge">' + prologEsc(item.category || 'query') + '</span></td>' +
+      '<td class="num">' + prologEsc(item.steps != null ? item.steps : '—') + '</td>' +
+      '<td>' + (item.valid === false ? '<span class="badge bad">invalid</span>' : '<span class="badge ok">executed</span>') + '</td></tr>';
+  }).join('');
+  return '<div class="prolog-card"><h3>' + prologEsc(title || 'executed Prolog answers') + '</h3>' +
+    '<div style="overflow:auto"><table class="data"><thead><tr><th>query</th><th>Prolog answer</th><th>category</th><th>steps</th><th>status</th></tr></thead><tbody>' +
+    (rows || '<tr><td colspan="5" class="muted">no queries yet</td></tr>') + '</tbody></table></div></div>';
+}
+function prologPredictionTable(predictions) {
+  if (!predictions || !predictions.length) return '';
+  const rows = predictions.map(item =>
+    '<tr class="' + (item.correct ? '' : 'semantic-wrong') + '">' +
+    '<td><code>' + prologEsc(item.query || '') + '</code></td>' +
+    '<td class="prolog-answer">' + prologEsc(item.expected || '') + '</td>' +
+    '<td><code>' + prologEsc(String(item.prediction || '').trim() || '—') + '</code></td>' +
+    '<td>' + (item.correct ? '<span class="badge ok">correct</span>' : '<span class="badge bad">wrong</span>') + '</td></tr>'
+  ).join('');
+  return '<div class="prolog-card"><h3>Prolog execution vs model next-token prediction</h3>' +
+    '<div class="atlas-caption">Ground truth is the executed Prolog answer. The model only generates tokens after the query; a match means next-token prediction follows the logical output.</div>' +
+    '<div style="overflow:auto"><table class="data"><thead><tr><th>query</th><th>Prolog answer</th><th>model prediction</th><th>result</th></tr></thead><tbody>' + rows + '</tbody></table></div></div>';
+}
+function renderPrologGraph(data) {
+  const host = document.getElementById('prolog-graph-summary');
+  if (!host) return;
+  const summary = (data && data.summary) || {};
+  const source = (data && data.source_program) || '';
+  const facts = (source.match(/^kante\([^)]*\)\./gm) || []);
+  const atoms = new Set();
+  facts.forEach(line => {
+    const match = line.match(/kante\(([^,]+),\s*([^)]+)\)/);
+    if (match) { atoms.add(match[1].trim()); atoms.add(match[2].trim()); }
+  });
+  const dictionary = (data && (data.source_dictionary || summary.dictionary)) || {};
+  const map = dictionary.atoms || {};
+  const mapRows = Object.keys(map).slice(0, 12).map(atom =>
+    '<span class="atlas-badge">' + prologEsc(atom) + ' → ' + prologEsc(map[atom]) + '</span>'
+  ).join(' ');
+  host.innerHTML =
+    '<div class="atlas-metrics">' +
+      '<div class="atlas-metric"><div class="k">graph nodes</div><div class="v">' + atoms.size + '</div></div>' +
+      '<div class="atlas-metric"><div class="k">directed edges</div><div class="v">' + facts.length + '</div></div>' +
+      '<div class="atlas-metric"><div class="k">transitive rule</div><div class="v">pfad/2</div><div class="s">recursive reachability</div></div>' +
+      '<div class="atlas-metric"><div class="k">Prolog consistent</div><div class="v">' + (summary.consistent === false ? 'no' : 'yes') + '</div></div>' +
+    '</div>' +
+    '<div class="grid-compare-note">The graph-theoretic view studies the ontology as a graph (adjacency, distances, kNN, spectrum). The Prolog view turns the same acyclic edge relation into executable Horn clauses. Click “Switch to Prolog” or the Prolog button above to execute queries and compare them with model predictions.</div>' +
+    (mapRows ? '<div style="margin-top:10px">dictionary: ' + mapRows + '</div>' : '');
+}
+function renderPrologBundle(data) {
+  const host = document.getElementById('prolog-results');
+  if (!host) return;
+  if (!data) {
+    host.innerHTML = '<div class="atlas-empty">No Prolog context or ontology sidecar available for this data file.</div>';
+    return;
+  }
+  if (data.error) {
+    host.innerHTML = '<div class="grid-empty">' + prologEsc(data.error) + '</div>';
+    return;
+  }
+  if (data.custom && data.result) {
+    host.innerHTML = prologSummaryCards(data) +
+      prologAnswerTable([data.result], 'custom query execution') +
+      '<div class="prolog-card"><h3>program</h3><pre class="prolog-code">' + prologEsc(data.program || '') + '</pre></div>';
+    return;
+  }
+  const summary = data.summary || {};
+  const consistency = data.source_consistency || {};
+  const dictionary = data.source_dictionary || summary.dictionary || {};
+  const sourceProgram = data.source_program || '';
+  const sourceCard = '<div class="prolog-card"><h3>source program</h3>' +
+    '<div style="margin-bottom:7px"><span class="atlas-badge ' + (consistency.ok === false ? 'prolog-badge-bad' : 'prolog-badge-ok') + '">' +
+    (consistency.ok === false ? 'inconsistent' : 'valid · logically consistent') + '</span> ' +
+    '<span class="atlas-badge">acyclic: ' + (consistency.acyclic === false ? 'no' : 'yes') + '</span></div>' +
+    (sourceProgram ? '<pre class="prolog-code">' + prologEsc(sourceProgram) + '</pre>' : '<div class="muted">no source program</div>') +
+    '</div>';
+  const dictCard = '<div class="prolog-card"><h3>dictionary</h3>' +
+    '<div class="atlas-caption">Predicates, rules and the atom → concept mapping used by this program (simple names a, b, c, …).</div>' +
+    '<pre class="prolog-code">' + prologEsc(JSON.stringify(dictionary, null, 2)) + '</pre></div>';
+  const generated = (data.generated || []).map(item => {
+    const cons = item.consistency || {};
+    const rows = (item.answers || []).map(ans =>
+      '<tr><td><code>' + prologEsc(ans.query || '') + '</code></td><td class="prolog-answer">' + prologEsc(ans.answer || ans.expected || '') + '</td><td><span class="atlas-badge">' + prologEsc(ans.category || '') + '</span></td></tr>'
+    ).join('');
+    return '<div class="prolog-generated-card">' +
+      '<div class="prolog-generated-head"><span>program ' + prologEsc(item.id) + ' · seed ' + prologEsc(item.seed) + ' · depth ' + prologEsc(item.depth) + '</span>' +
+      '<span class="atlas-badge ' + (cons.ok === false ? 'prolog-badge-bad' : 'prolog-badge-ok') + '">' + (cons.ok === false ? 'inconsistent' : 'consistent') + '</span></div>' +
+      '<pre class="prolog-code">' + prologEsc(item.program || '') + '</pre>' +
+      '<div style="overflow:auto;margin-top:8px"><table class="data"><thead><tr><th>query</th><th>Prolog answer</th><th>category</th></tr></thead><tbody>' +
+      (rows || '<tr><td colspan="3" class="muted">no answers</td></tr>') + '</tbody></table></div></div>';
+  }).join('');
+  const generatedCard = '<div class="prolog-card" style="grid-column:1/-1"><h3>generated programs &amp; executed answers</h3>' +
+    '<div class="atlas-caption">Every program is freshly generated for the requested seed and depth, validated (acyclic facts, safe rules, no contradictions) and executed.</div>' +
+    (generated || '<div class="muted">Press “Generate &amp; execute” to create fresh valid Prolog programs and answer their queries.</div>') + '</div>';
+  host.innerHTML = prologSummaryCards(data) +
+    prologPredictionTable(data.predictions) +
+    '<div class="prolog-grid">' + sourceCard + dictCard + '</div>' +
+    prologAnswerTable(data.source_answers, 'executed answers for source program') +
+    generatedCard;
+}
+async function runPrologBundle() {
+  if (PROLOG_STATIC) return;
+  const status = document.getElementById('prolog-status');
+  const button = document.getElementById('prolog-run');
+  const host = document.getElementById('prolog-results');
+  const count = (document.getElementById('prolog-count') || {}).value || '3';
+  const seed = (document.getElementById('prolog-seed') || {}).value || '1337';
+  const depth = (document.getElementById('prolog-depth') || {}).value || '4';
+  const query = (document.getElementById('prolog-query') || {}).value || '';
+  if (host) host.innerHTML = '<div class="prolog-loading"><span class="atlas-spinner"></span> generating and executing Prolog programs …</div>';
+  if (button) { button.disabled = true; button.textContent = 'Executing …'; }
+  if (status) status.textContent = 'generating and executing …';
+  try {
+    const params = 'count=' + encodeURIComponent(count) +
+      '&seed=' + encodeURIComponent(seed) +
+      '&depth=' + encodeURIComponent(depth) +
+      (query ? '&query=' + encodeURIComponent(query) : '');
+    const res = await fetch('/prolog?' + params, { cache: 'no-store' });
+    const data = await res.json();
+    PROLOG_DATA = data;
+    renderPrologBundle(data);
+    renderPrologGraph(data);
+    if (status) status.textContent = data.error ? data.error : 'executed · ' + new Date().toLocaleTimeString();
+  } catch (err) {
+    if (host) host.innerHTML = '<div class="grid-empty">' + prologEsc(err.message) + '</div>';
+    if (status) status.textContent = 'Prolog execution failed';
+  } finally {
+    if (button) { button.disabled = false; button.textContent = 'Generate & execute'; }
+  }
+}
+function initPrologPanel() {
+  if (window.__prologPanelInit) return;
+  window.__prologPanelInit = true;
+  const graphBtn = document.getElementById('prolog-mode-graph');
+  const prologBtn = document.getElementById('prolog-mode-prolog');
+  const switchBtn = document.getElementById('prolog-switch-to-prolog');
+  const openAtlas = document.getElementById('prolog-open-atlas');
+  if (graphBtn) graphBtn.addEventListener('click', () => prologSetMode('graph'));
+  if (prologBtn) prologBtn.addEventListener('click', () => prologSetMode('prolog'));
+  if (switchBtn) switchBtn.addEventListener('click', () => prologSetMode('prolog'));
+  if (openAtlas) openAtlas.addEventListener('click', () => {
+    if (window.applyRoute) applyRoute('atlas', 'world', true);
+    else window.location.hash = '#atlas/world';
+  });
+  const runBtn = document.getElementById('prolog-run');
+  if (runBtn) runBtn.addEventListener('click', runPrologBundle);
+  if (PROLOG_STATIC) {
+    const note = document.getElementById('prolog-static-note');
+    if (note) note.hidden = false;
+    const controls = document.querySelectorAll('#prolog-view-prolog input, #prolog-view-prolog button');
+    controls.forEach(el => { el.disabled = true; });
+    const status = document.getElementById('prolog-status');
+    if (status) status.textContent = 'static snapshot';
+  }
+  prologSetMode(PROLOG_INITIAL_MODE);
+  renderPrologGraph(PROLOG_DATA);
+  if (PROLOG_DATA) renderPrologBundle(PROLOG_DATA);
+  else {
+    const host = document.getElementById('prolog-results');
+    if (host) host.innerHTML = '<div class="atlas-empty">No Prolog data embedded in this report.</div>';
+  }
+}
+if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', initPrologPanel);
+else initPrologPanel();
+setTimeout(initPrologPanel, 60);
+"""
+
+
+def _web_page(
+    sections: Dict[str, str],
+    live: bool,
+    static: bool = False,
+    atlas_data: Optional[Dict[str, Any]] = None,
+    server_guid: Optional[str] = None,
+    prolog_data: Optional[Dict[str, Any]] = None,
+    prolog_mode: bool = False,
+) -> str:
     def sec(section_id: str) -> str:
         return sections.get(section_id, "")
 
@@ -14585,6 +15263,7 @@ def _web_page(sections: Dict[str, str], live: bool, static: bool = False, atlas_
     data_group += tab("saved", "Saved")
     interpret_group = tab("atlas", "Latent Atlas")
     interpret_group += tab("braids", "Braid analysis")
+    interpret_group += tab("prolog", "Prolog")
     if not static:
         interpret_group += tab("grid", "Grid topology") + tab("milestones", "Milestones")
 
@@ -14686,12 +15365,15 @@ def _web_page(sections: Dict[str, str], live: bool, static: bool = False, atlas_
         + ATLAS_HTML +
         '</section>'
         + f'<section class="tab-pane" id="pane-braids"><div class="page-head"><h1>Braid analysis</h1><p>Tokens as strands moving through residual space, with layer as time.</p></div>{BRAID_HTML}</section>'
+        + f'<section class="tab-pane" id="pane-prolog"><div class="page-head"><h1>Prolog logic</h1><p>Switch from graph-theoretic investigation to valid, consistent Prolog programs — executed and predicted.</p></div>{PROLOG_HTML}</section>'
         + ('' if static else f'<section class="tab-pane" id="pane-grid"><div class="page-head"><h1>Grid topology</h1><p>Push a regular residual grid through selected blocks and inspect the topology that comes out.</p></div>{GRID_HTML}</section>')
         + ('' if static else f'<section class="tab-pane" id="pane-playground"><div class="page-head"><h1>Playground</h1><p>Try your own prompt against the live model snapshot.</p></div>{PLAYGROUND_HTML}</section>')
         + '</main>'
     )
 
-    scripts = f"<script>window.__WORLLM_VERSION__ = {json.dumps(CODE_VERSION)}; window.__WORLLM_SERVER_GUID__ = {json.dumps(server_guid or '')};</script>"
+    scripts = f"<script>window.__WORLLM_VERSION__ = {json.dumps(CODE_VERSION)}; window.__WORLLM_SERVER_GUID__ = {json.dumps(server_guid or '')}; window.__PROLOG_MODE__ = {json.dumps(bool(prolog_mode))}; window.__PROLOG_STATIC__ = {json.dumps(bool(static))};</script>"
+    if prolog_data is not None:
+        scripts += "<script>window.__PROLOG_DATA__ = " + json.dumps(prolog_data, ensure_ascii=True) + ";</script>"
     scripts += f"<script>{TABS_JS}</script>"
     scripts += f"<script>{SEARCH_JS}</script>"
     scripts += f"<script>{CHART_JS}</script>"
@@ -14701,6 +15383,7 @@ def _web_page(sections: Dict[str, str], live: bool, static: bool = False, atlas_
         scripts += "<script>window.__ATLAS_DATA__ = " + json.dumps(atlas_data, ensure_ascii=True) + ";</script>"
     scripts += f"<script>{ATLAS_JS}</script>"
     scripts += f"<script>{BRAID_JS}</script>"
+    scripts += f"<script>{PROLOG_JS}</script>"
     if not static:
         scripts += f"<script>{PLAYGROUND_JS}</script>"
         scripts += f"<script>{CONTROL_JS}</script>"
@@ -14714,7 +15397,7 @@ def _web_page(sections: Dict[str, str], live: bool, static: bool = False, atlas_
         "<link rel='stylesheet' href='https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.css'>"
         "<script defer src='https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.js'></script>"
         f"<title>{'worldllm report' if static else 'worldllm live'}</title>"
-        f"<style>{WEB_CSS}{ATLAS_CSS}{EXTRA_CSS}{POLISH_CSS}{ETA_CSS}{QUALITY_CSS}{BRAID_CSS}{GIT_CSS}</style></head><body>"
+        f"<style>{WEB_CSS}{ATLAS_CSS}{EXTRA_CSS}{POLISH_CSS}{ETA_CSS}{QUALITY_CSS}{BRAID_CSS}{GIT_CSS}{PROLOG_CSS}</style></head><body>"
         '<div class="app">'
         + sidebar
         + '<div class="main">'
@@ -14799,7 +15482,12 @@ class LiveWebDashboard:
         self.tokenizer = tokenizer
         self.params = params
         self.params_snapshot = {key: value.copy() for key, value in params.items()}
-        self.semantic_context = build_semantic_context(data_path)
+        self.prolog_context = None
+        if getattr(train_config, "prolog", False) or prolog_world.is_prolog_path(data_path):
+            self.prolog_context = prolog_world.load_prolog_context(data_path)
+        self.semantic_context = (
+            None if self.prolog_context is not None else build_semantic_context(data_path)
+        )
         self._state: Dict[str, Any] = {}
         self._manual_examples = None
         self._manual_examples_step = None
@@ -14932,11 +15620,54 @@ class LiveWebDashboard:
                 "server_guid": self.server_guid,
             }
 
+    def _prolog_page_bundle(self) -> Optional[Dict[str, Any]]:
+        try:
+            context = self.prolog_context
+            if context is None and self.semantic_context is not None and self.semantic_context.ontology is not None:
+                program = prolog_world.program_from_ontology(self.semantic_context.ontology.nodes)
+                queries = prolog_world.default_queries(program)
+                answers = prolog_world.answer_program_queries(program, queries=queries)
+                return {
+                    "mode": "prolog",
+                    "summary": {
+                        "mode": "prolog",
+                        "program_count": 1,
+                        "example_count": len(answers),
+                        "consistent": bool(program.get("consistency", {}).get("ok")),
+                        "max_depth": program.get("depth", 0),
+                        "engine": "builtin definite-clause Prolog subset",
+                        "dictionary": program.get("dictionary", {}),
+                    },
+                    "source_program": program["program"],
+                    "source_program_id": 0,
+                    "source_dictionary": program.get("dictionary", {}),
+                    "source_consistency": program.get("consistency", {}),
+                    "source_answers": answers,
+                    "generated": [],
+                    "queries": [],
+                    "engine": "builtin definite-clause Prolog subset",
+                    "predictions": [],
+                }
+            if context is None:
+                return None
+            bundle = prolog_world.bundle_from_context(context, count=3, seed=1337, depth=4)
+            bundle.setdefault("predictions", [])
+            return bundle
+        except Exception:
+            return None
+
     def page_html(self) -> str:
         with self._lock:
             sections = dict(self._sections)
             live = self._live
-        return _web_page(sections, live=live, static=False, server_guid=self.server_guid)
+        return _web_page(
+            sections,
+            live=live,
+            static=False,
+            server_guid=self.server_guid,
+            prolog_data=self._prolog_page_bundle(),
+            prolog_mode=bool(getattr(self.train_config, "prolog", False)),
+        )
 
     def static_html(self) -> str:
         with self._lock:
@@ -14948,7 +15679,14 @@ class LiveWebDashboard:
             atlas_data = self.atlas()
         except Exception:
             atlas_data = None
-        return _web_page(sections, live=False, static=True, atlas_data=atlas_data)
+        return _web_page(
+            sections,
+            live=False,
+            static=True,
+            atlas_data=atlas_data,
+            prolog_data=self._prolog_page_bundle(),
+            prolog_mode=bool(getattr(self.train_config, "prolog", False)),
+        )
 
     def _load_saved_predictions(self) -> List[Dict[str, Any]]:
         if not self.saved_path.exists():
@@ -15011,30 +15749,53 @@ class LiveWebDashboard:
             step = state.get("step", 0)
         if not state:
             return self.snapshot()
+        prolog_context = self.prolog_context
         seed = int(time.time() * 1000) & 0x7FFFFFFF
-        prompts = build_prompt_examples(
-            context, max(1, self.train_config.sample_count)
-        ) or DEFAULT_PROMPTS[: max(1, self.train_config.sample_count)]
-        examples = generate_examples(
-            params,
-            config,
-            tokenizer,
-            prompts,
-            self.train_config.sample_max_words,
-            self.train_config.sample_temperature,
-            self.train_config.sample_top_k,
-            seed,
-            context=context,
-        )
-        if context is not None:
-            quality_tests = build_quality_tests(
-                context, self.train_config.quality_count
+        if prolog_context is not None:
+            prompts = build_prolog_prompt_examples(
+                prolog_context, max(1, self.train_config.sample_count)
             )
-            semantic_results, semantic_accuracy = run_semantic_check(
-                params, config, tokenizer, context, seed=seed, tests=quality_tests
+            examples = generate_prolog_examples(
+                params,
+                config,
+                tokenizer,
+                prolog_context,
+                prompts,
+                self.train_config.sample_max_words,
+                self.train_config.sample_temperature,
+                self.train_config.sample_top_k,
+                seed,
+            )
+            quality_tests = build_prolog_quality_tests(
+                prolog_context, self.train_config.quality_count
+            )
+            semantic_results, semantic_accuracy = run_prolog_semantic_check(
+                params, config, tokenizer, prolog_context, seed=seed, tests=quality_tests
             )
         else:
-            semantic_results, semantic_accuracy = [], 0.0
+            prompts = build_prompt_examples(
+                context, max(1, self.train_config.sample_count)
+            ) or DEFAULT_PROMPTS[: max(1, self.train_config.sample_count)]
+            examples = generate_examples(
+                params,
+                config,
+                tokenizer,
+                prompts,
+                self.train_config.sample_max_words,
+                self.train_config.sample_temperature,
+                self.train_config.sample_top_k,
+                seed,
+                context=context,
+            )
+            if context is not None:
+                quality_tests = build_quality_tests(
+                    context, self.train_config.quality_count
+                )
+                semantic_results, semantic_accuracy = run_semantic_check(
+                    params, config, tokenizer, context, seed=seed, tests=quality_tests
+                )
+            else:
+                semantic_results, semantic_accuracy = [], 0.0
         with self._lock:
             self._manual_examples = examples
             self._manual_examples_step = step
@@ -15189,11 +15950,14 @@ class LiveWebDashboard:
         model_config = ModelConfig(**_filter_dataclass(ModelConfig, payload["model_config"]))
         tokenizer = WordTokenizer.from_dict(payload["tokenizer"])
         context = self.semantic_context or build_semantic_context(self.data_path)
+        prolog_context = self.prolog_context
         rng = np.random.default_rng()
         continuation, words = generate_for_prompt(
             params, model_config, tokenizer, prompt, max_words, temperature, top_k, rng
         )
-        if context is not None:
+        if prolog_context is not None:
+            overall, summary, clauses = evaluate_prolog_live(prolog_context, prompt, continuation)
+        elif context is not None:
             overall, summary, clauses = evaluate_text(prompt, continuation, context)
         else:
             overall, summary, clauses = False, "no ontology context", []
@@ -15235,7 +15999,10 @@ class LiveWebDashboard:
         return atlas
 
     def ontology_prompts(self, limit: int = 12) -> Dict[str, Any]:
-        prompts = build_prompt_examples(self.semantic_context, max(1, min(50, int(limit))))
+        count = max(1, min(50, int(limit)))
+        if self.prolog_context is not None:
+            return {"prompts": build_prolog_prompt_examples(self.prolog_context, count)}
+        prompts = build_prompt_examples(self.semantic_context, count)
         return {"prompts": prompts}
 
     def random_sequences(
@@ -15245,12 +16012,27 @@ class LiveWebDashboard:
         max_clauses: int = 2,
         max_words: int = 4,
         temperature: float = 0.7,
+        prolog_depth: int = 8,
     ) -> Dict[str, Any]:
         with self._lock:
             params = {key: value.copy() for key, value in self.params_snapshot.items()}
             config = self.model_config
             tokenizer = self.tokenizer
             context = self.semantic_context
+            prolog_context = self.prolog_context
+        if prolog_context is not None:
+            return run_prolog_random_check(
+                params,
+                config,
+                tokenizer,
+                prolog_context,
+                count=max(1, min(100, int(count))),
+                seed=seed,
+                max_depth=max(1, min(22, int(prolog_depth))),
+                max_words=max(1, min(24, int(max_words))),
+                temperature=max(0.0, min(2.0, float(temperature))),
+                top_k=5,
+            )
         if context is None or context.ontology is None:
             return {"error": "no ontology sidecar/context available"}
         return run_random_sequence_check(
@@ -15264,6 +16046,130 @@ class LiveWebDashboard:
             max_words=max(1, min(24, int(max_words))),
             temperature=max(0.0, min(2.0, float(temperature))),
         )
+
+    def _attach_prolog_predictions(self, bundle: Dict[str, Any]) -> Dict[str, Any]:
+        try:
+            with self._lock:
+                params = {key: value.copy() for key, value in self.params_snapshot.items()}
+                config = self.model_config
+                tokenizer = self.tokenizer
+            if not params or tokenizer.mode != "prolog":
+                bundle["predictions"] = []
+                return bundle
+            pairs: List[Tuple[str, Dict[str, Any]]] = []
+            source_program = str(bundle.get("source_program") or "")
+            for answer_item in (bundle.get("source_answers") or [])[:4]:
+                pairs.append((source_program, answer_item))
+            for generated in (bundle.get("generated") or [])[:1]:
+                for answer_item in (generated.get("answers") or [])[:2]:
+                    pairs.append((str(generated.get("program") or ""), answer_item))
+            predictions: List[Dict[str, Any]] = []
+            for index, (program_text, answer_item) in enumerate(pairs):
+                query_text = answer_item.get("query") or answer_item.get("query_text")
+                expected = answer_item.get("answer") or answer_item.get("expected") or ""
+                if not program_text or not query_text:
+                    continue
+                prompt = f"{program_text}\n?- {query_text}.\n"
+                rng = np.random.default_rng(1337 + index)
+                continuation, words = generate_for_prompt(
+                    params,
+                    config,
+                    tokenizer,
+                    prompt,
+                    max_words=12,
+                    temperature=0.0,
+                    top_k=0,
+                    rng=rng,
+                )
+                ok, rule = prolog_world.check_answer(str(expected), continuation)
+                predictions.append({
+                    "query": query_text,
+                    "expected": expected,
+                    "prediction": continuation.strip(),
+                    "words": words,
+                    "correct": bool(ok),
+                    "rule": rule,
+                })
+            bundle["predictions"] = predictions
+        except Exception:
+            bundle["predictions"] = []
+        return bundle
+
+    def prolog_bundle(
+        self,
+        count: int = 5,
+        seed: Optional[int] = None,
+        depth: int = 4,
+        query: Optional[str] = None,
+        program: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        use_seed = int(seed) if seed is not None else 1337
+        if program:
+            if not query:
+                return {"error": "a query is required when a custom program is supplied"}
+            result = prolog_world.answer_query(program, query)
+            return self._attach_prolog_predictions({
+                "mode": "prolog",
+                "custom": True,
+                "program": program,
+                "query": query,
+                "result": result,
+                "consistency": prolog_world.validate_program(program),
+            })
+        context = self.prolog_context
+        if context is not None:
+            return self._attach_prolog_predictions(prolog_world.bundle_from_context(
+                context,
+                count=max(1, min(20, int(count))),
+                seed=use_seed,
+                depth=max(1, min(22, int(depth))),
+                query=(query or None),
+            ))
+        if self.semantic_context is not None and self.semantic_context.ontology is not None:
+            program_info = prolog_world.program_from_ontology(self.semantic_context.ontology.nodes)
+            queries = [query] if query else prolog_world.default_queries(program_info)
+            answers = prolog_world.answer_program_queries(
+                program_info, queries=queries, include_binding=not bool(query)
+            )
+            generated = []
+            for item in prolog_world.generate_programs(
+                count=max(1, min(20, int(count))), seed=use_seed, depth=max(1, min(22, int(depth)))
+            ):
+                generated.append({
+                    "id": item["id"],
+                    "seed": item["seed"],
+                    "depth": item["depth"],
+                    "nodes": item["nodes"],
+                    "edges": item["edges"],
+                    "program": item["program"],
+                    "dictionary": item["dictionary"],
+                    "consistency": item["consistency"],
+                    "answers": prolog_world.answer_program_queries(
+                        item, queries=[query] if query else None,
+                        include_binding=not bool(query),
+                    ),
+                })
+            return self._attach_prolog_predictions({
+                "mode": "prolog",
+                "summary": {
+                    "mode": "prolog",
+                    "program_count": 1,
+                    "example_count": len(answers),
+                    "consistent": bool(program_info.get("consistency", {}).get("ok")),
+                    "max_depth": program_info.get("depth", 0),
+                    "engine": "builtin definite-clause Prolog subset",
+                    "dictionary": program_info.get("dictionary", {}),
+                },
+                "source_program": program_info["program"],
+                "source_program_id": 0,
+                "source_dictionary": program_info.get("dictionary", {}),
+                "source_consistency": program_info.get("consistency", {}),
+                "source_answers": answers,
+                "generated": generated,
+                "queries": [query] if query else [],
+                "engine": "builtin definite-clause Prolog subset",
+            })
+        return {"error": "no Prolog context or ontology available"}
 
     def grid_info(self) -> Dict[str, Any]:
         labels = _atlas_layer_labels(self.model_config)
@@ -15421,11 +16327,15 @@ class LiveWebDashboard:
             config = self.model_config
             tokenizer = self.tokenizer
             context = self.semantic_context
+            prolog_context = self.prolog_context
         if not params:
             return {"error": "model is not ready yet"}
         max_words = max(1, min(64, int(max_words)))
         temperature = max(0.0, min(2.0, float(temperature)))
-        check_only = bool(re.search(r"[.!?]$", prompt))
+        check_only = bool(re.search(r"[.!?]$", prompt)) and prolog_context is None
+        generation_prompt = prompt
+        if prolog_context is not None and "?-" in prompt and not prompt.endswith("\n"):
+            generation_prompt = prompt + "\n"
         rng = np.random.default_rng()
         trace = None
         if check_only:
@@ -15433,7 +16343,7 @@ class LiveWebDashboard:
             words = 0
         elif with_trace:
             trace = _trace_prediction(
-                params, config, tokenizer, prompt, max_words, temperature, top_k, rng
+                params, config, tokenizer, generation_prompt, max_words, temperature, top_k, rng
             )
             continuation = trace["continuation"]
             words = sum(1 for token in trace["tokens"] if tokenizer.is_word_token(token))
@@ -15442,14 +16352,16 @@ class LiveWebDashboard:
                 params,
                 config,
                 tokenizer,
-                prompt,
+                generation_prompt,
                 max_words,
                 temperature,
                 top_k,
                 rng,
             )
         full_text = (prompt + " " + continuation).strip()
-        if context is not None:
+        if prolog_context is not None:
+            overall, summary, clauses = evaluate_prolog_live(prolog_context, generation_prompt, continuation)
+        elif context is not None:
             overall, summary, clauses = evaluate_text(prompt, continuation, context)
         else:
             overall, summary, clauses = False, "no ontology context", []
@@ -15473,7 +16385,14 @@ class LiveWebDashboard:
         }
         if trace is not None:
             result["trace"] = trace
-        result["branches"] = [] if check_only else _branch_preview(params, config, tokenizer, prompt, width=5, depth=2)
+        if check_only:
+            result["branches"] = []
+        elif prolog_context is not None:
+            result["branches"] = predict_top_prolog_tokens(
+                params, config, tokenizer, generation_prompt, k=5
+            )
+        else:
+            result["branches"] = _branch_preview(params, config, tokenizer, prompt, width=5, depth=2)
         return result
 
     def start(self, port: int = 8765, host: str = "0.0.0.0") -> str:
@@ -15614,15 +16533,46 @@ class LiveWebDashboard:
                     except ValueError:
                         temperature = 0.7
                     try:
+                        prolog_depth = int(query.get("prolog_depth", ["8"])[0])
+                    except ValueError:
+                        prolog_depth = 8
+                    try:
                         result = dashboard.random_sequences(
                             count=count,
                             seed=seed,
                             max_clauses=max_clauses,
                             max_words=max_words,
                             temperature=temperature,
+                            prolog_depth=prolog_depth,
                         )
                     except Exception as exc:
                         result = {"error": f"random sequence test failed: {exc}"}
+                    body = json.dumps(result, ensure_ascii=True)
+                    ctype = "application/json"
+                elif parsed.path in ("/prolog", "/prolog_generate"):
+                    query = parse_qs(parsed.query)
+                    try:
+                        count = int(query.get("count", ["5"])[0])
+                    except ValueError:
+                        count = 5
+                    raw_seed = query.get("seed", [""])[0]
+                    try:
+                        seed = int(raw_seed) if raw_seed != "" else None
+                    except ValueError:
+                        seed = None
+                    try:
+                        depth = int(query.get("depth", ["4"])[0])
+                    except ValueError:
+                        depth = 4
+                    prolog_query = query.get("query", [""])[0] or None
+                    custom_program = query.get("program", [""])[0] or None
+                    try:
+                        result = dashboard.prolog_bundle(
+                            count=count, seed=seed, depth=depth,
+                            query=prolog_query, program=custom_program,
+                        )
+                    except Exception as exc:
+                        result = {"error": f"Prolog execution failed: {exc}"}
                     body = json.dumps(result, ensure_ascii=True)
                     ctype = "application/json"
                 elif parsed.path == "/grid_info":
@@ -15771,6 +16721,17 @@ class LiveWebDashboard:
                         response = dashboard.save_manual_milestone(payload.get("name"))
                     except Exception as exc:
                         response = {"error": f"milestone save failed: {exc}"}
+                elif parsed.path in ("/prolog", "/prolog_query"):
+                    try:
+                        response = dashboard.prolog_bundle(
+                            count=int(payload.get("count", 5)),
+                            seed=payload.get("seed"),
+                            depth=int(payload.get("depth", 4)),
+                            query=payload.get("query"),
+                            program=payload.get("program"),
+                        )
+                    except Exception as exc:
+                        response = {"error": f"Prolog execution failed: {exc}"}
                 else:
                     self.send_error(404)
                     return
@@ -16207,6 +17168,10 @@ def make_train_config(args: argparse.Namespace, dtype_name: str) -> TrainConfig:
         train_forever=args.train_forever,
         early_stop_patience=args.early_stop_patience,
         no_continue_prompt=args.no_continue_prompt,
+        prolog=bool(getattr(args, "prolog", False)),
+        prolog_depth=max(1, int(getattr(args, "prolog_depth", 8))),
+        prolog_programs=max(1, int(getattr(args, "prolog_programs", 80))),
+        prolog_queries=max(1, int(getattr(args, "prolog_queries", 3))),
     )
 
 
@@ -16339,9 +17304,63 @@ def run_training(args: argparse.Namespace) -> None:
     if args.run == "auto":
         args.run = next_run_id(out_dir)
         console.print(f"[cyan]Auto-selected run id: {args.run}[/]")
+    prolog_requested = bool(getattr(args, "prolog", False))
+    if prolog_requested and args.tokenizer != "prolog":
+        console.print(
+            "[cyan]Prolog mode:[/] switching tokenizer to 'prolog' "
+            "(case-preserving Prolog tokens)"
+        )
+        args.tokenizer = "prolog"
     validate_train_args(args)
     run_dir = out_dir / f"run_{args.run}"
     data_path = pathlib.Path(args.data).expanduser().resolve()
+    if prolog_requested and not args.resume and not cli_flag_present("--data"):
+        prolog_data_path = out_dir / f"prolog_corpus_run_{args.run}.pl"
+        if (
+            not prolog_data_path.exists()
+            or not prolog_world.prolog_sidecar_for(prolog_data_path).exists()
+        ):
+            written = prolog_world.write_prolog_corpus(
+                prolog_data_path,
+                count=max(1, int(getattr(args, "prolog_programs", 80))),
+                seed=int(getattr(args, "seed", 1337)),
+                max_depth=max(1, int(getattr(args, "prolog_depth", 8))),
+                queries_per_program=max(1, int(getattr(args, "prolog_queries", 3))),
+            )
+            console.print(
+                f"[cyan]Prolog corpus generated:[/] {written['programs']} programs · "
+                f"{written['examples']} query/answer examples · {written['bytes']:,} bytes"
+            )
+        data_path = prolog_data_path.resolve()
+        console.print(f"[cyan]Prolog mode:[/] using generated Prolog corpus {data_path}")
+    elif prolog_requested and not args.resume:
+        if not prolog_world.is_prolog_path(data_path):
+            ontology = load_semantic_ontology(data_path)
+            if ontology is not None:
+                prolog_data_path = out_dir / f"prolog_corpus_run_{args.run}.pl"
+                if (
+                    not prolog_data_path.exists()
+                    or not prolog_world.prolog_sidecar_for(prolog_data_path).exists()
+                ):
+                    written = prolog_world.write_prolog_corpus_from_ontology(
+                        prolog_data_path,
+                        ontology.nodes,
+                        count=max(1, int(getattr(args, "prolog_programs", 80))),
+                        seed=int(getattr(args, "seed", 1337)),
+                        max_depth=max(1, int(getattr(args, "prolog_depth", 8))),
+                        queries_per_program=max(1, int(getattr(args, "prolog_queries", 3))),
+                    )
+                    console.print(
+                        f"[cyan]Prolog corpus from ontology:[/] {written['programs']} programs · "
+                        f"{written['examples']} query/answer examples · {written['bytes']:,} bytes"
+                    )
+                data_path = prolog_data_path.resolve()
+                console.print(f"[cyan]Prolog mode:[/] converted ontology to Prolog corpus {data_path}")
+            else:
+                raise UserError(
+                    f"Prolog mode needs a Prolog corpus (.pl) or an ontology sidecar: {data_path}",
+                    "Omit --data to generate a fresh Prolog corpus automatically, or pass a .pl file.",
+                )
     if args.resume:
         model_config = ModelConfig(**_filter_dataclass(ModelConfig, resume_payload["model_config"]))
         train_config = TrainConfig(**_filter_dataclass(TrainConfig, resume_payload["train_config"]))
@@ -16350,7 +17369,14 @@ def run_training(args: argparse.Namespace) -> None:
             train_config.train_forever = True
         if args.early_stop_patience > 0:
             train_config.early_stop_patience = args.early_stop_patience
+        if prolog_requested:
+            train_config.prolog = True
         tokenizer = WordTokenizer.from_dict(resume_payload["tokenizer"])
+        if train_config.prolog and tokenizer.mode != "prolog":
+            raise UserError(
+                "Cannot resume a non-Prolog run in Prolog mode.",
+                "Start a new run with --prolog instead of resuming this run.",
+            )
         config_path = run_dir / "config.json"
         if args.data == str(DEFAULT_DATA) and config_path.exists():
             try:
@@ -16417,13 +17443,34 @@ def run_training(args: argparse.Namespace) -> None:
         )
         train_config = make_train_config(args, dtype_name)
 
+    if getattr(args, "prolog", False):
+        train_config.prolog = True
+    if train_config.prolog:
+        if not tokenizer.mode == "prolog" and resume_payload is None:
+            tokenizer = WordTokenizer.from_text(read_data_text(data_path), mode="prolog")
+        if not data_path.exists() and not train_config.prolog_programs:
+            train_config.prolog_programs = 80
+        if not data_path.exists() or not prolog_world.prolog_sidecar_for(data_path).exists():
+            if train_config.prolog:
+                written = prolog_world.write_prolog_corpus(
+                    data_path,
+                    count=max(1, int(getattr(train_config, "prolog_programs", 80))),
+                    seed=int(getattr(train_config, "seed", 1337)),
+                    max_depth=max(1, int(getattr(train_config, "prolog_depth", 8))),
+                    queries_per_program=max(1, int(getattr(train_config, "prolog_queries", 3))),
+                )
+                console.print(
+                    f"[cyan]Prolog corpus regenerated:[/] {written['path']} "
+                    f"({written['programs']} programs, {written['examples']} examples)"
+                )
     train_config.device = device_name
     train_config.dtype = dtype_name
     train_config.no_plot = args.no_plot
     token_weights = token_weight_vector(tokenizer) if train_config.content_loss else None
 
     text = read_data_text(data_path)
-    if train_config.curriculum:
+    prolog_data_stream = train_config.prolog or prolog_world.is_prolog_path(data_path)
+    if train_config.curriculum and not prolog_data_stream:
         train_data, val_data = build_curriculum_data(
             text, tokenizer, seed=train_config.seed
         )
@@ -16431,7 +17478,16 @@ def run_training(args: argparse.Namespace) -> None:
             "[dim]Curriculum enabled: simple sentences first, long combinations later.[/]"
         )
     else:
-        train_data, val_data = encode_and_split(text, tokenizer)
+        if prolog_data_stream and train_config.curriculum:
+            console.print(
+                "[dim]Prolog mode: curriculum disabled so programs, queries and answers "
+                "stay in their real sequential order.[/]"
+            )
+        train_data, val_data = (
+            encode_prolog_split(text, tokenizer, model_config.block_size)
+            if prolog_data_stream
+            else encode_and_split(text, tokenizer)
+        )
     if len(train_data) <= model_config.block_size + 1:
         raise UserError(
             f"Training split has only {len(train_data)} tokens but block size is {model_config.block_size}.",
@@ -16443,17 +17499,38 @@ def run_training(args: argparse.Namespace) -> None:
             "Lower --block-size or use a larger data file.",
         )
 
-    semantic_context = build_semantic_context(data_path)
-    if semantic_context is None:
-        console.print("[dim]Semantic check: no ontology sidecar for this data file.[/]")
-    quality_tests = build_quality_tests(semantic_context, train_config.quality_count)
-    console.print(
-        f"[dim]Content-quality check: {len(quality_tests)} sentences "
-        f"(target --quality-count {train_config.quality_count}).[/]"
-    )
+    prolog_context = None
+    semantic_context = None
+    if train_config.prolog or prolog_world.is_prolog_path(data_path):
+        prolog_context = prolog_world.load_prolog_context(data_path)
+    if prolog_context is not None:
+        semantic_context = None
+        summary = prolog_context.summary_dict()
+        console.print(
+            f"[cyan]Prolog mode active:[/] {summary['program_count']} programs · "
+            f"{summary['example_count']} query/answer examples · "
+            f"max depth {summary['max_depth']} · "
+            f"{'logically consistent' if summary['consistent'] else 'INCONSISTENT'} · "
+            f"dictionary {len(summary.get('dictionary', {}).get('atoms', {}))} program maps"
+        )
+        quality_tests = build_prolog_quality_tests(prolog_context, train_config.quality_count)
+        console.print(
+            f"[dim]Prolog quality check: {len(quality_tests)} executed queries "
+            f"(target --quality-count {train_config.quality_count}); "
+            "ground truth comes from real Prolog resolution.[/]"
+        )
+    else:
+        semantic_context = build_semantic_context(data_path)
+        if semantic_context is None:
+            console.print("[dim]Semantic check: no ontology sidecar for this data file.[/]")
+        quality_tests = build_quality_tests(semantic_context, train_config.quality_count)
+        console.print(
+            f"[dim]Content-quality check: {len(quality_tests)} sentences "
+            f"(target --quality-count {train_config.quality_count}).[/]"
+        )
 
     def training_batch(step_index: int):
-        if train_config.curriculum:
+        if train_config.curriculum and not prolog_data_stream:
             fraction = 0.2 + 0.8 * min(1.0, step_index / max(1, train_config.steps))
             return get_curriculum_batch(
                 train_data,
@@ -16561,6 +17638,27 @@ def run_training(args: argparse.Namespace) -> None:
         tokenizer,
         extra=extra_config,
     )
+    if train_config.prolog:
+        prolog_bundle = ensure_prolog_run_artifacts(
+            run_dir, train_config, prolog_context, semantic_context, data_path
+        )
+        if prolog_bundle is not None:
+            console.print(
+                f"[green]Prolog dict written:[/] {prolog_bundle.get('dictionary_path')} "
+                f"(consistent={prolog_bundle.get('consistent')})"
+            )
+            if prolog_bundle.get("source_program"):
+                console.print(
+                    Panel(
+                        Text(str(prolog_bundle["source_program"]).rstrip() + "\n% answers: " + ", ".join(
+                            f"{item.get('query')} -> {item.get('answer')}"
+                            for item in (prolog_bundle.get("source_answers") or [])[:4]
+                        )),
+                        title="[bold cyan]Prolog source program (live mode)[/]",
+                        border_style="cyan",
+                        box=box.ROUNDED,
+                    )
+                )
 
     torch_trainer = None
     if backend == "torch":
@@ -16643,23 +17741,42 @@ def run_training(args: argparse.Namespace) -> None:
             count += 1
         return total / count if count else None
 
+    web_holder: Dict[str, Any] = {"web": None}
+
     def do_sample(step: int) -> List[Tuple[str, str, int, bool, str]]:
-        if web.reload_requested and not getattr(args, "no_auto_reload", False):
+        current_web = web_holder.get("web")
+        if current_web is not None and current_web.reload_requested and not getattr(args, "no_auto_reload", False):
             perform_auto_reload(step, "reload requested")
-        prompts = build_prompt_examples(
-            semantic_context, max(1, train_config.sample_count)
-        ) or DEFAULT_PROMPTS[: max(1, train_config.sample_count)]
-        results = generate_examples(
-            params,
-            model_config,
-            tokenizer,
-            prompts,
-            train_config.sample_max_words,
-            train_config.sample_temperature,
-            train_config.sample_top_k,
-            train_config.seed + step,
-            context=semantic_context,
-        )
+        if prolog_context is not None:
+            prompts = build_prolog_prompt_examples(
+                prolog_context, max(1, train_config.sample_count)
+            )
+            results = generate_prolog_examples(
+                params,
+                model_config,
+                tokenizer,
+                prolog_context,
+                prompts,
+                train_config.sample_max_words,
+                train_config.sample_temperature,
+                train_config.sample_top_k,
+                train_config.seed + step,
+            )
+        else:
+            prompts = build_prompt_examples(
+                semantic_context, max(1, train_config.sample_count)
+            ) or DEFAULT_PROMPTS[: max(1, train_config.sample_count)]
+            results = generate_examples(
+                params,
+                model_config,
+                tokenizer,
+                prompts,
+                train_config.sample_max_words,
+                train_config.sample_temperature,
+                train_config.sample_top_k,
+                train_config.seed + step,
+                context=semantic_context,
+            )
         samples_path.parent.mkdir(parents=True, exist_ok=True)
         with samples_path.open("a", encoding="utf-8") as handle:
             handle.write(f"\n[step {step}] {now()}\n")
@@ -16682,8 +17799,18 @@ def run_training(args: argparse.Namespace) -> None:
         return results
 
     def do_semantic_check(step: int):
-        if web.reload_requested and not getattr(args, "no_auto_reload", False):
+        current_web = web_holder.get("web")
+        if current_web is not None and current_web.reload_requested and not getattr(args, "no_auto_reload", False):
             perform_auto_reload(step, "reload requested")
+        if prolog_context is not None:
+            return run_prolog_semantic_check(
+                params,
+                model_config,
+                tokenizer,
+                prolog_context,
+                seed=train_config.seed + step,
+                tests=quality_tests,
+            )
         if semantic_context is None:
             return [], 0.0
         return run_semantic_check(
@@ -16695,13 +17822,18 @@ def run_training(args: argparse.Namespace) -> None:
             tests=quality_tests,
         )
 
+    initial_prompts = (
+        build_prolog_prompt_examples(prolog_context)
+        if prolog_context is not None
+        else (build_prompt_examples(semantic_context) or DEFAULT_PROMPTS)
+    )
     dashboard = Dashboard(
         run_label=args.run,
         model_config=model_config,
         train_config=train_config,
         dtype_name=dtype_name,
         total_params=param_count(params),
-        prompts=build_prompt_examples(semantic_context) or DEFAULT_PROMPTS,
+        prompts=initial_prompts,
         params=params,
         data_label=data_path.name,
         tokenizer_mode=tokenizer.mode,
@@ -16756,6 +17888,12 @@ def run_training(args: argparse.Namespace) -> None:
         web.train_config = train_config
         web.tokenizer = tokenizer
         web.params = params
+        web.prolog_context = prolog_world.load_prolog_context(data_path) if (
+            train_config.prolog or prolog_world.is_prolog_path(data_path)
+        ) else None
+        web.semantic_context = (
+            None if web.prolog_context is not None else build_semantic_context(data_path)
+        )
     else:
         web = LiveWebDashboard(
             run_id=args.run,
@@ -16769,6 +17907,7 @@ def run_training(args: argparse.Namespace) -> None:
         if not args.no_web:
             web.start(args.web_port, getattr(args, "web_host", "0.0.0.0"))
         _ACTIVE_WEB = web
+    web_holder["web"] = web
     dashboard.web_url = web.url
     if os.environ.get("WORLDLLM_RELOADED") == "1":
         console.print(
@@ -17462,6 +18601,30 @@ def run_sample(args: argparse.Namespace) -> None:
         )
         return
     data_path = data_path_for_run(run_dir)
+    prolog_context = (
+        prolog_world.load_prolog_context(data_path)
+        if data_path.exists() and (getattr(train_config, "prolog", False) or prolog_world.is_prolog_path(data_path))
+        else None
+    )
+    if prolog_context is not None:
+        prompts = (
+            list(args.prompt)
+            if args.prompt
+            else build_prolog_prompt_examples(prolog_context, args.count)
+        )
+        examples = generate_prolog_examples(
+            params,
+            model_config,
+            tokenizer,
+            prolog_context,
+            prompts,
+            args.max_words,
+            args.temperature,
+            args.top_k,
+            args.seed,
+        )
+        print_sample_table(examples, title=f"run {args.run} Prolog samples")
+        return
     semantic_context = build_semantic_context(data_path) if data_path.exists() else None
     prompts = (
         list(args.prompt)
@@ -17633,7 +18796,11 @@ def run_eval(args: argparse.Namespace) -> None:
     if not data_path.exists():
         data_path = pathlib.Path(payload.get("data", DEFAULT_DATA))
     text = read_data_text(data_path)
-    _, val_data = encode_and_split(text, tokenizer)
+    prolog_eval = getattr(train_config, "prolog", False) or prolog_world.is_prolog_path(data_path)
+    if prolog_eval:
+        _, val_data = encode_prolog_split(text, tokenizer, model_config.block_size)
+    else:
+        _, val_data = encode_and_split(text, tokenizer)
     rng = np.random.default_rng(train_config.seed + 999)
     total = 0.0
     count = 0
@@ -17689,17 +18856,36 @@ def run_test_suite(args: argparse.Namespace) -> None:
     data_path = _resolve_run_data_path(run_dir, payload, args.data)
     if not data_path.exists():
         data_path = pathlib.Path(DEFAULT_DATA)
-    context = build_semantic_context(data_path)
-    tests = build_quality_tests(context, args.quality_count)
-    results, accuracy = run_semantic_check(
-        params,
-        model_config,
-        tokenizer,
-        context,
-        seed=train_config.seed,
-        tests=tests,
+    prolog_context = (
+        prolog_world.load_prolog_context(data_path)
+        if (getattr(train_config, "prolog", False) or prolog_world.is_prolog_path(data_path))
+        else None
     )
-    print_semantic_table(results, accuracy, title=f"content quality · {data_path.name}")
+    if prolog_context is not None:
+        tests = build_prolog_quality_tests(prolog_context, args.quality_count)
+        results, accuracy = run_prolog_semantic_check(
+            params,
+            model_config,
+            tokenizer,
+            prolog_context,
+            seed=train_config.seed,
+            tests=tests,
+        )
+        print_semantic_table(
+            results, accuracy, title=f"Prolog execution quality · {data_path.name}"
+        )
+    else:
+        context = build_semantic_context(data_path)
+        tests = build_quality_tests(context, args.quality_count)
+        results, accuracy = run_semantic_check(
+            params,
+            model_config,
+            tokenizer,
+            context,
+            seed=train_config.seed,
+            tests=tests,
+        )
+        print_semantic_table(results, accuracy, title=f"content quality · {data_path.name}")
     categories: Dict[str, List[int]] = {}
     for item in results:
         category = item[4] if len(item) > 4 else "test"
@@ -17736,27 +18922,45 @@ def run_random_suite(args: argparse.Namespace) -> None:
     data_path = _resolve_run_data_path(run_dir, payload, args.data)
     if not data_path.exists():
         data_path = pathlib.Path(DEFAULT_DATA)
-    context = build_semantic_context(data_path)
-    if context is None or context.ontology is None:
-        die(
-            "Could not build the semantic context.",
-            "Use a data file generated together with its .ontology.json sidecar.",
-        )
-    result = run_random_sequence_check(
-        params,
-        model_config,
-        tokenizer,
-        context,
-        count=args.random_count,
-        seed=args.seed,
-        max_clauses=args.max_clauses,
-        max_words=args.max_words,
-        temperature=args.temperature,
+    prolog_context = (
+        prolog_world.load_prolog_context(data_path)
+        if (getattr(train_config, "prolog", False) or prolog_world.is_prolog_path(data_path))
+        else None
     )
+    if prolog_context is not None:
+        result = run_prolog_random_check(
+            params,
+            model_config,
+            tokenizer,
+            prolog_context,
+            count=args.random_count,
+            seed=args.seed,
+            max_depth=max(1, int(getattr(args, "prolog_depth", 8))),
+            max_words=args.max_words,
+            temperature=args.temperature,
+        )
+    else:
+        context = build_semantic_context(data_path)
+        if context is None or context.ontology is None:
+            die(
+                "Could not build the semantic context.",
+                "Use a data file generated together with its .ontology.json sidecar.",
+            )
+        result = run_random_sequence_check(
+            params,
+            model_config,
+            tokenizer,
+            context,
+            count=args.random_count,
+            seed=args.seed,
+            max_clauses=args.max_clauses,
+            max_words=args.max_words,
+            temperature=args.temperature,
+        )
     console.print(f"[cyan]Checkpoint:[/] {ckpt_path}")
     console.print(f"[cyan]Data:[/] {data_path}")
     console.print(
-        f"[bold]random ontology tests[/] · {result['count']} sequences · "
+        f"[bold]{'random Prolog execution tests' if result.get('mode') == 'prolog' else 'random ontology tests'}[/] · {result['count']} sequences · "
         f"top1 {result['top1_accuracy'] * 100:.1f}% · "
         f"top5 {result['top5_accuracy'] * 100:.1f}% · "
         f"generation {result['generation_accuracy'] * 100:.1f}%"
@@ -17773,10 +18977,15 @@ def run_random_suite(args: argparse.Namespace) -> None:
         top1 = f"{row['top1']} " + ("✓" if row["top1_valid"] else "✗")
         top5 = "✓" if row["top5_valid"] else "✗"
         generated = "✓" if row["generated_correct"] else "✗"
+        prompt_display = (
+            str(row.get("query") or row.get("prompt", ""))
+            if result.get("mode") == "prolog"
+            else str(row.get("prompt", ""))
+        )
         table.add_row(
             str(row.get("category", "?")),
             str(row.get("target", "")),
-            str(row.get("prompt", "")),
+            prompt_display,
             str(row.get("expected", "")),
             top1,
             top5,
@@ -17799,6 +19008,26 @@ def run_check(args: argparse.Namespace) -> None:
         run_dir, args.checkpoint
     )
     data_path = _resolve_run_data_path(run_dir, payload, args.data)
+    prolog_context = (
+        prolog_world.load_prolog_context(data_path)
+        if (getattr(train_config, "prolog", False) or prolog_world.is_prolog_path(data_path))
+        else None
+    )
+    if prolog_context is not None:
+        results, accuracy = run_prolog_semantic_check(
+            params,
+            model_config,
+            tokenizer,
+            prolog_context,
+            seed=train_config.seed,
+            tests=build_prolog_quality_tests(prolog_context, 100),
+        )
+        console.print(f"[cyan]Checkpoint:[/] {ckpt_path}")
+        console.print(f"[cyan]Data:[/] {data_path}")
+        print_semantic_table(
+            results, accuracy, title=f"Prolog check for run {args.run}"
+        )
+        return
     context = build_semantic_context(data_path)
     if context is None:
         die(
@@ -17815,6 +19044,263 @@ def run_check(args: argparse.Namespace) -> None:
     console.print(f"[cyan]Checkpoint:[/] {ckpt_path}")
     console.print(f"[cyan]Data:[/] {data_path}")
     print_semantic_table(results, accuracy, title=f"semantic check for run {args.run}")
+
+
+def run_prolog_suite(args: argparse.Namespace) -> None:
+    source = getattr(args, "source", None)
+    data_path = (
+        pathlib.Path(args.data).expanduser().resolve()
+        if getattr(args, "data", None)
+        else None
+    )
+    if source is None:
+        source = "ontology" if data_path is not None else "random"
+    if source == "ontology" and data_path is None:
+        raise UserError(
+            "--source ontology requires --data PATH.",
+            "Pass an ontology data file (with its .ontology.json sidecar).",
+        )
+    count = max(1, int(getattr(args, "count", 5)))
+    seed = int(getattr(args, "seed", 1337))
+    depth = max(1, int(getattr(args, "depth", 4)))
+    nodes = int(getattr(args, "nodes", 0)) or None
+    edges = int(getattr(args, "edges", 0)) or None
+    programs: List[Dict[str, Any]] = []
+    if source == "ontology":
+        ontology = load_semantic_ontology(data_path)  # type: ignore[arg-type]
+        if ontology is None:
+            raise UserError(
+                f"No ontology sidecar found for: {data_path}",
+                "Use a data file generated with an .ontology.json sidecar, or omit --data for random graph programs.",
+            )
+        ontology_program = prolog_world.program_from_ontology(ontology.nodes)
+        programs.append(ontology_program)
+        if count > 1:
+            programs.extend(
+                prolog_world.generate_programs(
+                    count=count - 1, seed=seed, depth=depth, nodes=nodes, edges=edges
+                )
+            )
+    else:
+        programs = prolog_world.generate_programs(
+            count=count, seed=seed, depth=depth, nodes=nodes, edges=edges
+        )
+    custom_queries = list(args.query) if getattr(args, "query", None) else None
+    bundles: List[Dict[str, Any]] = []
+    for program in programs:
+        consistency = prolog_world.validate_program(program["program"])
+        if not consistency.get("ok"):
+            raise UserError(
+                "Generated an inconsistent Prolog program: "
+                + "; ".join(consistency.get("errors") or []),
+                "This should not happen; report it with the seed.",
+            )
+        if custom_queries:
+            answers = prolog_world.answer_program_queries(
+                program, queries=custom_queries, include_binding=False
+            )
+        else:
+            answers = prolog_world.answer_program_queries(program)
+        bundles.append({
+            "id": program.get("id"),
+            "seed": program.get("seed"),
+            "depth": program.get("depth"),
+            "nodes": program.get("nodes"),
+            "edges": program.get("edges"),
+            "program": program["program"],
+            "dictionary": program.get("dictionary", {}),
+            "consistency": consistency,
+            "answers": answers,
+        })
+    predictions: List[Dict[str, Any]] = []
+    if getattr(args, "run", None):
+        run_dir = resolve_run_dir(
+            pathlib.Path(args.runs_out).expanduser().resolve(), str(args.run)
+        )
+        params, tokenizer, model_config, train_config, payload, ckpt_path = load_run(
+            run_dir, args.checkpoint
+        )
+        if tokenizer.mode != "prolog":
+            console.print(
+                "[yellow]Note: this run was trained with tokenizer "
+                f"{tokenizer.mode!r}, not 'prolog'; predictions may be noisy.[/]"
+            )
+        gen_rng = np.random.default_rng(seed)
+        for bundle in bundles:
+            for answer_item in bundle.get("answers", []):
+                prompt = f"{bundle['program']}\n?- {answer_item.get('query')}.\n"
+                continuation, words = generate_for_prompt(
+                    params,
+                    model_config,
+                    tokenizer,
+                    prompt,
+                    max_words=max(1, int(args.max_words)),
+                    temperature=float(args.temperature),
+                    top_k=max(0, int(args.top_k)),
+                    rng=gen_rng,
+                )
+                ok, rule = prolog_world.check_answer(
+                    str(answer_item.get("answer", "")), continuation
+                )
+                predictions.append({
+                    "program_id": bundle.get("id"),
+                    "query": answer_item.get("query"),
+                    "prompt": prompt,
+                    "expected": answer_item.get("answer"),
+                    "prediction": continuation,
+                    "words": words,
+                    "correct": bool(ok),
+                    "rule": rule,
+                })
+        console.print(
+            f"[cyan]Model:[/] {ckpt_path} [dim](step {payload.get('step', '?')})[/]"
+        )
+        pred_table = Table(title="Prolog execution vs model prediction", box=box.ROUNDED)
+        pred_table.add_column("program", justify="right")
+        pred_table.add_column("query", style="cyan")
+        pred_table.add_column("Prolog answer", style="green")
+        pred_table.add_column("model prediction", style="yellow")
+        pred_table.add_column("result", justify="center")
+        for item in predictions:
+            pred_table.add_row(
+                str(item.get("program_id")),
+                str(item.get("query")),
+                str(item.get("expected")),
+                str(item.get("prediction") or "-"),
+                "correct" if item.get("correct") else "wrong",
+            )
+        console.print(pred_table)
+    first = bundles[0]
+    lines = [
+        str(first["program"]).rstrip(),
+        "",
+        "% executed queries and exact Prolog answers:",
+    ]
+    for answer_item in first["answers"]:
+        lines.append(f"% ?- {answer_item.get('query')}.")
+        lines.append(str(answer_item.get("answer", "error.")))
+    console.print(
+        Panel(
+            Text("\n".join(lines)),
+            title="[bold cyan]Prolog program + answers[/]",
+            border_style="cyan",
+            box=box.ROUNDED,
+        )
+    )
+    summary = Table(title=f"generated Prolog programs · {len(bundles)} · seed {seed}", box=box.ROUNDED)
+    summary.add_column("id", justify="right")
+    summary.add_column("depth", justify="right")
+    summary.add_column("nodes", justify="right")
+    summary.add_column("edges", justify="right")
+    summary.add_column("consistent", justify="center")
+    summary.add_column("queries", justify="right")
+    for bundle in bundles:
+        consistency = bundle.get("consistency", {})
+        summary.add_row(
+            str(bundle.get("id")),
+            str(bundle.get("depth")),
+            str(len(bundle.get("nodes") or [])),
+            str(len(bundle.get("edges") or [])),
+            "yes" if consistency.get("ok") else "no",
+            str(len(bundle.get("answers") or [])),
+        )
+    console.print(summary)
+    answer_table = Table(title="executed answers for program 1", box=box.ROUNDED)
+    answer_table.add_column("query", style="cyan")
+    answer_table.add_column("answer", style="green")
+    answer_table.add_column("category", style="magenta")
+    answer_table.add_column("steps", justify="right")
+    for answer_item in first["answers"]:
+        answer_table.add_row(
+            str(answer_item.get("query")),
+            str(answer_item.get("answer", "error.")),
+            str(answer_item.get("category", "")),
+            str(answer_item.get("steps", 0)),
+        )
+    console.print(answer_table)
+    if not getattr(args, "no_write", False):
+        out_spec = (
+            pathlib.Path(args.out).expanduser().resolve()
+            if getattr(args, "out", None)
+            else (PROJECT_ROOT / "prolog_programs")
+        )
+        if out_spec.suffix.lower() in (".pl", ".prolog") and len(bundles) == 1:
+            out_spec.parent.mkdir(parents=True, exist_ok=True)
+            out_spec.write_text(first["program"], encoding="utf-8")
+            metadata = {
+                "type": "prolog",
+                "mode": "prolog",
+                "seed": seed,
+                "max_depth": first.get("depth") or depth,
+                "program_count": 1,
+                "example_count": len(first["answers"]),
+                "queries_per_program": len(first["answers"]),
+                "consistent": bool(first["consistency"].get("ok")),
+                "dictionary": first.get("dictionary", {}),
+                "programs": [{
+                    "id": first.get("id"),
+                    "seed": first.get("seed"),
+                    "depth": first.get("depth"),
+                    "nodes": first.get("nodes"),
+                    "edges": first.get("edges"),
+                    "program": first["program"],
+                    "dictionary": first.get("dictionary", {}),
+                    "consistency": first["consistency"],
+                }],
+                "examples": [
+                    {
+                        "id": index,
+                        "program_id": first.get("id"),
+                        "query": item.get("query"),
+                        "query_kind": item.get("category"),
+                        "category": item.get("category"),
+                        "expected": item.get("answer"),
+                        "expected_token": item.get("expected_token"),
+                        "answer": item.get("answer"),
+                        "true": bool(item.get("true")),
+                        "solutions": item.get("answers", []),
+                        "query_result": item,
+                        "prompt": f"{first['program']}\n?- {item.get('query')}.\n",
+                    }
+                    for index, item in enumerate(first["answers"])
+                ],
+            }
+            sidecar = prolog_world.prolog_sidecar_for(out_spec)
+            sidecar.write_text(json.dumps(metadata, indent=2), encoding="utf-8")
+            console.print(f"[green]wrote[/] {out_spec}")
+            console.print(f"[green]wrote[/] {sidecar}")
+        else:
+            out_spec.mkdir(parents=True, exist_ok=True)
+            for index, bundle in enumerate(bundles, 1):
+                (out_spec / f"program_{index:03d}.pl").write_text(
+                    bundle["program"], encoding="utf-8"
+                )
+            payload = {
+                "mode": "prolog",
+                "seed": seed,
+                "depth": depth,
+                "count": len(bundles),
+                "consistent": all(
+                    bool(bundle.get("consistency", {}).get("ok")) for bundle in bundles
+                ),
+                "programs": bundles,
+                "predictions": predictions,
+                "dictionary": {
+                    "predicates": {"kante": 2, "pfad": 2},
+                    "rules": [
+                        "pfad(X, Y) :- kante(X, Y).",
+                        "pfad(X, Z) :- kante(X, Y), pfad(Y, Z).",
+                    ],
+                    "atoms": {str(bundle.get("id")): bundle.get("dictionary", {}).get("atoms", {}) for bundle in bundles},
+                },
+            }
+            if getattr(args, "run", None):
+                payload["run"] = str(args.run)
+                payload["checkpoint"] = str(args.checkpoint)
+            (out_spec / "programs.json").write_text(
+                json.dumps(payload, indent=2), encoding="utf-8"
+            )
+            console.print(f"[green]wrote[/] {out_spec}")
 
 
 # ---------------------------------------------------------------------------
@@ -17977,6 +19463,9 @@ def build_parser() -> argparse.ArgumentParser:
     train.add_argument("--web-port", type=int, default=8765, help="port for the live browser dashboard (0 = auto)")
     train.add_argument("--web-host", default="0.0.0.0", help="bind address for the live dashboard (default 0.0.0.0 = LAN-visible; use 127.0.0.1 for local-only)")
     train.add_argument("--no-auto-reload", action="store_true", help="disable automatic checkpoint + restart when source files change")
+    train.add_argument("--prolog-depth", type=int, default=8, help="maximum reasoning depth for generated Prolog programs (e.g. 22 as in long-horizon Prolog probing)")
+    train.add_argument("--prolog-programs", type=int, default=80, help="number of generated Prolog programs in the Prolog training corpus")
+    train.add_argument("--prolog-queries", type=int, default=3, help="queries (with exact Prolog answers) per generated program")
 
     sample = sub.add_parser("sample", help="sample from a saved run")
     sample.add_argument("--run", default="001", help="run id")
@@ -18042,10 +19531,39 @@ def build_parser() -> argparse.ArgumentParser:
     rnd.add_argument("--max-clauses", type=int, default=2, help="max true clauses joined with 'and'")
     rnd.add_argument("--max-words", type=int, default=4, help="max generated words per sequence")
     rnd.add_argument("--temperature", type=float, default=0.7, help="sampling temperature")
+    rnd.add_argument("--prolog-depth", type=int, default=8, help="maximum reasoning depth for fresh Prolog random tests")
     rnd.add_argument("--device", default="cpu", choices=["auto", "cpu", "cuda", "mps"], help="accepted for compatibility")
+
+    plg = sub.add_parser("prolog", help="generate valid consistent Prolog programs, execute them and predict answers")
+    plg.add_argument("--count", type=int, default=5, help="number of Prolog programs to generate")
+    plg.add_argument("--seed", type=int, default=1337, help="random seed for deterministic program generation")
+    plg.add_argument("--depth", "--prolog-depth", dest="depth", type=int, default=4, help="reasoning depth (path length) of each generated program")
+    plg.add_argument("--nodes", type=int, default=0, help="number of nodes (0 = automatic from depth)")
+    plg.add_argument("--edges", type=int, default=0, help="edge count (0 = automatic, always acyclic)")
+    plg.add_argument("--out", default=None, help="output directory, or a .pl file when --count 1")
+    plg.add_argument("--query", action="append", default=None, help="Prolog query to execute (repeatable, e.g. 'pfad(a, e)')")
+    plg.add_argument("--data", default=None, help="ontology data file; convert its graph to a Prolog program")
+    plg.add_argument("--source", choices=["random", "ontology"], default=None, help="program source (default: ontology when --data is given, otherwise random)")
+    plg.add_argument("--run", default=None, help="optional saved run id; predict Prolog answers with the language model")
+    plg.add_argument("--runs-out", default=str(DEFAULT_RUNS), help="runs directory for --run")
+    plg.add_argument("--checkpoint", choices=["last", "best"], default="last", help="which checkpoint for --run")
+    plg.add_argument("--max-words", type=int, default=12, help="maximum generated words for model prediction")
+    plg.add_argument("--temperature", type=float, default=0.0, help="sampling temperature for model prediction")
+    plg.add_argument("--top-k", type=int, default=5, help="top-k sampling for model prediction")
+    plg.add_argument("--no-write", action="store_true", help="do not write programs or JSON to disk")
 
     doctor = sub.add_parser("doctor", help="show Python / PyTorch / CUDA / backend diagnostics")
     doctor.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda", "mps"], help="device mode to report")
+
+    parser.add_argument(
+        "--prolog", action="store_true", default=False,
+        help="Prolog mode: generate valid consistent Prolog programs/corpus, execute queries and predict Prolog answers",
+    )
+    for _subparser in sub.choices.values():
+        _subparser.add_argument(
+            "--prolog", action="store_true", default=argparse.SUPPRESS,
+            help="Prolog mode: generate valid consistent Prolog programs/corpus, execute queries and predict Prolog answers",
+        )
 
     return parser
 
@@ -18098,6 +19616,8 @@ def main() -> None:
             run_test_suite(args)
         elif args.command == "random":
             run_random_suite(args)
+        elif args.command == "prolog":
+            run_prolog_suite(args)
         elif args.command == "doctor":
             run_doctor(args)
         else:

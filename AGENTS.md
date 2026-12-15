@@ -112,6 +112,12 @@ The user wants a scientific instrument that is also pleasant to use.
 - `atlas_analysis.py` — dependency-light NumPy analysis: distributions,
   parameter/activation stats, Betti curves, **exact Rips persistence**, probe
   training, milestone comparison.
+- `prolog_world.py` — dependency-free Prolog world: valid consistent program
+  generator with simple atom names, ontology-to-Prolog conversion, syntax and
+  consistency validator, definite-clause Prolog engine, corpus/query helpers
+  and next-token answer checking. Generated `.pl` programs are SWI-Prolog
+  compatible; the built-in engine is an honest definite-clause subset (facts,
+  rules, conjunction, recursion; no cuts/negation/arithmetic), not full SWI.
 - `generate_ontology_50.py` — graph-true corpus generator and ontology sidecar.
 - `start_test_run` — tuned defaults: 500 KB dataset, one-cycle LR, GPU
   requirement if `nvidia-smi` exists.
@@ -228,10 +234,10 @@ Semantic checker standards:
 python3 generate_ontology_50.py --out /tmp/ontology_world_50.txt
 
 # Compile / shell syntax
-python3 -m py_compile worldllm.py atlas_analysis.py generate_ontology_50.py
+python3 -m py_compile worldllm.py atlas_analysis.py prolog_world.py generate_ontology_50.py
 bash -n start_test_run enable_gpu.sh
 
-# Fast semantic/ontology alignment suite (thousands of cases)
+# Fast semantic/ontology alignment + Prolog suite
 python3 -m unittest discover -s tests -v
 
 # Train (short CPU smoke run)
@@ -240,6 +246,18 @@ python3 worldllm.py train --run smoke --out /tmp/worldllm-runs \
   --batch-size 16 --block-size 64 --layers 2 --heads 2 --dims 64 \
   --mlp-mult 2 --lr 8e-4 --lr-schedule onecycle --warmup 0 \
   --eval-interval 30 --sample-interval 30 --quality-count 20 --no-plot
+
+# Prolog programs, exact execution and answers (arbitrary count/depth)
+python3 worldllm.py prolog --count 5 --seed 1337 --depth 4 --out /tmp/prolog-programs
+python3 worldllm.py prolog --count 1 --out /tmp/prolog.pl --query "pfad(a, e)"
+
+# Prolog-mode training (generates a valid consistent Prolog corpus + dict)
+python3 worldllm.py train --run plog --out /tmp/worldllm-runs --prolog \
+  --device cpu --steps 60 --batch-size 16 --block-size 64 \
+  --layers 2 --heads 2 --dims 64 --mlp-mult 2 --lr 8e-4 \
+  --lr-schedule onecycle --warmup 0 --quality-count 20 --no-plot
+python3 worldllm.py prolog --run plog --runs-out /tmp/worldllm-runs \
+  --count 2 --query "pfad(a, e)"
 
 # Content-quality suite
 python3 worldllm.py test --run smoke --out /tmp/worldllm-runs --checkpoint last
@@ -282,7 +300,7 @@ A feature is not done when it renders once. It is done when:
 Minimum verification for changes touching UI:
 
 ```bash
-python3 -m py_compile worldllm.py atlas_analysis.py generate_ontology_50.py
+python3 -m py_compile worldllm.py atlas_analysis.py prolog_world.py generate_ontology_50.py
 bash -n start_test_run enable_gpu.sh
 # then run a real short training run with --web-port and test with Playwright
 ```
@@ -319,7 +337,13 @@ branches and focus retention when relevant.
 - GPU execution has not been validated in the current dev environment; CPU is.
 - The 50-word generator currently produces ~46 distinct text words.
 - Static reports intentionally omit live-only tools (random tests, grid
-  topology, milestones, playground).
+  topology, milestones, playground). The Prolog tab in a static report shows
+  the saved program, dictionary and executed answers; live generation, custom
+  queries and model-prediction refresh are disabled there with an explicit note.
+- The built-in Prolog engine covers definite clauses (facts, rules,
+  conjunction, recursion) and is not full Prolog; generated programs are
+  acyclic, safe and SWI-Prolog compatible, but cuts/negation/arithmetic are not
+  executed by the built-in engine.
 
 If a future request changes any of these, update this file and the docs in the
 same change.

@@ -589,6 +589,22 @@ drove each change, not just the feature.
 - Browser and Git pull only reload after the new server is verified/ready and
   its GUID differs; timeout leaves the page alone and reports an error.
 
+## Stage 39 — Prolog mode and executable deductive probing
+
+- Added `prolog_world.py` with a dependency-free valid consistent Prolog
+  generator (simple atoms `a`, `b`, `c`, `kante/2` facts, `pfad/2` rules),
+  syntax/logical-consistency validation, ontology conversion, an honest
+  built-in definite-clause interpreter and corpus/query helpers.
+- Added global `--prolog` switch and standalone `prolog` CLI; arbitrary program
+  counts, deterministic seeds and reasoning depth up to 22 (ProloNg-style
+  long-horizon probing, arXiv:2610.11592).
+- `train --prolog` auto-generates a Prolog corpus and tokenizer, stores the
+  dictionary/sidecar/config dict, and uses executed Prolog answers as ground
+  truth for next-token prediction checks (proof-extension view of next-token
+  prediction, arXiv:2608.08145).
+- Dashboard gained a Prolog tab with a graph-theoretic ↔ Prolog switch, live
+  generation/execution, model-prediction comparison and static snapshot support.
+
 ## Open questions / risks
 
 - Tiny model may not encode much; be honest and show random-model baseline.
